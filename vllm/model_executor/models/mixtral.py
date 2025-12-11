@@ -40,7 +40,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
-from vllm.model_executor.layers.fused_moe import FusedMoE
+from vllm.model_executor.layers.fused_moe import FusedMoE, LaserMoE, LaserConfig
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
@@ -92,6 +92,9 @@ class MixtralMoE(nn.Module):
         dp_size: int | None = None,
         prefix: str = "",
         enable_eplb: bool = False,
+        laser_config: LaserConfig | None = None,
+        enable_logging: bool = False,
+        log_file: str = "laser_moe_log.txt",
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -126,21 +129,46 @@ class MixtralMoE(nn.Module):
             prefix=f"{prefix}.gate",
         )
 
-        self.experts = FusedMoE(
-            num_experts=num_experts,
-            top_k=top_k,
-            hidden_size=hidden_size,
-            intermediate_size=intermediate_size,
-            params_dtype=params_dtype,
-            reduce_results=True,
-            renormalize=True,
-            quant_config=quant_config,
-            tp_size=tp_size,
-            dp_size=dp_size,
-            prefix=f"{prefix}.experts",
-            enable_eplb=self.enable_eplb,
-            num_redundant_experts=self.n_redundant_experts,
-        )
+        self.laser_config = laser_config
+        self.enable_logging = enable_logging
+
+        if enable_logging:
+            import re
+            layer_match = re.search(r"\.layers\.(\d+)\.", prefix)
+            self.layer_idx = int(layer_match.group(1)) if layer_match else -1
+            self.log_file = log_file
+            
+        if self.laser_config:
+            self.experts = LaserMoE(
+                num_experts=num_experts,
+                top_k=top_k,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                params_dtype=params_dtype,
+                quant_config=quant_config,
+                tp_size=tp_size,
+                dp_size=dp_size,
+                prefix=f"{prefix}.experts",
+                enable_eplb=self.enable_eplb,
+                num_redundant_experts=self.n_redundant_experts,
+                laser_config=self.laser_config,
+            )
+        else:
+            self.experts = FusedMoE(
+                num_experts=num_experts,
+                top_k=top_k,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                params_dtype=params_dtype,
+                reduce_results=True,
+                renormalize=True,
+                quant_config=quant_config,
+                tp_size=tp_size,
+                dp_size=dp_size,
+                prefix=f"{prefix}.experts",
+                enable_eplb=self.enable_eplb,
+                num_redundant_experts=self.n_redundant_experts,
+            )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # NOTE: hidden_states can have either 1D or 2D shape.
@@ -149,6 +177,30 @@ class MixtralMoE(nn.Module):
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
         final_hidden_states = self.experts(hidden_states, router_logits)
+
+        if self.enable_logging and hasattr(self.experts, "laser_MV") and hasattr(self.experts, "laser_I_L"):
+            try:
+                import json
+                # Move tensors to CPU and get python float values
+                # Note: .item() causes a GPU-CPU sync which impacts performance
+                mv_val = self.experts.laser_MV.item()
+                il_val = self.experts.laser_I_L.item()
+
+                log_entry = {
+                    # "timestamp": time.time(),
+                    "layer": self.layer_idx,
+                    "mv": mv_val,
+                    "il": il_val,
+                    # "pid": os.getpid()
+                }
+
+                # Append to JSONL file
+                with open(self.log_file, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(log_entry) + "\n")
+            except Exception:
+                # Silently ignore errors to prevent crashing the inference
+                pass
+
         return final_hidden_states.view(orig_shape)
 
 
@@ -242,6 +294,9 @@ class MixtralDecoderLayer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         enable_eplb: bool = False,
+        laser_config: LaserConfig | None = None,
+        enable_logging: bool = False,
+        log_file: str = "laser_moe_log.txt",
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -263,6 +318,9 @@ class MixtralDecoderLayer(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.block_sparse_moe",
             enable_eplb=enable_eplb,
+            laser_config=laser_config,
+            enable_logging=enable_logging,
+            log_file=log_file,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -301,6 +359,33 @@ class MixtralModel(nn.Module):
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
 
+        self.enable_laser_logging = False
+        self.laser_log_file = None
+
+        # parse LASER config groups if any
+        if "laser_configs" in vllm_config.additional_config:
+            raw = vllm_config.additional_config["laser_configs"]
+
+            if not isinstance(raw, dict):
+                raise ValueError("laser_configs must be a dict of name → config_dict")
+
+            self.enable_laser_logging = vllm_config.additional_config.get("enable_laser_logging", False)
+            self.laser_log_file = vllm_config.additional_config.get("laser_log_file", "laser_moe_log.jsonl")
+
+            laser_configs = {}
+            for name, cfg_dict in raw.items():
+                if not isinstance(cfg_dict, dict):
+                    raise ValueError(f"laser_configs['{name}'] must be a dict")
+                laser_configs[name] = LaserConfig(**cfg_dict)
+                if self.enable_laser_logging:
+                    laser_configs[name].log_metrics = True
+
+            assert len(laser_configs) == 3, "Expected 3 LASER configs for early, middle, and final layers."
+
+            self.laser_configs = laser_configs
+
+
+
         parallel_config = vllm_config.parallel_config
 
         self.config = config
@@ -317,6 +402,22 @@ class MixtralModel(nn.Module):
         self.enable_eplb = parallel_config.enable_eplb
         self.num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
 
+        def get_layer_config(prefix: str) -> LaserConfig | None:
+            if not hasattr(self, "laser_configs"):
+                return None
+            
+            try:
+                layer_idx = int(prefix.split(".")[-1])
+            except ValueError:
+                return None
+            
+            if layer_idx < config.num_hidden_layers // 3:
+                return self.laser_configs["early"]
+            elif layer_idx < 2 * config.num_hidden_layers // 3:
+                return self.laser_configs["middle"]
+            else:
+                return self.laser_configs["final"]
+
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: MixtralDecoderLayer(
@@ -325,6 +426,9 @@ class MixtralModel(nn.Module):
                 quant_config=quant_config,
                 prefix=prefix,
                 enable_eplb=self.enable_eplb,
+                laser_config=get_layer_config(prefix),
+                enable_logging=self.enable_laser_logging,
+                log_file=self.laser_log_file,
             ),
             prefix=f"{prefix}.layers",
         )

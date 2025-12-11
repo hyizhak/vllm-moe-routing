@@ -4,12 +4,13 @@
 from contextlib import contextmanager
 from typing import Any
 
-from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, LaserMode, LaserConfig
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
 from vllm.model_executor.layers.fused_moe.layer import (
     FusedMoE,
+    LaserMoE,
     FusedMoeWeightScaleSupported,
 )
 from vllm.model_executor.layers.fused_moe.modular_kernel import (
@@ -49,6 +50,9 @@ __all__ = [
     "activation_without_mul",
     "override_config",
     "get_config",
+    "LaserMoE",
+    "LaserConfig",
+    "LaserMode",
 ]
 
 if HAS_TRITON:
