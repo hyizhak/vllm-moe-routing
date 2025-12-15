@@ -968,4 +968,5 @@ class LaserConfig:
     mode: LaserMode = LaserMode.TOP
     log_metrics: bool = False
     load_scale_factor: float = 1e6
+    noise_multiplier: float = 10.0
 

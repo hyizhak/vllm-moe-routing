@@ -60,6 +60,184 @@ logger = init_logger(__name__)
 
 
 @triton.jit
+def _laser_routing_kernel(
+    # Pointers
+    logits_ptr,          # [M, E]
+    loads_ptr,           # [E]
+    noise_ptr,           # [M, E] (Sort Key Noise)
+    select_noise_ptr,    # [M, E] (Selection Noise for Random Mode)
+    out_weights_ptr,     # [M, K]
+    out_indices_ptr,     # [M, K]
+    
+    # Strides
+    stride_logits_m, stride_logits_e,
+    stride_noise_m, stride_noise_e,
+    stride_sel_noise_m, stride_sel_noise_e,
+    stride_out_m, stride_out_k,
+    
+    # Constants / Configs
+    n_experts: tl.constexpr,
+    top_k: tl.constexpr,
+    max_candidates: tl.constexpr, # c_param
+    epsilon_high: tl.constexpr,
+    t_fix: tl.constexpr,
+    load_scale_factor: tl.constexpr,
+    is_random_mode: tl.constexpr, # 0 for TOP, 1 for RANDOM
+    BLOCK_SIZE: tl.constexpr,
+):
+    # 1. Row Index
+    pid = tl.program_id(axis=0)
+    
+    # 2. Load Data
+    off_e = tl.arange(0, BLOCK_SIZE)
+    mask_e = off_e < n_experts
+    
+    # Pointers for this row
+    logits_row = logits_ptr + pid * stride_logits_m
+    loads_ptr_base = loads_ptr
+    noise_row = noise_ptr + pid * stride_noise_m
+    
+    # Load Logits
+    logits = tl.load(logits_row + off_e * stride_logits_e, mask=mask_e, other=-float('inf'))
+    
+    # --- Softmax ---
+    logits_max = tl.max(logits, axis=0)
+    logits_stabilized = logits - logits_max
+    numerator = tl.exp(logits_stabilized)
+    denominator = tl.sum(numerator, axis=0)
+    probs = numerator / denominator
+    
+    # ==========================================================
+    # Step A: Compute Standard Top-K (Baseline)
+    # ==========================================================
+    # We need to find the top-k indices and sum their mass.
+    # Since we can't easily "sort" in Triton, we iteratively pick max k times.
+    
+    # Copy probs to a temporary buffer to mask out picked ones
+    temp_probs_A = probs
+    
+    # Storage for Baseline Indices
+    # Note: Triton doesn't support arrays, so we rely on masks or simple variables if k is small.
+    # But since we need to check "force include" later, using a boolean mask is best.
+    is_baseline_topk = (off_e == -1) # Init False mask
+    
+    topk_mass = 0.0
+    baseline_max_score = 0.0 # Will store topk_weights[:, 0]
+    
+    for i in range(top_k):
+        max_val, max_idx = tl.max(temp_probs_A, axis=0, return_indices=True)
+        if i == 0:
+            baseline_max_score = max_val
+            
+        topk_mass += max_val
+        
+        # Mark this index as part of baseline
+        is_baseline_topk = is_baseline_topk | (off_e == max_idx)
+        
+        # Mask out picked
+        temp_probs_A = tl.where(off_e == max_idx, -1.0, temp_probs_A)
+
+    # ==========================================================
+    # Step B: Determine Trigger Condition
+    # ==========================================================
+    needs_laser = topk_mass < epsilon_high
+    
+    # Output Pointers
+    out_w_row = out_weights_ptr + pid * stride_out_m
+    out_i_row = out_indices_ptr + pid * stride_out_m
+
+    if not needs_laser:
+        # --- Fast Path: Just write Baseline Top-K ---
+        # Since we already computed the mask `is_baseline_topk`, we just need to 
+        # extract values. To keep order (largest to smallest), we re-scan probs 
+        # masking out visited.
+        
+        # Reset temp probs
+        temp_probs_write = probs
+        for i in range(top_k):
+            max_val, max_idx = tl.max(temp_probs_write, axis=0, return_indices=True)
+            tl.store(out_i_row + i * stride_out_k, max_idx)
+            tl.store(out_w_row + i * stride_out_k, max_val)
+            temp_probs_write = tl.where(off_e == max_idx, -1.0, temp_probs_write)
+            
+    else:
+        # ==========================================================
+        # Step C: LASER Core Logic
+        # ==========================================================
+        
+        # 1. Filter Candidates
+        threshold = baseline_max_score * t_fix
+        
+        # Mask T = {i: prob >= t} U {Top-K}
+        mask_T = (probs >= threshold) | is_baseline_topk
+        
+        # Determine Selection Scores
+        if is_random_mode:
+            # Load Selection Noise
+            sel_noise_row = select_noise_ptr + pid * stride_sel_noise_m
+            sel_scores = tl.load(sel_noise_row + off_e * stride_sel_noise_e, mask=mask_e, other=-float('inf'))
+        else:
+            sel_scores = probs
+            
+        # Apply Mask T
+        sel_scores = tl.where(mask_T, sel_scores, -float('inf'))
+        
+        # Select Top 'max_candidates' from mask_T
+        # We create a mask `is_candidate`
+        is_candidate = (off_e == -1) # Init False
+        
+        # Loop c_param times to find candidates
+        # Optimization: If max_candidates >= n_experts, all valid T are candidates
+        if max_candidates >= n_experts:
+            is_candidate = mask_T
+        else:
+            temp_sel_scores = sel_scores
+            for i in range(max_candidates):
+                # Find max score
+                c_val, c_idx = tl.max(temp_sel_scores, axis=0, return_indices=True)
+                
+                # If value is -inf, we ran out of valid candidates
+                if c_val > -float('inf'):
+                    is_candidate = is_candidate | (off_e == c_idx)
+                    temp_sel_scores = tl.where(off_e == c_idx, -float('inf'), temp_sel_scores)
+        
+        # 2. Construct Sort Key
+        # Load Loads and Noise
+        loads = tl.load(loads_ptr_base + off_e, mask=mask_e, other=0.0)
+        noise = tl.load(noise_row + off_e * stride_noise_e, mask=mask_e, other=0.0)
+        
+        # Key = (Load * Factor) - Prob + Noise
+        # We want smallest Key. To use tl.max later, we can negate it:
+        # Target = -Key = Prob - (Load * Factor) - Noise
+        # Let's stick to user logic: smallest key wins.
+        # Inside triton loop we usually find MAX. So let's use Negated Key.
+        
+        neg_sort_key = probs - (loads * load_scale_factor) - noise
+        
+        # Apply Candidate Mask (Non-candidates get -inf so they are never picked)
+        # Note: In original logic, non-candidates get +inf key (worst). 
+        # Since we use negated key (bigger is better), non-candidates get -inf.
+        final_scores = tl.where(is_candidate, neg_sort_key, -float('inf'))
+        
+        # 3. Final Selection (Top-K on Final Scores)
+        for i in range(top_k):
+            # Find Best (Largest Neg_Key => Smallest Key)
+            best_val, best_idx = tl.max(final_scores, axis=0, return_indices=True)
+            
+            # Store Index
+            tl.store(out_i_row + i * stride_out_k, best_idx)
+            
+            # Store Weight (Original Prob)
+            # Retrieve prob for best_idx. 
+            # We use a trick: mask everywhere except best_idx, sum result.
+            picked_prob = tl.sum(tl.where(off_e == best_idx, probs, 0.0))
+            tl.store(out_w_row + i * stride_out_k, picked_prob)
+            
+            # Mask out picked
+            final_scores = tl.where(off_e == best_idx, -float('inf'), final_scores)
+
+
+@triton.jit
 def write_zeros_to_output(
     c_ptr,
     stride_cm,

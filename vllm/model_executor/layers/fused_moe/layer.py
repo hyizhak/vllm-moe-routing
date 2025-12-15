@@ -20,6 +20,7 @@ from vllm.distributed import (
     get_ep_group,
     get_pcp_group,
     get_tensor_model_parallel_world_size,
+    get_tensor_model_parallel_rank,
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.eplb.eplb_state import EplbState
@@ -2090,11 +2091,9 @@ class FusedMoE(CustomOp):
 
 class LaserMoE(FusedMoE):
     """
-    A subclass of FusedMoE that implements the LASER (Layer-Specific Expert Routing) algorithm.
+    A subclass of FusedMoE that implements the LASER (Load- and Score-based Expert Routing) algorithm.
     
-    This class inherits all the heavy lifting (weight loading, parallel distribution, 
-    quantization, and fused kernel execution) from vLLM's native FusedMoE, only 
-    injecting the custom state-aware routing logic.
+    This class inherits all the heavy lifting (weight loading, parallel distribution, quantization, and fused kernel execution) from vLLM's native FusedMoE, only injecting the custom state-aware routing logic.
     """
 
     def __init__(
@@ -2122,8 +2121,22 @@ class LaserMoE(FusedMoE):
         
         # 3. Initialize Base Class
         super().__init__(*args, **kwargs)
+
+        # 4. Load Triton Kernel (if available)
+        self.triton_kernel = None
+        try:
+            from vllm.triton_utils import tl, triton
+            from .fused_moe import _laser_routing_kernel
+            self.triton_kernel = _laser_routing_kernel
+            # logger.info("LaserMoE Triton kernel loaded successfully.")
+        except ImportError as e:
+            self.triton_kernel = None
+            # logger.warning(f"LaserMoE kernel not found, using Python fallback. Error: {e}")
+        except Exception as e:
+            self.triton_kernel = None
+            # logger.warning(f"Error loading LaserMoE kernel: {e}")
         
-        # 4. Initialize State for Load Balancing
+        # 5. Initialize State for Load Balancing
         # We register this as a buffer so it automatically moves to the correct device (GPU)
         # and is included in state_dict (though usually not saved in checkpoints).
         # global_num_experts is computed in the parent class __init__.
@@ -2148,95 +2161,137 @@ class LaserMoE(FusedMoE):
         This method replaces the standard Top-K routing. It balances expert usage 
         by considering historical load counts when the probability distribution 
         is not sufficiently sharp.
-        """
+        """        
         c_param = min(self.laser_config.max_candidates, self.global_num_experts)
 
         # gating_output corresponds to router_logits [batch_size, num_experts]
+        M, E = gating_output.shape
         gating_output = gating_output.to(torch.float32)
-        probs = F.softmax(gating_output, dim=-1)
-        
-        # --- Step A: Compute Standard Top-K (Baseline) ---
-        # We calculate this first because:
-        # 1. We need it for the "sharpness" check (epsilon).
-        # 2. We use it as a fallback for tokens that don't need LASER.
-        topk_weights, topk_indices = torch.topk(probs, topk, dim=-1)
-        
-        # Calculate the total mass (probability sum) of the top-k experts
-        topk_mass = topk_weights.sum(dim=-1)
-        
-        # --- Step B: Determine Trigger Condition ---
-        # Line 2 in Algo: If mass >= epsilon, distribution is skewed enough.
-        # We create a boolean mask: True where LASER intervention is needed.
-        needs_laser_mask = topk_mass < self.laser_config.epsilon_high
 
-        # --- Step C: LASER Core Logic (Vectorized) ---
-        # Note: To utilize GPU parallelism, we calculate LASER candidates for the 
-        # whole batch (or masked section) simultaneously.
-        
-        # 1. Filter Candidates (Line 6-14)
-        # Calculate dynamic threshold per token: t = t_fix * max_score
-        max_scores = topk_weights[:, 0].unsqueeze(1) # [batch, 1]
-        thresholds = max_scores * self.laser_config.t_fix
-        
-        # T = {i: s_i >= t} U {Top-K}
-        # mask_T represents the set T
-        mask_T = probs >= thresholds
-        mask_T.scatter_(1, topk_indices, True) # Force include Top-K
+        # =========================================================
+        # 1. Common Setup
+        # =========================================================
 
-        # Select candidate experts based on selection mode
-        if self.laser_config.mode == LaserMode.TOP:
-            # MODE = TOP
-            selection_scores = probs.clone()
+        # Prepare output tensors
+        topk_weights = torch.empty(M, topk, dtype=torch.float32, device=gating_output.device)
+        topk_ids = torch.empty(M, topk, dtype=torch.int32, device=gating_output.device)
+
+        # Noise Generation & TP Sync
+        token_impact = 1.0 / max(M, 1)
+        load_step = token_impact * self.laser_config.load_scale_factor
+        noise_std = self.laser_config.noise_multiplier * load_step
+
+        if get_tensor_model_parallel_rank() == 0:
+            noise_sort = torch.randn_like(gating_output) * noise_std
         else:
-            # MODE = RANDOM: based on random noise (equilevant to Uniform Sampling without replacement)
-            selection_scores = torch.rand_like(probs)
+            noise_sort = torch.zeros_like(gating_output)
 
-        selection_scores = selection_scores.masked_fill(~mask_T, -float('inf'))
+        is_random_mode = self.laser_config.mode == LaserMode.RANDOM
+        if is_random_mode:
+            if get_tensor_model_parallel_rank() == 0:
+                select_noise = torch.rand_like(gating_output)
+            else:
+                select_noise = torch.zeros_like(gating_output)
+        else:
+            # dummy tensor
+            select_noise = noise_sort
 
-        _, candidate_indices = torch.topk(selection_scores, k=c_param, dim=-1)
+        if self.tp_size > 1:
+            noise_sort = tensor_model_parallel_all_reduce(noise_sort)
+            if is_random_mode:
+                select_noise = tensor_model_parallel_all_reduce(select_noise)
 
-        is_candidate = torch.zeros_like(mask_T)
-        is_candidate.scatter_(1, candidate_indices, True)
+        # =========================================================
+        # 2. Routing (Try Triton -> Except Fallback)
+        # =========================================================
+        use_fallback = True
 
-        is_candidate = is_candidate & mask_T
-
-        # 2. Construct Sort Key for "Stable Sort by Load" (Line 15)
-        # Goal: Primary Sort Key = Load (Ascending)
-        #       Secondary Sort Key = Score (Descending / tie-breaker)
-        # Method: Key = (Load * Large_Constant) - Score
-        # Result: Minimizing this Key minimizes Load, then maximizes Score.
+        if self.triton_kernel is not None:
+            try:
+                BLOCK_SIZE = max(triton.next_power_of_2(E), 128)
+                grid = (M, )
+                self.triton_kernel[grid](
+                    logits_ptr=gating_output,
+                    loads_ptr=self.laser_loads,
+                    noise_ptr=noise_sort,
+                    select_noise_ptr=select_noise,
+                    out_weights_ptr=topk_weights,
+                    out_indices_ptr=topk_ids,
+                    # Strides
+                    stride_logits_m=gating_output.stride(0), stride_logits_e=gating_output.stride(1),
+                    stride_noise_m=noise_sort.stride(0), stride_noise_e=noise_sort.stride(1),
+                    stride_sel_noise_m=select_noise.stride(0), stride_sel_noise_e=select_noise.stride(1),
+                    stride_out_m=topk_ids.stride(0), stride_out_k=topk_ids.stride(1),
+                    # Constants
+                    n_experts=E,
+                    top_k=topk,
+                    max_candidates=c_param,
+                    epsilon_high=self.laser_config.epsilon_high,
+                    t_fix=self.laser_config.t_fix,
+                    load_scale_factor=self.laser_config.load_scale_factor,
+                    is_random_mode=int(is_random_mode),
+                    BLOCK_SIZE=BLOCK_SIZE,
+                )
+                use_fallback = False
+            except Exception as e:
+                # logger.warning(f"[LaserMoE] Triton kernel failed, using Python fallback. Error: {e}")
+                use_fallback = True
         
-        # Expand current load state to match batch dimension
-        current_loads = self.laser_loads.unsqueeze(0) 
-        
-        # Assign infinite key to non-candidates so they are pushed to the bottom
-        sort_keys = (current_loads * self.laser_config.load_scale_factor) - probs + torch.rand_like(probs) * 0.1
-        sort_keys = sort_keys.masked_fill(~is_candidate, float('inf'))
-        
-        # 3. Select New Experts
-        # We want the smallest keys.
-        _, laser_indices = torch.topk(sort_keys, topk, dim=-1, largest=False)
-        
-        # Gather the original probability weights for the selected experts
-        laser_weights = torch.gather(probs, 1, laser_indices)
+        if use_fallback:
+            probs = F.softmax(gating_output, dim=-1)
 
-        # --- Step D: Merge Results ---
-        # Combine the Baseline results and LASER results based on the trigger mask.
-        # Expand mask to [batch_size, topk]
-        mask_expanded = needs_laser_mask.unsqueeze(1).expand_as(topk_indices)
-        
-        final_indices = torch.where(mask_expanded, laser_indices, topk_indices)
-        final_weights = torch.where(mask_expanded, laser_weights, topk_weights)
-
-        # --- Step E: Update State (Load Counters) ---
-        # Standard MoE practice: renormalize weights to sum to 1
-        if renormalize:
-            final_weights = final_weights / final_weights.sum(dim=-1, keepdim=True)
+            # Step A: Baseline
+            base_weights, base_indices = torch.topk(probs, topk, dim=-1)
+            topk_mass = base_weights.sum(dim=-1)
+            needs_laser = topk_mass < self.laser_config.epsilon_high
             
+            # Step B: Filter Candidates
+            threshold = base_weights[:, 0:1] * self.laser_config.t_fix
+            mask_T = probs >= threshold
+            mask_T.scatter_(1, base_indices, True)
+            
+            sel_scores = select_noise if is_random_mode else probs
+            sel_scores = sel_scores.masked_fill(~mask_T, -float('inf'))
+            
+            _, cand_indices = torch.topk(sel_scores, k=c_param, dim=-1)
+            is_candidate = torch.zeros_like(mask_T)
+            is_candidate.scatter_(1, cand_indices, True)
+            is_candidate = is_candidate & mask_T
+            
+            # Step C: Scoring (Re-use the noise generated above)
+            # Key = (Load * Factor) - Prob + Noise
+            # We select Smallest Key => Largest (-Key)
+            # Triton kernel used Negated Key logic, here we stick to Python logic
+            
+            # Construct Sort Key: Smallest is best
+            current_loads_term = self.laser_loads.unsqueeze(0) * self.laser_config.load_scale_factor
+            sort_keys = current_loads_term - probs + noise_sort
+            
+            # Mask non-candidates to +inf (so they are last)
+            sort_keys = sort_keys.masked_fill(~is_candidate, float('inf'))
+            
+            # Select Final (Smallest Key)
+            _, topk_ids = torch.topk(sort_keys, topk, dim=-1, largest=False)
+            topk_weights = torch.gather(probs, 1, topk_ids)
+            
+            # Merge Results
+            mask_exp = needs_laser.unsqueeze(1).expand(-1, topk)
+            topk_ids = torch.where(mask_exp, topk_ids, base_indices).to(torch.int32)
+            topk_weights = torch.where(mask_exp, topk_weights, base_weights)
+        
+        # =========================================================
+        # 4. Common Final
+        # =========================================================
+
+        # Renormalize
+        if renormalize:
+            topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+
+        # Update State (Load Counters)
         # Update the historical load buffer.
         # Use no_grad to strictly separate routing logic from gradient graphs (if training).
         with torch.no_grad():
-            flat_indices = final_indices.view(-1)
+            flat_indices = topk_ids.view(-1)
             # Count occurrences of each expert in this batch
             counts = torch.zeros(
                 self.global_num_experts, 
@@ -2246,7 +2301,10 @@ class LaserMoE(FusedMoE):
             ones = torch.ones_like(flat_indices, dtype=torch.float32)
             counts.scatter_add_(0, flat_indices, ones)
 
-            total = max(flat_indices.numel(), 1)
+            if self.tp_size > 1:
+                counts = tensor_model_parallel_all_reduce(counts)
+
+            total = counts.sum().clamp_min(1.0)
             batch_frac = counts / total
             # Accumulate to the persistent buffer
             decay = self.laser_config.load_decay
@@ -2255,32 +2313,27 @@ class LaserMoE(FusedMoE):
             if self.laser_config.log_metrics:
                 # We must use pure Tensor operations to avoid CPU-GPU synchronization.
                 
-                total_sum = counts.sum().float()
                 n_experts = counts.numel()
                 
-                # Use clamp or add epsilon to avoid division by zero, 
-                # instead of using a Python `if` statement to check for zero.
-                safe_total = total_sum + 1e-6
-                mean_per_expert = safe_total / n_experts
+                mean_per_expert = total / n_experts
                 max_per_expert = counts.max().float()
                 
                 # Calculate metrics
-                new_I_L = max_per_expert / (mean_per_expert + 1e-6)
-                new_MV = (max_per_expert - mean_per_expert) / (mean_per_expert + 1e-6)
+                new_I_L = max_per_expert / mean_per_expert
+                new_MV = (max_per_expert - mean_per_expert) / mean_per_expert
                 
                 # Handle edge cases (like total == 0) using torch.where.
                 # `torch.where` executes entirely on the GPU during the graph replay.
-                is_valid = total_sum > 0
-                final_I_L = torch.where(is_valid, new_I_L, torch.tensor(1.0, device=counts.device))
-                final_MV = torch.where(is_valid, new_MV, torch.tensor(0.0, device=counts.device))
+                # is_valid = total_sum > 0
+                # final_I_L = torch.where(is_valid, new_I_L, torch.tensor(1.0, device=counts.device))
+                # final_MV = torch.where(is_valid, new_MV, torch.tensor(0.0, device=counts.device))
 
                 # Update the pre-registered buffers using in-place copy (.copy_)
                 # This is a valid side-effect in CUDA Graphs.
-                self.laser_I_L.copy_(final_I_L)
-                self.laser_MV.copy_(final_MV)
+                self.laser_I_L.copy_(new_I_L)
+                self.laser_MV.copy_(new_MV)
 
-
-        return final_weights, final_indices
+        return topk_weights, topk_ids
 
 
 def moe_forward(
