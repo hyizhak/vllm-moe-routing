@@ -90,9 +90,12 @@ def run_single_experiment(k):
     
     additional_config = {
         "laser_configs": laser_config,
-        "enable_laser_logging": False,
+        "enable_laser_logging": True,
         "laser_log_file": f"{log_dir}/laser_moe_log_c-{k}.jsonl"
     }
+
+    if os.path.exists(additional_config["laser_log_file"]):
+        os.remove(additional_config["laser_log_file"])
 
     # 3. Initialize vLLM
     try:

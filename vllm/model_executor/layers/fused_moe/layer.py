@@ -2128,13 +2128,13 @@ class LaserMoE(FusedMoE):
             from vllm.triton_utils import tl, triton
             from .fused_moe import _laser_routing_kernel
             self.triton_kernel = _laser_routing_kernel
-            # logger.info("LaserMoE Triton kernel loaded successfully.")
+            logger.info_once("[LaserMoE] Triton kernel loaded successfully.")
         except ImportError as e:
             self.triton_kernel = None
-            # logger.warning(f"LaserMoE kernel not found, using Python fallback. Error: {e}")
+            logger.warning(f"[LaserMoE] Triton kernel not found, using Python fallback. Error: {e}")
         except Exception as e:
             self.triton_kernel = None
-            # logger.warning(f"Error loading LaserMoE kernel: {e}")
+            logger.warning(f"[LaserMoE] Error loading LaserMoE kernel: {e}")
         
         # 5. Initialize State for Load Balancing
         # We register this as a buffer so it automatically moves to the correct device (GPU)
@@ -2208,7 +2208,7 @@ class LaserMoE(FusedMoE):
 
         if self.triton_kernel is not None:
             try:
-                BLOCK_SIZE = max(triton.next_power_of_2(E), 128)
+                BLOCK_SIZE = max(1 << (E - 1).bit_length(), 128)
                 grid = (M, )
                 self.triton_kernel[grid](
                     logits_ptr=gating_output,
@@ -2234,7 +2234,7 @@ class LaserMoE(FusedMoE):
                 )
                 use_fallback = False
             except Exception as e:
-                # logger.warning(f"[LaserMoE] Triton kernel failed, using Python fallback. Error: {e}")
+                logger.warning(f"[LaserMoE] Triton kernel failed, using Python fallback. Error: {e}")
                 use_fallback = True
         
         if use_fallback:
