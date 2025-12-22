@@ -7,8 +7,8 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
-from vllm.model_executor.layers.fused_moe.layer import FusedMoE
-
+from vllm.model_executor.layers.fused_moe.layer import FusedMoE, LaserRoutingMixin
+from vllm.model_executor.layers.fused_moe.config import LaserConfig
 
 # TODO(bnell): Add shared + fused combo function? e.g. +
 class SharedFusedMoE(FusedMoE):
@@ -95,3 +95,26 @@ class SharedFusedMoE(FusedMoE):
             ):
                 shared_out = tensor_model_parallel_all_reduce(shared_out)
         return shared_out, fused_out
+
+
+class SharedLaserMoE(LaserRoutingMixin, SharedFusedMoE):
+    """
+    LaserMoE with Shared Experts support.
+    """
+    def __init__(
+        self, 
+        laser_config: LaserConfig = None,
+        shared_experts: torch.nn.Module | None = None,
+        gate: torch.nn.Module | None = None,
+        use_overlapped: bool = True,
+        *args, 
+        **kwargs
+    ):
+        # 1. Setup Config & Inject Routing Function (Before Init)
+        self._setup_laser_routing(laser_config, kwargs)
+        
+        # 2. Initialize Base SharedFusedMoE
+        super().__init__(shared_experts=shared_experts, gate=gate, use_overlapped=use_overlapped, *args, **kwargs)
+        
+        # 3. Initialize Laser Buffers & Kernel (After Init)
+        self._init_laser_state()

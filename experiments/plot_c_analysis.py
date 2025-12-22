@@ -6,7 +6,7 @@ import os
 
 # ================= Configuration =================
 LOG_DIR = "balancing_log"
-C_VALUES = [2, 3, 4, 5, 6]  # The 'max_candidates' values you swept
+C_VALUES = [4, 5, 6]  # The 'max_candidates' values you swept
 WARMUP_STEPS = 5            # Number of initial forward passes to discard
 # ===============================================
 
@@ -15,7 +15,7 @@ def load_single_log(c_val):
     Loads a specific JSONL log file for a given 'c' value.
     Parses steps based on layer reset logic.
     """
-    file_path = os.path.join(LOG_DIR, f"laser_moe_log_c-{c_val}.jsonl")
+    file_path = os.path.join(LOG_DIR, f"laser-{c_val}-3_moe_log.jsonl")
     
     if not os.path.exists(file_path):
         print(f"Warning: File not found: {file_path}")

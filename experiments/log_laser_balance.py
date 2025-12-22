@@ -14,7 +14,7 @@ TENSOR_PARALLEL_SIZE = 1
 MAX_NUM_PROMPTS = 400 
 
 # The list of max_candidates you want to sweep
-CANDIDATE_VALUES = [2, 3, 4, 5, 6]
+CANDIDATE_VALUES = [4, 5, 6]
 # ===============================================
 
 def load_sharegpt_data(file_path, limit=None):
@@ -93,7 +93,7 @@ def run_single_experiment(k):
     additional_config = {
         "laser_configs": laser_config,
         "enable_laser_logging": True,
-        "laser_log_file": f"{log_dir}/laser_moe_log_c-{k}.jsonl"
+        "laser_log_file": f"{log_dir}/laser-{k}-3_moe_log.jsonl"
     }
 
     if os.path.exists(additional_config["laser_log_file"]):

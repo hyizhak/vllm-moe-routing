@@ -14,9 +14,7 @@ BENCHMARK_SCRIPT = "utils/benchmark_serving.py"
 # Load YAML config
 CONFIG_FILE = "combos.yaml"
 
-RESULT_DIR = "mixtral-laser-results"
-
-def run_benchmark(common_args, dataset, dataset_path, input_len, output_len, concurrency, num_prompts, arrival_rate=0):
+def run_benchmark(common_args, result_dir, dataset, dataset_path, input_len, output_len, concurrency, num_prompts, arrival_rate=0):
     """Run benchmark for a single combination of parameters."""
     args = common_args.copy()
     args += ["--dataset-name", dataset]
@@ -35,7 +33,6 @@ def run_benchmark(common_args, dataset, dataset_path, input_len, output_len, con
     if arrival_rate > 0:
         args += ["--request-rate", str(arrival_rate)]
 
-    result_dir = RESULT_DIR
     os.makedirs(result_dir, exist_ok=True)
     dataset_tag = dataset_path if dataset == "hf" else dataset
     dataset_tag = dataset_tag.replace("/", "_").replace("\\", "_").replace(" ", "_")
@@ -65,6 +62,7 @@ def run_benchmark(common_args, dataset, dataset_path, input_len, output_len, con
 def main():
     with open(CONFIG_FILE, "r") as f:
         cfg = yaml.safe_load(f)
+    result_dir = cfg["result_dir"]
     model = cfg["model"]
     base_url = cfg["base_url"]
     tokenizer = cfg["tokenizer"]
@@ -87,7 +85,7 @@ def main():
             for concurrency, num_prompts in cp_pairs:
                 for arrival_rate in arrival_rates:
                     if arrival_rate > concurrency:
-                        run_benchmark(common_args, dataset, dataset_path, input_len, output_len, concurrency, num_prompts, arrival_rate)
+                        run_benchmark(common_args, result_dir, dataset, dataset_path, input_len, output_len, concurrency, num_prompts, arrival_rate)
 
 
 

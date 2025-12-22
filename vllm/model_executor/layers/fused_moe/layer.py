@@ -2089,62 +2089,43 @@ class FusedMoE(CustomOp):
         return s
 
 
-class LaserMoE(FusedMoE):
+class LaserRoutingMixin:
     """
-    A subclass of FusedMoE that implements the LASER (Load- and Score-based Expert Routing) algorithm.
-    
-    This class inherits all the heavy lifting (weight loading, parallel distribution, quantization, and fused kernel execution) from vLLM's native FusedMoE, only injecting the custom state-aware routing logic.
+    A Mixin class that encapsulates the LASER routing logic and state management.
+    Inherit from this class to add LASER capabilities to any FusedMoE-based layer.
     """
 
-    def __init__(
-        self, 
-        laser_config: LaserConfig = None,
-        *args, 
-        **kwargs
-    ):
+    def _setup_laser_routing(self, laser_config: LaserConfig | None, kwargs: dict):
         """
-        Initialize the LaserMoE layer.
-        
-        Args:
-            laser_config: Configuration object for LASER hyperparameters. 
-                          If None, defaults are used.
-            *args, **kwargs: Arguments passed to the standard FusedMoE.
+        Step 1: Configure routing function.
+        Call this BEFORE super().__init__ to inject the routing logic.
         """
-        # 1. Handle Configuration
         self.laser_config = laser_config if laser_config else LaserConfig()
-        
-        # 2. Inject Custom Routing Logic
-        # We intercept the 'custom_routing_function' argument. 
-        # By passing 'self.laser_routing', we bind the method to this instance,
-        # allowing the static routing logic in the base class to access 'self.laser_loads'.
+        # Inject the bound method 'self.laser_routing' into kwargs
         kwargs["custom_routing_function"] = self.laser_routing
-        
-        # 3. Initialize Base Class
-        super().__init__(*args, **kwargs)
 
-        # 4. Load Triton Kernel (if available)
+    def _init_laser_state(self):
+        """
+        Step 2: Initialize buffers and load kernels.
+        Call this AFTER super().__init__ because it relies on self.global_num_experts
+        and requires the nn.Module to be initialized to register buffers.
+        """
+        # 1. Load Triton Kernel
         self.triton_kernel = None
         try:
-            from vllm.triton_utils import tl, triton
-            from .fused_moe import _laser_routing_kernel
+            from vllm.model_executor.layers.fused_moe.fused_moe import _laser_routing_kernel
             self.triton_kernel = _laser_routing_kernel
-            logger.info_once("[LaserMoE] Triton kernel loaded successfully.")
-        except ImportError as e:
-            self.triton_kernel = None
-            logger.warning(f"[LaserMoE] Triton kernel not found, using Python fallback. Error: {e}")
+            logger.info_once(f"[{self.__class__.__name__}] Triton kernel loaded successfully.")
         except Exception as e:
             self.triton_kernel = None
-            logger.warning(f"[LaserMoE] Error loading LaserMoE kernel: {e}")
-        
-        # 5. Initialize State for Load Balancing
-        # We register this as a buffer so it automatically moves to the correct device (GPU)
-        # and is included in state_dict (though usually not saved in checkpoints).
-        # global_num_experts is computed in the parent class __init__.
+            logger.warning(f"[{self.__class__.__name__}] Triton kernel failed: {e}")
+
+        # 2. Register Buffers
+        # Note: self.global_num_experts comes from FusedMoE parent
         self.register_buffer(
             "laser_loads", 
             torch.zeros(self.global_num_experts, dtype=torch.float32)
         )
-
         self.register_buffer("laser_I_L", torch.tensor(1.0))
         self.register_buffer("laser_MV", torch.tensor(0.0))
 
@@ -2156,11 +2137,9 @@ class LaserMoE(FusedMoE):
         renormalize: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        The implementation of the LASER routing algorithm.
+        The shared LASER routing algorithm implementation.
         
-        This method replaces the standard Top-K routing. It balances expert usage 
-        by considering historical load counts when the probability distribution 
-        is not sufficiently sharp.
+        This method replaces the standard Top-K routing. It balances expert usage by considering historical load counts when the probability distribution is not sufficiently sharp.
         """        
         c_param = min(self.laser_config.max_candidates, self.global_num_experts)
         m_param = max(topk, min(self.laser_config.m_choices, c_param))
@@ -2349,6 +2328,37 @@ class LaserMoE(FusedMoE):
                 self.laser_MV.copy_(new_MV)
 
         return topk_weights, topk_ids
+
+
+class LaserMoE(LaserRoutingMixin, FusedMoE):
+    """
+    A subclass of FusedMoE that uses the LASER (Load- and Score-based Expert Routing) algorithm.
+    
+    This class inherits all the heavy lifting (weight loading, parallel distribution, quantization, and fused kernel execution) from vLLM's native FusedMoE, only injecting the custom state-aware routing logic.
+    """
+
+    def __init__(
+        self, 
+        laser_config: LaserConfig = None,
+        *args, 
+        **kwargs
+    ):
+        """
+        Initialize the LaserMoE layer.
+        
+        Args:
+            laser_config: Configuration object for LASER hyperparameters. 
+                          If None, defaults are used.
+            *args, **kwargs: Arguments passed to the standard FusedMoE.
+        """
+        # 1. Setup Config & Inject Routing Function (Before Init)
+        self._setup_laser_routing(laser_config, kwargs)
+        
+        # 2. Initialize Base FusedMoE
+        super().__init__(*args, **kwargs)
+        
+        # 3. Initialize Laser Buffers & Kernel (After Init)
+        self._init_laser_state()
 
 
 def moe_forward(

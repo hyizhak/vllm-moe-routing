@@ -4,13 +4,24 @@ import re
 import pandas as pd
 import matplotlib.pyplot as plt
 
-RESULT_DIRS = ["mixtral-laser-results", "mixtral-fp8-results"]
-OUTPUT_DIRS = ["mixtral-laser-analysis", "mixtral-fp8-analysis"]
+RESULT_DIRS = [
+    "mixtral-fp8-tp2-results",
+    "mixtral-laser-4-3-tp2-results",
+    "mixtral-laser-5-3-tp2-results",
+    "mixtral-laser-6-3-tp2-results"]
+OUTPUT_DIRS = [
+    "mixtral-fp8-tp2-analysis",
+    "mixtral-laser-4-3-tp2-analysis",
+    "mixtral-laser-5-3-tp2-analysis", "mixtral-laser-6-3-tp2-analysis"]
 
 for RESULT_DIR, OUTPUT_DIR in zip(RESULT_DIRS, OUTPUT_DIRS):
+    if not os.path.exists(RESULT_DIR):
+        print(f"Warning: Result directory {RESULT_DIR} not found, skipping.")
+        continue
+        
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-    model = RESULT_DIR.rsplit("_", 1)[0]  # e.g., "llama-1b_tp1"
+    model = RESULT_DIR.rsplit("_", 1)[0]
 
     # ----------------------------------------------------
     # Helper: parse filename
@@ -31,7 +42,7 @@ for RESULT_DIR, OUTPUT_DIR in zip(RESULT_DIRS, OUTPUT_DIRS):
         }
 
     # ----------------------------------------------------
-    # Load all JSON files
+    # Load all JSON files and extract ALL metrics
     # ----------------------------------------------------
     records = []
     for fname in os.listdir(RESULT_DIR):
@@ -41,50 +52,70 @@ for RESULT_DIR, OUTPUT_DIR in zip(RESULT_DIRS, OUTPUT_DIRS):
         if not info:
             continue
         path = os.path.join(RESULT_DIR, fname)
+        
         with open(path, "r") as f:
             data = json.load(f)
-        rec = {
-            **info,
-            "e2el": data.get("mean_e2el_ms"),
-            "ttft": data.get("mean_ttft_ms"),
-            "tpot": data.get("mean_tpot_ms"),
-            "prefill": data.get("mean_prefill_time_ms"),
-            "decode": data.get("mean_decode_time_ms"),
-            "infer": data.get("mean_infer_time_ms"),
-            "queue": data.get("mean_queue_time_ms"),
-            "request_throughput": data.get("request_throughput"),
-        }
+        
+        # Start with the parsed filename info
+        rec = {**info}
+        
+        # Dynamically extract and rename all fields in the JSON
+        for k, v in data.items():
+            new_key = k
+
+            if new_key.startswith("mean_"):
+                new_key = new_key[5:] # remove 'mean_'
+            
+            # Remove '_ms' suffix for cleaner column names
+            if new_key.endswith("_ms"):
+                new_key = new_key[:-3]
+
+            rec[new_key] = v
+            
         records.append(rec)
 
     if not records:
-        raise RuntimeError("No result JSON files found in results/")
+        print(f"No result JSON files found in {RESULT_DIR}")
+        continue
 
     df = pd.DataFrame(records)
-    metrics = [
-        "e2el", "ttft", "tpot", "prefill",
-        "decode", "infer", "queue", "request_throughput"
-    ]
-    titles = {
-        "e2el": "End-to-End Latency (ms)",
-        "ttft": "Time to First Token (ms)",
-        "tpot": "Time per Output Token (ms)",
-        "prefill": "Prefill Time (ms)",
-        "decode": "Decode Time (ms)",
-        "infer": "Inference Time (ms)",
-        "queue": "Queue Time (ms)",
-        "request_throughput": "Throughput (req/s)"
-    }
 
     # ----------------------------------------------------
     # Combined unified table
     # ----------------------------------------------------
     combined_csv = os.path.join(OUTPUT_DIR, "all_results_combined.csv")
+    # Move key identifiers to the front
+    cols = list(df.columns)
+    first_cols = ["dataset", "input_len", "output_len", "arrival_rate"]
+    for c in first_cols:
+        if c in cols:
+            cols.remove(c)
+    df = df[first_cols + cols]
+    
     df.to_csv(combined_csv, index=False)
     print(f"Combined table saved: {combined_csv}")
 
     # ----------------------------------------------------
-    # Plot subgraphs for each dataset/io pair
+    # Plot subgraphs 
     # ----------------------------------------------------
+    
+    metrics_to_plot = [
+        "e2el", "ttft", "tpot", 
+        "prefill_time", "decode_time", "infer_time", 
+        "queue_time", "request_throughput"
+    ]
+    
+    titles = {
+        "e2el": "End-to-End Latency (Mean)",
+        "ttft": "Time to First Token (Mean)",
+        "tpot": "Time per Output Token (Mean)",
+        "prefill_time": "Prefill Time (Mean)",
+        "decode_time": "Decode Time (Mean)",
+        "infer_time": "Inference Time (Mean)",
+        "queue_time": "Queue Time (Mean)",
+        "request_throughput": "Throughput (req/s)"
+    }
+
     for (dataset, input_len, output_len), gdf in df.groupby(["dataset", "input_len", "output_len"]):
         gdf = gdf.sort_values("arrival_rate")
 
@@ -94,16 +125,29 @@ for RESULT_DIR, OUTPUT_DIR in zip(RESULT_DIRS, OUTPUT_DIRS):
         axes = [
             fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[0, 2]),
             fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1]), fig.add_subplot(gs[1, 2]),
-            fig.add_subplot(gs[2, 0]), fig.add_subplot(gs[2, 1:3])  # queue + throughput wide
+            fig.add_subplot(gs[2, 0]), fig.add_subplot(gs[2, 1:3])
         ]
 
-        for i, metric in enumerate(metrics):
+        for i, metric in enumerate(metrics_to_plot):
+            if i >= len(axes): break
             ax = axes[i]
-            ax.plot(gdf["arrival_rate"], gdf[metric], marker="o", color="tab:blue")
-            ax.set_title(titles[metric], fontsize=10)
-            ax.set_xlabel("Arrival Rate (req/s)")
-            ax.set_ylabel("Value")
-            ax.grid(True, linestyle="--", alpha=0.4)
+            
+            if metric in gdf.columns:
+                # Plot Mean
+                ax.plot(gdf["arrival_rate"], gdf[metric], marker="o", color="tab:blue", label="Mean")
+                
+                # Optional: If you want to see P99 on the same plot for Latency metrics
+                p99_metric = f"p99_{metric}"
+                if p99_metric in gdf.columns:
+                    ax.plot(gdf["arrival_rate"], gdf[p99_metric], marker="x", linestyle="--", color="tab:orange", alpha=0.7, label="P99")
+                    ax.legend(fontsize=8)
+
+                ax.set_title(titles.get(metric, metric), fontsize=10)
+                ax.set_xlabel("Arrival Rate (req/s)")
+                ax.set_ylabel("Value")
+                ax.grid(True, linestyle="--", alpha=0.4)
+            else:
+                ax.text(0.5, 0.5, f"{metric} not found", ha='center', va='center')
 
         fig.suptitle(f"{model} | {dataset} | IO = {input_len}x{output_len}", fontsize=14, weight="bold")
         fig.tight_layout(rect=[0, 0, 1, 0.96])
@@ -113,4 +157,4 @@ for RESULT_DIR, OUTPUT_DIR in zip(RESULT_DIRS, OUTPUT_DIRS):
         plt.close()
         print(f"Saved subplot figure: {out_png}")
 
-    print("All dataset/io figures generated successfully.")
+    print(f"All dataset/io figures generated for {RESULT_DIR}.\n")
