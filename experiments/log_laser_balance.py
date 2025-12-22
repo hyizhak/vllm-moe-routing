@@ -83,9 +83,11 @@ def run_single_experiment(k):
     os.makedirs(log_dir, exist_ok=True)
 
     laser_config = {
-        "early":  {"epsilon_high": 0.7159, "t_fix": 0.4, "max_candidates": k},
-        "middle": {"epsilon_high": 0.6419, "t_fix": 0.4, "max_candidates": k},
-        "final":  {"epsilon_high": 0.6285, "t_fix": 0.4, "max_candidates": k}
+        "early":  {"epsilon_high": 0.7159, "t_fix": 0.4},
+        "middle": {"epsilon_high": 0.6419, "t_fix": 0.4},
+        "final":  {"epsilon_high": 0.6285, "t_fix": 0.4},
+        "max_candidates": k,
+        "m_choices": 3,
     }
     
     additional_config = {

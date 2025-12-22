@@ -64,21 +64,22 @@ def _laser_routing_kernel(
     # Pointers
     logits_ptr,          # [M, E]
     loads_ptr,           # [E]
-    noise_ptr,           # [M, E] (Sort Key Noise)
     select_noise_ptr,    # [M, E] (Selection Noise for Random Mode)
+    subsample_noise_ptr, # [M, E] (Noise for M Choises)
     out_weights_ptr,     # [M, K]
     out_indices_ptr,     # [M, K]
     
     # Strides
     stride_logits_m, stride_logits_e,
-    stride_noise_m, stride_noise_e,
     stride_sel_noise_m, stride_sel_noise_e,
+    stride_sub_noise_m, stride_sub_noise_e,
     stride_out_m, stride_out_k,
     
     # Constants / Configs
     n_experts: tl.constexpr,
     top_k: tl.constexpr,
     max_candidates: tl.constexpr, # c_param
+    m_choices: tl.constexpr, # m_param
     epsilon_high: tl.constexpr,
     t_fix: tl.constexpr,
     load_scale_factor: tl.constexpr,
@@ -91,7 +92,6 @@ def _laser_routing_kernel(
     
     logits_row = logits_ptr + pid * stride_logits_m
     loads_ptr_base = loads_ptr
-    noise_row = noise_ptr + pid * stride_noise_m
     
     # 1. Safe Load & Softmax
     # Init with -inf to ensure masked-out elements don't affect Max/Sum
@@ -165,16 +165,31 @@ def _laser_routing_kernel(
                 if c_val > -float('inf'):
                     is_candidate = is_candidate | (off_e == c_idx)
                     temp_sel = tl.where(off_e == c_idx, -float('inf'), temp_sel)
+
+        # Subsample `m_choices` from `is_candidate`
+        sub_noise_row = subsample_noise_ptr + pid * stride_sub_noise_m
+        sub_noise = tl.load(sub_noise_row + off_e * stride_sub_noise_e, mask=mask_e, other=-float('inf'))
+
+        sub_scores = tl.where(is_candidate, sub_noise, -float('inf'))
+        is_subset = (off_e == -1) # Init False
+
+        temp_sub = sub_scores
+        for k in range(m_choices):
+            s_val, s_idx = tl.max(temp_sub, axis=0, return_indices=True)
+            if s_val > -float('inf'):
+                is_subset = is_subset | (off_e == s_idx)
+                temp_sub = tl.where(off_e == s_idx, -float('inf'), temp_sub)
+
+        is_final_candidate = is_subset
         
         # Sort Key Construction
         loads = tl.load(loads_ptr_base + off_e, mask=mask_e, other=0.0)
-        noise = tl.load(noise_row + off_e * stride_noise_e, mask=mask_e, other=0.0)
         
-        # Score = Prob - (Load * Factor) - Noise
-        neg_sort_key = probs - (loads * load_scale_factor) - noise
+        # Score = Prob - (Load * Factor)
+        neg_sort_key = probs - (loads * load_scale_factor)
         
-        final_scores = tl.where(is_candidate, neg_sort_key, -float('inf'))
-        
+        final_scores = tl.where(is_final_candidate, neg_sort_key, -float('inf'))   
+             
         for i in range(top_k):
             best_val, best_idx = tl.max(final_scores, axis=0, return_indices=True)
             

@@ -950,20 +950,19 @@ class LaserConfig:
     Configuration for the LASER routing algorithm.
     
     Args:
-        epsilon_high (float): Threshold for the top-k mass. If the sum of top-k probabilities
-                              is greater than this, the distribution is considered "sharp" 
-                              enough, and we skip LASER (fallback to standard Top-K).
-        t_fix (float): Threshold factor for candidate selection. A generic expert is 
-                       considered a candidate if its score >= t_fix * max_score.
-        load_scale_factor (float): A large constant used to construct the sort key to ensure load balancing takes precedence over score.
+        epsilon_high (float): Threshold for the top-k mass. If the sum of top-k probabilities is greater than this, the distribution is considered "sharp" enough, and we skip LASER (fallback to standard Top-K).
+        t_fix (float): Threshold factor for candidate selection. A generic expert is considered a candidate if its score >= t_fix * max_score.
         max_candidates (int): Maximum number of candidates to consider per token.
+        m_choices (int): Number of experts to subsample.
         load_decay (float): Decay factor for updating expert loads over time.
         mode (LaserMode): The LASER mode to use, either TOP or RANDOM.
         log_metrics (bool): Whether to compute and log LASER metrics.
+        load_scale_factor (float): A large constant used to construct the sort key to ensure load balancing takes precedence over score.
     """
     epsilon_high: float = 0.7
     t_fix: float = 0.6
     max_candidates: int = 4
+    m_choices: int = 3
     load_decay: float = 0.9
     mode: LaserMode = LaserMode.TOP
     log_metrics: bool = False

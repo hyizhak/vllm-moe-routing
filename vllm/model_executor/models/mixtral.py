@@ -372,11 +372,25 @@ class MixtralModel(nn.Module):
             self.enable_laser_logging = vllm_config.additional_config.get("enable_laser_logging", False)
             self.laser_log_file = vllm_config.additional_config.get("laser_log_file", "laser_moe_log.jsonl")
 
+            specific_configs = {}
+            shared_params = {}
+
+            for key, value in raw.items():
+                if isinstance(value, dict):
+                    specific_configs[key] = value
+                else:
+                    shared_params[key] = value
+
             laser_configs = {}
-            for name, cfg_dict in raw.items():
-                if not isinstance(cfg_dict, dict):
-                    raise ValueError(f"laser_configs['{name}'] must be a dict")
-                laser_configs[name] = LaserConfig(**cfg_dict)
+            for name, cfg_dict in specific_configs.items():
+                merged_kwargs = shared_params.copy()
+                merged_kwargs.update(cfg_dict)
+
+                try:
+                    laser_configs[name] = LaserConfig(**merged_kwargs)
+                except TypeError as e:
+                    raise TypeError(f"Error initializing LaserConfig for '{name}': {e}")
+                
                 if self.enable_laser_logging:
                     laser_configs[name].log_metrics = True
 

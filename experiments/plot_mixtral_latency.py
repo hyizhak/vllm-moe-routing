@@ -34,18 +34,18 @@ all_rates = sorted(
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
 
 # ------------------------------------------------------------
-# Left: TPOT
+# Left: E2EL
 # ------------------------------------------------------------
 ax1.plot(
-    df_baseline["arrival_rate"], df_baseline["tpot"],
+    df_baseline["arrival_rate"], df_baseline["e2el"],
     marker="o", linestyle="-", linewidth=2, label="Baseline (Mixtral FP8)"
 )
 ax1.plot(
-    df_laser["arrival_rate"], df_laser["tpot"],
+    df_laser["arrival_rate"], df_laser["e2el"],
     marker="s", linestyle="--", linewidth=2, label="LASER (Ours)"
 )
 
-ax1.set_title("Time Per Output Token (TPOT)", fontsize=14, fontweight="bold")
+ax1.set_title("End-to-End Latency (E2EL)", fontsize=14, fontweight="bold")
 ax1.set_xlabel("Request Rate (req/s)", fontsize=12)
 ax1.set_ylabel("ms / token", fontsize=12)
 ax1.set_xticks(all_rates)
@@ -75,7 +75,7 @@ ax2.legend(fontsize=11)
 plt.tight_layout()
 os.makedirs("plots", exist_ok=True)
 plt.savefig(
-    "plots/mixtral_laser_tpot_and_token_throughput.png",
+    "plots/mixtral_laser_e2el_and_token_throughput.png",
     dpi=300,
     bbox_inches="tight",
 )

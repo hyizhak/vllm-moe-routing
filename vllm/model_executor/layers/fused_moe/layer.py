@@ -2163,6 +2163,7 @@ class LaserMoE(FusedMoE):
         is not sufficiently sharp.
         """        
         c_param = min(self.laser_config.max_candidates, self.global_num_experts)
+        m_param = max(topk, min(self.laser_config.m_choices, c_param))
 
         # gating_output corresponds to router_logits [batch_size, num_experts]
         M, E = gating_output.shape
@@ -2177,27 +2178,32 @@ class LaserMoE(FusedMoE):
         topk_ids = torch.empty(M, topk, dtype=torch.int32, device=gating_output.device)
 
         # Noise Generation & TP Sync
-        token_impact = 1.0 / max(M, 1)
-        load_step = token_impact * self.laser_config.load_scale_factor
-        noise_std = self.laser_config.noise_multiplier * load_step
+        # token_impact = 1.0 / max(M, 1)
+        # load_step = token_impact * self.laser_config.load_scale_factor
+        # noise_std = self.laser_config.noise_multiplier * load_step
 
-        if get_tensor_model_parallel_rank() == 0:
-            noise_sort = torch.randn_like(gating_output) * noise_std
-        else:
-            noise_sort = torch.zeros_like(gating_output)
+        # if get_tensor_model_parallel_rank() == 0:
+        #     noise_sort = torch.randn_like(gating_output) * noise_std
+        # else:
+        #     noise_sort = torch.zeros_like(gating_output)
 
         is_random_mode = self.laser_config.mode == LaserMode.RANDOM
-        if is_random_mode:
-            if get_tensor_model_parallel_rank() == 0:
+
+        if get_tensor_model_parallel_rank() == 0:
+            subsample_noise = torch.rand_like(gating_output)
+            
+            if is_random_mode:
                 select_noise = torch.rand_like(gating_output)
             else:
-                select_noise = torch.zeros_like(gating_output)
+                select_noise = torch.zeros_like(gating_output) # dummy
         else:
-            # dummy tensor
-            select_noise = noise_sort
+            # waiting for broadcast
+            subsample_noise = torch.zeros_like(gating_output)
+            select_noise = torch.zeros_like(gating_output)
 
+        # TP Sync
         if self.tp_size > 1:
-            noise_sort = tensor_model_parallel_all_reduce(noise_sort)
+            subsample_noise = tensor_model_parallel_all_reduce(subsample_noise)
             if is_random_mode:
                 select_noise = tensor_model_parallel_all_reduce(select_noise)
 
@@ -2213,19 +2219,21 @@ class LaserMoE(FusedMoE):
                 self.triton_kernel[grid](
                     logits_ptr=gating_output,
                     loads_ptr=self.laser_loads,
-                    noise_ptr=noise_sort,
                     select_noise_ptr=select_noise,
+                    subsample_noise_ptr=subsample_noise,
                     out_weights_ptr=topk_weights,
                     out_indices_ptr=topk_ids,
                     # Strides
                     stride_logits_m=gating_output.stride(0), stride_logits_e=gating_output.stride(1),
-                    stride_noise_m=noise_sort.stride(0), stride_noise_e=noise_sort.stride(1),
                     stride_sel_noise_m=select_noise.stride(0), stride_sel_noise_e=select_noise.stride(1),
+                    stride_sub_noise_m=subsample_noise.stride(0),
+                    stride_sub_noise_e=subsample_noise.stride(1),
                     stride_out_m=topk_ids.stride(0), stride_out_k=topk_ids.stride(1),
                     # Constants
                     n_experts=E,
                     top_k=topk,
                     max_candidates=c_param,
+                    m_choices=m_param,
                     epsilon_high=self.laser_config.epsilon_high,
                     t_fix=self.laser_config.t_fix,
                     load_scale_factor=self.laser_config.load_scale_factor,
@@ -2254,8 +2262,14 @@ class LaserMoE(FusedMoE):
             sel_scores = sel_scores.masked_fill(~mask_T, -float('inf'))
             
             _, cand_indices = torch.topk(sel_scores, k=c_param, dim=-1)
+
+            # Power of m slections
+            rand_scores_local = torch.gather(subsample_noise, 1, cand_indices)
+            _, local_indices = torch.topk(rand_scores_local, k=m_param, dim=-1)
+            final_subset_indices = torch.gather(cand_indices, 1, local_indices)
+
             is_candidate = torch.zeros_like(mask_T)
-            is_candidate.scatter_(1, cand_indices, True)
+            is_candidate.scatter_(1, final_subset_indices, True)
             is_candidate = is_candidate & mask_T
             
             # Step C: Scoring (Re-use the noise generated above)
@@ -2265,7 +2279,8 @@ class LaserMoE(FusedMoE):
             
             # Construct Sort Key: Smallest is best
             current_loads_term = self.laser_loads.unsqueeze(0) * self.laser_config.load_scale_factor
-            sort_keys = current_loads_term - probs + noise_sort
+            # sort_keys = current_loads_term - probs + noise_sort
+            sort_keys = current_loads_term - probs
             
             # Mask non-candidates to +inf (so they are last)
             sort_keys = sort_keys.masked_fill(~is_candidate, float('inf'))
