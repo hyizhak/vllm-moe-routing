@@ -49,7 +49,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.model_executor.layers.fused_moe import SharedFusedMoE
+from vllm.model_executor.layers.fused_moe import SharedFusedMoE, SharedLaserMoE, LaserConfig
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -237,6 +237,9 @@ class DeepseekV2MoE(nn.Module):
         parallel_config: ParallelConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        laser_config: LaserConfig | None = None,
+        enable_logging: bool = False,
+        log_file: str = "laser_moe_log.txt",
     ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -305,34 +308,72 @@ class DeepseekV2MoE(nn.Module):
                 prefix=f"{prefix}.shared_experts",
             )
 
-        self.experts = SharedFusedMoE(
-            shared_experts=self.shared_experts,
-            gate=self.gate,
-            num_experts=config.n_routed_experts,
-            top_k=config.num_experts_per_tok,
-            hidden_size=config.hidden_size,
-            intermediate_size=config.moe_intermediate_size,
-            reduce_results=False,
-            renormalize=config.norm_topk_prob,
-            quant_config=quant_config,
-            use_grouped_topk=True,
-            num_expert_group=getattr(config, "n_group", 1),
-            topk_group=getattr(config, "topk_group", 1),
-            prefix=f"{prefix}.experts",
-            scoring_func=getattr(config, "scoring_func", "softmax"),
-            # we do scaling outside, set factor to 1.0 to avoid double mul
-            # aiter applies routed_scaling_factor internally
-            routed_scaling_factor=1.0
-            if not self.is_rocm_aiter_moe_enabled
-            else self.routed_scaling_factor,
-            e_score_correction_bias=self.gate.e_score_correction_bias,
-            enable_eplb=self.enable_eplb,
-            num_redundant_experts=self.n_redundant_experts,
-            is_sequence_parallel=self.is_sequence_parallel,
-            n_shared_experts=config.n_shared_experts
-            if self.is_fusion_moe_shared_experts_enabled
-            else None,
-        )
+        self.laser_config = laser_config
+        self.enable_logging = enable_logging
+
+        if enable_logging:
+            import re
+            layer_match = re.search(r"\.layers\.(\d+)\.", prefix)
+            self.layer_idx = int(layer_match.group(1)) if layer_match else -1
+            self.log_file = log_file
+
+        if self.laser_config:
+            self.experts = SharedLaserMoE(
+                shared_experts=self.shared_experts,
+                gate=self.gate,
+                num_experts=config.n_routed_experts,
+                top_k=config.num_experts_per_tok,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                reduce_results=False,
+                renormalize=config.norm_topk_prob,
+                quant_config=quant_config,
+                use_grouped_topk=True,
+                num_expert_group=getattr(config, "n_group", 1),
+                topk_group=getattr(config, "topk_group", 1),
+                prefix=f"{prefix}.experts",
+                scoring_func=getattr(config, "scoring_func", "softmax"),
+                routed_scaling_factor=1.0
+                if not self.is_rocm_aiter_moe_enabled
+                else self.routed_scaling_factor,
+                e_score_correction_bias=self.gate.e_score_correction_bias,
+                enable_eplb=self.enable_eplb,
+                num_redundant_experts=self.n_redundant_experts,
+                is_sequence_parallel=self.is_sequence_parallel,
+                n_shared_experts=config.n_shared_experts
+                if self.is_fusion_moe_shared_experts_enabled
+                else None,
+                laser_config=self.laser_config,
+            )
+        else:
+            self.experts = SharedFusedMoE(
+                shared_experts=self.shared_experts,
+                gate=self.gate,
+                num_experts=config.n_routed_experts,
+                top_k=config.num_experts_per_tok,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                reduce_results=False,
+                renormalize=config.norm_topk_prob,
+                quant_config=quant_config,
+                use_grouped_topk=True,
+                num_expert_group=getattr(config, "n_group", 1),
+                topk_group=getattr(config, "topk_group", 1),
+                prefix=f"{prefix}.experts",
+                scoring_func=getattr(config, "scoring_func", "softmax"),
+                # we do scaling outside, set factor to 1.0 to avoid double mul
+                # aiter applies routed_scaling_factor internally
+                routed_scaling_factor=1.0
+                if not self.is_rocm_aiter_moe_enabled
+                else self.routed_scaling_factor,
+                e_score_correction_bias=self.gate.e_score_correction_bias,
+                enable_eplb=self.enable_eplb,
+                num_redundant_experts=self.n_redundant_experts,
+                is_sequence_parallel=self.is_sequence_parallel,
+                n_shared_experts=config.n_shared_experts
+                if self.is_fusion_moe_shared_experts_enabled
+                else None,
+            )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
@@ -383,6 +424,29 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states = self.experts.maybe_all_reduce_tensor_model_parallel(
                 final_hidden_states
             )
+
+        if self.enable_logging and hasattr(self.experts, "laser_MV") and hasattr(self.experts, "laser_I_L"):
+            try:
+                import json
+                # Move tensors to CPU and get python float values
+                # Note: .item() causes a GPU-CPU sync which impacts performance
+                mv_val = self.experts.laser_MV.item()
+                il_val = self.experts.laser_I_L.item()
+
+                log_entry = {
+                    # "timestamp": time.time(),
+                    "layer": self.layer_idx,
+                    "mv": mv_val,
+                    "il": il_val,
+                    # "pid": os.getpid()
+                }
+
+                # Append to JSONL file
+                with open(self.log_file, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(log_entry) + "\n")
+            except Exception:
+                # Silently ignore errors to prevent crashing the inference
+                pass
 
         return final_hidden_states.view(num_tokens, hidden_dim)
 
@@ -1075,6 +1139,9 @@ class DeepseekV2DecoderLayer(nn.Module):
         prefix: str,
         config: DeepseekV2Config | None = None,
         topk_indices_buffer: torch.Tensor | None = None,
+        laser_config: LaserConfig | None = None,
+        enable_logging: bool = False,
+        log_file: str = "laser_moe_log.txt",
     ) -> None:
         super().__init__()
 
@@ -1135,6 +1202,9 @@ class DeepseekV2DecoderLayer(nn.Module):
                 parallel_config=parallel_config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
+                laser_config=laser_config,
+                enable_logging=enable_logging,
+                log_file=log_file,
             )
         else:
             self.mlp = DeepseekV2MLP(
@@ -1208,6 +1278,46 @@ class DeepseekV2Model(nn.Module):
         self.device = current_platform.device_type
 
         self.vocab_size = config.vocab_size
+
+        self.enable_laser_logging = False
+        self.laser_log_file = None
+
+        # parse LASER config groups if any
+        if "laser_configs" in vllm_config.additional_config:
+            raw = vllm_config.additional_config["laser_configs"]
+
+            if not isinstance(raw, dict):
+                raise ValueError("laser_configs must be a dict of name → config_dict")
+
+            self.enable_laser_logging = vllm_config.additional_config.get("enable_laser_logging", False)
+            self.laser_log_file = vllm_config.additional_config.get("laser_log_file", "laser_moe_log.jsonl")
+
+            specific_configs = {}
+            shared_params = {}
+
+            for key, value in raw.items():
+                if isinstance(value, dict):
+                    specific_configs[key] = value
+                else:
+                    shared_params[key] = value
+
+            laser_configs = {}
+            for name, cfg_dict in specific_configs.items():
+                merged_kwargs = shared_params.copy()
+                merged_kwargs.update(cfg_dict)
+
+                try:
+                    laser_configs[name] = LaserConfig(**merged_kwargs)
+                except TypeError as e:
+                    raise TypeError(f"Error initializing LaserConfig for '{name}': {e}")
+                
+                if self.enable_laser_logging:
+                    laser_configs[name].log_metrics = True
+
+            assert len(laser_configs) == 3, "Expected 3 LASER configs for early, middle, and final layers."
+
+            self.laser_configs = laser_configs
+
         self.is_v32 = hasattr(config, "index_topk")
         if self.is_v32:
             topk_tokens = config.index_topk
@@ -1229,10 +1339,30 @@ class DeepseekV2Model(nn.Module):
             )
         else:
             self.embed_tokens = PPMissingLayer()
+
+        def get_layer_config(prefix: str) -> LaserConfig | None:
+            if not hasattr(self, "laser_configs"):
+                return None
+            
+            try:
+                layer_idx = int(prefix.split(".")[-1])
+            except ValueError:
+                return None
+            
+            if layer_idx < config.num_hidden_layers // 3:
+                return self.laser_configs["early"]
+            elif layer_idx < 2 * config.num_hidden_layers // 3:
+                return self.laser_configs["middle"]
+            else:
+                return self.laser_configs["final"]
+
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: DeepseekV2DecoderLayer(
-                vllm_config, prefix, topk_indices_buffer=topk_indices_buffer
+                vllm_config, prefix, topk_indices_buffer=topk_indices_buffer,
+                laser_config=get_layer_config(prefix),
+                enable_logging=self.enable_laser_logging,
+                log_file=self.laser_log_file,
             ),
             prefix=f"{prefix}.layers",
         )

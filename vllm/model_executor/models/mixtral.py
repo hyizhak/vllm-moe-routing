@@ -398,8 +398,6 @@ class MixtralModel(nn.Module):
 
             self.laser_configs = laser_configs
 
-
-
         parallel_config = vllm_config.parallel_config
 
         self.config = config
