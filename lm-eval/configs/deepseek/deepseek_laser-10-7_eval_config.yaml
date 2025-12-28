@@ -26,30 +26,28 @@ evaluation:
     mmlu: |
       You are a highly knowledgeable assistant. Please choose the best answer to the following question. 
       Respond only with the letter corresponding to the correct choice: A, B, C, or D.
-  output_path: ./mixtral-fp8-results     # Directory to save the output JSON results
+  output_path: ./deepseek-laser-10-7-results     # Directory to save the output JSON results
 
 # vLLM Model Arguments
 # These will be formatted into the single string required by --model_args
 vllm_args:
-  pretrained: neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8  # Path to local model or HF Model ID
+  pretrained: deepseek-ai/DeepSeek-V2-Lite-Chat  # Path to local model or HF Model ID
   tensor_parallel_size: 1    # Number of GPUs to use
-  quantization: compressed-tensors
   dtype: auto                # Data type (auto, float16, bfloat16)
   gpu_memory_utilization: 0.9 # Ratio of GPU memory to reserve for the model
   trust_remote_code: true    # Required for some models like Qwen/ChatGLM
   max_model_len: 4096        # Force a maximum context length
   enforce_eager: true       # Set to true to disable CUDA Graphs
-  # additional_config:
-  #   laser_configs:
-  #     early:
-  #       epsilon_high: 0.7159
-  #       t_fix: 0.4
-  #       max_candidates: 4
-  #     middle:
-  #       epsilon_high: 0.6419
-  #       t_fix: 0.4
-  #       max_candidates: 4
-  #     final:
-  #       epsilon_high: 0.6285
-  #       t_fix: 0.4
-  #       max_candidates: 4
+  additional_config:
+    laser_configs:
+      early:
+        epsilon_high: 0.4
+        t_fix: 0.8
+      middle:
+        epsilon_high: 0.4
+        t_fix: 0.8
+      final:
+        epsilon_high: 0.4
+        t_fix: 0.8
+      max_candidates: 10
+      m_choices: 7

@@ -30,6 +30,12 @@ def run_evaluation(config_path="eval_config.yaml"):
     eval_cfg = config.get("evaluation", {})
     vllm_args = config.get("vllm_args", {})
 
+    output_path = eval_cfg.get("output_path")
+    # skip if output_path already exists
+    if output_path and os.path.exists(output_path):
+        print(f"[skip] output already exists: {output_path}")
+        return
+
     # Build model_args dictionary for vLLM
     model_args_dict = vllm_args.copy()
 
@@ -108,7 +114,6 @@ def run_evaluation(config_path="eval_config.yaml"):
     # -----------------------------------------------------------
     # Save all-task results to a JSON file
     # -----------------------------------------------------------
-    output_path = eval_cfg.get("output_path")
     if output_path:
         os.makedirs(output_path, exist_ok=True)
         out_file = os.path.join(output_path, "results_all_tasks.json")
@@ -126,5 +131,6 @@ def run_evaluation(config_path="eval_config.yaml"):
 if __name__ == "__main__":
     # Usage: python run_eval.py [config.yaml]
     config_files = sys.argv[1:] if len(sys.argv) > 1 else ["eval_config.yaml"]
+    config_files = [c for c in config_files if os.path.isfile(c)]
     for cfg_file in config_files:
         run_evaluation(cfg_file)
