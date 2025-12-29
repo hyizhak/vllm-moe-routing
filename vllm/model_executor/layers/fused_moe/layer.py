@@ -2104,6 +2104,16 @@ class LaserRoutingMixin:
         # Inject the bound method 'self.laser_routing' into kwargs
         kwargs["custom_routing_function"] = self.laser_routing
 
+        if kwargs.get("use_grouped_topk", False):
+            logger.info_once(f"[{self.__class__.__name__}] Overriding use_grouped_topk=False to enable LASER.")
+            pass
+        kwargs["use_grouped_topk"] = False
+
+        if kwargs.get("e_score_correction_bias") is not None:
+            logger.info_once(f"[{self.__class__.__name__}] Removing e_score_correction_bias to enable LASER.")
+            pass
+        kwargs["e_score_correction_bias"] = None
+
     def _init_laser_state(self):
         """
         Step 2: Initialize buffers and load kernels.
@@ -2221,7 +2231,7 @@ class LaserRoutingMixin:
                 )
                 use_fallback = False
             except Exception as e:
-                logger.warning(f"[LaserMoE] Triton kernel failed, using Python fallback. Error: {e}")
+                logger.warning(f"[{self.__class__.__name__}] Triton kernel failed, using Python fallback. Error: {e}")
                 use_fallback = True
         
         if use_fallback:
