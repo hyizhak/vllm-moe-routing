@@ -2165,36 +2165,33 @@ class LaserRoutingMixin:
         # =========================================================
 
         # Prepare output tensors
-        topk_weights = torch.empty(M, topk, dtype=torch.float32, device=gating_output.device)
-        topk_ids = torch.empty(M, topk, dtype=torch.int32, device=gating_output.device)
+        topk_weights = torch.zeros(M, topk, dtype=torch.float32, device=gating_output.device)
+        topk_ids = torch.zeros(M, topk, dtype=torch.int32, device=gating_output.device)
 
         # Noise Generation & TP Sync
-        # token_impact = 1.0 / max(M, 1)
-        # load_step = token_impact * self.laser_config.load_scale_factor
-        # noise_std = self.laser_config.noise_multiplier * load_step
-
-        # if get_tensor_model_parallel_rank() == 0:
-        #     noise_sort = torch.randn_like(gating_output) * noise_std
-        # else:
-        #     noise_sort = torch.zeros_like(gating_output)
+        token_impact = 1.0 / max(M, 1)
+        load_step = token_impact * self.laser_config.load_scale_factor
+        noise_std = self.laser_config.noise_multiplier * load_step
 
         is_random_mode = self.laser_config.mode == LaserMode.RANDOM
 
         if get_tensor_model_parallel_rank() == 0:
+            noise_sort = torch.randn_like(gating_output) * noise_std
             subsample_noise = torch.rand_like(gating_output)
-            
             if is_random_mode:
                 select_noise = torch.rand_like(gating_output)
             else:
-                select_noise = torch.zeros_like(gating_output) # dummy
+                select_noise = torch.zeros_like(gating_output)
         else:
             # waiting for broadcast
+            noise_sort = torch.zeros_like(gating_output)
             subsample_noise = torch.zeros_like(gating_output)
             select_noise = torch.zeros_like(gating_output)
 
         # TP Sync
         if self.tp_size > 1:
             subsample_noise = tensor_model_parallel_all_reduce(subsample_noise)
+            noise_sort = tensor_model_parallel_all_reduce(noise_sort)
             if is_random_mode:
                 select_noise = tensor_model_parallel_all_reduce(select_noise)
 
@@ -2212,6 +2209,7 @@ class LaserRoutingMixin:
                     loads_ptr=self.laser_loads,
                     select_noise_ptr=select_noise,
                     subsample_noise_ptr=subsample_noise,
+                    sort_noise_ptr=noise_sort,
                     out_weights_ptr=topk_weights,
                     out_indices_ptr=topk_ids,
                     # Strides
@@ -2219,6 +2217,7 @@ class LaserRoutingMixin:
                     stride_sel_noise_m=select_noise.stride(0), stride_sel_noise_e=select_noise.stride(1),
                     stride_sub_noise_m=subsample_noise.stride(0),
                     stride_sub_noise_e=subsample_noise.stride(1),
+                    stride_sort_noise_m=noise_sort.stride(0), stride_sort_noise_e=noise_sort.stride(1),
                     stride_out_m=topk_ids.stride(0), stride_out_k=topk_ids.stride(1),
                     # Constants
                     n_experts=E,
@@ -2270,8 +2269,8 @@ class LaserRoutingMixin:
             
             # Construct Sort Key: Smallest is best
             current_loads_term = self.laser_loads.unsqueeze(0) * self.laser_config.load_scale_factor
-            # sort_keys = current_loads_term - probs + noise_sort
-            sort_keys = current_loads_term - probs
+            sort_keys = current_loads_term - probs + noise_sort
+            # sort_keys = current_loads_term - probs
             
             # Mask non-candidates to +inf (so they are last)
             sort_keys = sort_keys.masked_fill(~is_candidate, float('inf'))

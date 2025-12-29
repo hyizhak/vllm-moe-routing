@@ -66,6 +66,7 @@ def _laser_routing_kernel(
     loads_ptr,           # [E]
     select_noise_ptr,    # [M, E] (Selection Noise for Random Mode)
     subsample_noise_ptr, # [M, E] (Noise for M Choises)
+    sort_noise_ptr,      # [M, E] (Noise for Sorting)
     out_weights_ptr,     # [M, K]
     out_indices_ptr,     # [M, K]
     
@@ -73,6 +74,7 @@ def _laser_routing_kernel(
     stride_logits_m, stride_logits_e,
     stride_sel_noise_m, stride_sel_noise_e,
     stride_sub_noise_m, stride_sub_noise_e,
+    stride_sort_noise_m, stride_sort_noise_e,
     stride_out_m, stride_out_k,
     
     # Constants / Configs
@@ -97,9 +99,6 @@ def _laser_routing_kernel(
     # Init with -inf to ensure masked-out elements don't affect Max/Sum
     logits = tl.load(logits_row + off_e * stride_logits_e, mask=mask_e, other=-float('inf'))
     
-    # Explicitly enforce mask (just in case 'other' didn't catch edge cases in some triton versions)
-    logits = tl.where(mask_e, logits, -float('inf'))
-    
     logits_max = tl.max(logits, axis=0)
     logits_stabilized = logits - logits_max
     numerator = tl.exp(logits_stabilized)
@@ -117,7 +116,8 @@ def _laser_routing_kernel(
     
     for i in range(top_k):
         max_val, max_idx = tl.max(temp_probs_A, axis=0, return_indices=True)
-        if i == 0: baseline_max_score = max_val
+        if i == 0: 
+            baseline_max_score = max_val
         topk_mass += max_val
         is_baseline_topk = is_baseline_topk | (off_e == max_idx)
         # Mask out picked
@@ -184,11 +184,14 @@ def _laser_routing_kernel(
         
         # Sort Key Construction
         loads = tl.load(loads_ptr_base + off_e, mask=mask_e, other=0.0)
+
+        sort_noise_row = sort_noise_ptr + pid * stride_sort_noise_m
+        sort_noise = tl.load(sort_noise_row + off_e * stride_sort_noise_e, mask=mask_e, other=0.0)
         
-        # Score = Prob - (Load * Factor)
-        neg_sort_key = probs - (loads * load_scale_factor)
+        # Score = Prob - (Load * Factor) - Noise
+        neg_sort_key = probs - (loads * load_scale_factor) - sort_noise
         
-        final_scores = tl.where(is_final_candidate, neg_sort_key, -float('inf'))   
+        final_scores = tl.where(is_final_candidate, neg_sort_key, -float('inf'))
              
         for i in range(top_k):
             best_val, best_idx = tl.max(final_scores, axis=0, return_indices=True)
@@ -197,14 +200,15 @@ def _laser_routing_kernel(
             # Fallback to 0 to avoid crash, though this implies algorithm failure.
             # In Triton we can't easily assert, but we can clamp index.
             # (Ideally we should fallback to baseline if this happens, but hard to branch here)
+            safe_idx = tl.where((best_idx < 0) | (best_idx >= n_experts), 0, best_idx)
             
-            tl.store(out_i_row + i * stride_out_k, best_idx)
+            tl.store(out_i_row + i * stride_out_k, safe_idx)
             
-            # Retrieve original prob. Using max(0) to ensure positive weight.
-            picked_prob = tl.sum(tl.where(off_e == best_idx, probs, 0.0))
+            # Retrieve original prob. 
+            picked_prob = tl.sum(tl.where(off_e == safe_idx, probs, 0.0))
             tl.store(out_w_row + i * stride_out_k, picked_prob)
             
-            final_scores = tl.where(off_e == best_idx, -float('inf'), final_scores)
+            final_scores = tl.where(off_e == safe_idx, -float('inf'), final_scores)
 
 
 @triton.jit

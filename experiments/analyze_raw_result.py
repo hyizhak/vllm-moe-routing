@@ -5,14 +5,29 @@ import pandas as pd
 import matplotlib.pyplot as plt
 
 RESULT_DIRS = [
-    "mixtral-fp8-tp2-results",
-    "mixtral-laser-4-3-tp2-results",
-    "mixtral-laser-5-3-tp2-results",
-    "mixtral-laser-6-3-tp2-results"]
+    # "mixtral-fp8-tp2-results",
+    "mixtral-laser-6-4-tp2-results",
+    "mixtral-laser-6-5-tp2-results",
+    "mixtral-laser-6-3-tp2-results"
+]
 OUTPUT_DIRS = [
-    "mixtral-fp8-tp2-analysis",
-    "mixtral-laser-4-3-tp2-analysis",
-    "mixtral-laser-5-3-tp2-analysis", "mixtral-laser-6-3-tp2-analysis"]
+    # "mixtral-fp8-tp2-analysis",
+    "mixtral-laser-6-4-tp2-analysis",
+    "mixtral-laser-6-5-tp2-analysis", "mixtral-laser-6-3-tp2-analysis"
+]
+
+# RESULT_DIRS = [
+#     "deepseek-tp2-results",
+#     "deepseek-laser-10-7-tp2-results",
+#     "deepseek-laser-10-8-tp2-results",
+#     "deepseek-laser-10-9-tp2-results"
+# ]
+# OUTPUT_DIRS = [
+#     "deepseek-tp2-analysis",
+#     "deepseek-laser-10-7-tp2-analysis",
+#     "deepseek-laser-10-8-tp2-analysis",
+#     "deepseek-laser-10-9-tp2-analysis"
+# ]
 
 for RESULT_DIR, OUTPUT_DIR in zip(RESULT_DIRS, OUTPUT_DIRS):
     if not os.path.exists(RESULT_DIR):

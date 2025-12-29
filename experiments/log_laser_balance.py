@@ -8,13 +8,14 @@ from utils.dataset_utils import format_gsm8k_prompt
 
 # ================= Configuration =================
 MODEL_PATH = "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8"
+# MODEL_PATH = "deepseek-ai/DeepSeek-V2-Lite-Chat"
 # DATASET_PATH = "/home/hyizhan/data/ShareGPT_V3_unfiltered_cleaned_split.json"
 DATASET_PATH = "openai/gsm8k"
 TENSOR_PARALLEL_SIZE = 1  
 MAX_NUM_PROMPTS = 400 
 
-# The list of max_candidates you want to sweep
-CANDIDATE_VALUES = [4, 5, 6]
+# The list of values to sweep
+CANDIDATE_VALUES = [3, 4, 5]
 # ===============================================
 
 def load_sharegpt_data(file_path, limit=None):
@@ -83,17 +84,17 @@ def run_single_experiment(k):
     os.makedirs(log_dir, exist_ok=True)
 
     laser_config = {
-        "early":  {"epsilon_high": 0.7159, "t_fix": 0.4},
-        "middle": {"epsilon_high": 0.6419, "t_fix": 0.4},
-        "final":  {"epsilon_high": 0.6285, "t_fix": 0.4},
-        "max_candidates": k,
-        "m_choices": 3,
+        "early":  {"epsilon_high": 0.72, "t_fix":0.0},
+        "middle": {"epsilon_high": 0.75, "t_fix":0.0},
+        "final":  {"epsilon_high": 0.8, "t_fix":0.0},
+        "max_candidates": 6,
+        "m_choices": k,
     }
     
     additional_config = {
         "laser_configs": laser_config,
         "enable_laser_logging": True,
-        "laser_log_file": f"{log_dir}/laser-{k}-3_moe_log.jsonl"
+        "laser_log_file": f"{log_dir}/mixtral-laser-6-{k}_moe_log.jsonl"
     }
 
     if os.path.exists(additional_config["laser_log_file"]):
@@ -117,12 +118,12 @@ def run_single_experiment(k):
             max_tokens=256,
         )
 
-        print(f"Running generation for c={k}...")
+        print(f"Running generation for m={k}...")
         outputs = llm.generate(prompts, sampling_params)
-        print(f"Experiment c={k} finished. Processed {len(outputs)} requests.")
+        print(f"Experiment m={k} finished. Processed {len(outputs)} requests.")
         
     except Exception as e:
-        print(f"! Error in experiment c={k}: {e}")
+        print(f"! Error in experiment m={k}: {e}")
         raise e
 
 def main():
@@ -136,7 +137,7 @@ def main():
         
         # Check if process exited cleanly
         if p.exitcode != 0:
-            print(f"Process for c={k} failed with exit code {p.exitcode}")
+            print(f"Process for m={k} failed with exit code {p.exitcode}")
         
         # Optional: Cool down GPU
         time.sleep(2)
