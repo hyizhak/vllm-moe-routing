@@ -359,6 +359,22 @@ class MixtralModel(nn.Module):
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
 
+        parallel_config = vllm_config.parallel_config
+
+        self.config = config
+        self.quant_config = quant_config
+
+        self.vocab_size = config.vocab_size
+        self.org_vocab_size = config.vocab_size
+
+        self.embed_tokens = VocabParallelEmbedding(
+            self.vocab_size,
+            config.hidden_size,
+        )
+
+        self.enable_eplb = parallel_config.enable_eplb
+        self.num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
+
         self.enable_laser_logging = False
         self.laser_log_file = None
 
@@ -397,22 +413,6 @@ class MixtralModel(nn.Module):
             assert len(laser_configs) == 3, "Expected 3 LASER configs for early, middle, and final layers."
 
             self.laser_configs = laser_configs
-
-        parallel_config = vllm_config.parallel_config
-
-        self.config = config
-        self.quant_config = quant_config
-
-        self.vocab_size = config.vocab_size
-        self.org_vocab_size = config.vocab_size
-
-        self.embed_tokens = VocabParallelEmbedding(
-            self.vocab_size,
-            config.hidden_size,
-        )
-
-        self.enable_eplb = parallel_config.enable_eplb
-        self.num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
 
         def get_layer_config(prefix: str) -> LaserConfig | None:
             if not hasattr(self, "laser_configs"):

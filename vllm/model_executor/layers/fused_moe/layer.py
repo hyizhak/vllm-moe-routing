@@ -2114,6 +2114,8 @@ class LaserRoutingMixin:
             pass
         kwargs["e_score_correction_bias"] = None
 
+        kwargs["scoring_func"] = "softmax"
+
     def _init_laser_state(self):
         """
         Step 2: Initialize buffers and load kernels.

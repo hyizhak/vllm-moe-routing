@@ -42,7 +42,7 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
-from vllm.model_executor.layers.fused_moe import FusedMoE
+from vllm.model_executor.layers.fused_moe import FusedMoE, LaserMoE, LaserConfig
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -123,6 +123,9 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         self,
         vllm_config: VllmConfig,
         prefix: str = "",
+        laser_config: LaserConfig | None = None,
+        enable_logging: bool = False,
+        log_file: str = "laser_moe_log.txt",
     ):
         super().__init__()
 
@@ -160,20 +163,46 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             self.physical_expert_start + self.n_local_physical_experts
         )
 
-        self.experts = FusedMoE(
-            num_experts=self.n_routed_experts,
-            top_k=config.num_experts_per_tok,
-            hidden_size=config.hidden_size,
-            intermediate_size=config.moe_intermediate_size,
-            reduce_results=True,
-            renormalize=config.norm_topk_prob,
-            quant_config=quant_config,
-            prefix=f"{prefix}.experts",
-            enable_eplb=self.enable_eplb,
-            num_redundant_experts=self.n_redundant_experts,
-            is_sequence_parallel=self.is_sequence_parallel,
-            routing_method_type=RoutingMethodType.Renormalize,
-        )
+        self.laser_config = laser_config
+        self.enable_logging = enable_logging
+
+        if enable_logging:
+            import re
+            layer_match = re.search(r"\.layers\.(\d+)\.", prefix)
+            self.layer_idx = int(layer_match.group(1)) if layer_match else -1
+            self.log_file = log_file
+
+        if self.laser_config:
+            self.experts = LaserMoE(
+                num_experts=self.n_routed_experts,
+                top_k=config.num_experts_per_tok,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                reduce_results=True,
+                renormalize=config.norm_topk_prob,
+                quant_config=quant_config,
+                prefix=f"{prefix}.experts",
+                enable_eplb=self.enable_eplb,
+                num_redundant_experts=self.n_redundant_experts,
+                is_sequence_parallel=self.is_sequence_parallel,
+                routing_method_type=RoutingMethodType.Renormalize,
+                laser_config=self.laser_config,
+            )
+        else:
+            self.experts = FusedMoE(
+                num_experts=self.n_routed_experts,
+                top_k=config.num_experts_per_tok,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                reduce_results=True,
+                renormalize=config.norm_topk_prob,
+                quant_config=quant_config,
+                prefix=f"{prefix}.experts",
+                enable_eplb=self.enable_eplb,
+                num_redundant_experts=self.n_redundant_experts,
+                is_sequence_parallel=self.is_sequence_parallel,
+                routing_method_type=RoutingMethodType.Renormalize,
+            )
 
         self.gate = ReplicatedLinear(
             config.hidden_size,
@@ -205,6 +234,29 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
                 final_hidden_states, 0
             )
             final_hidden_states = final_hidden_states[:num_tokens]
+
+        if self.enable_logging and hasattr(self.experts, "laser_MV") and hasattr(self.experts, "laser_I_L"):
+            try:
+                import json
+                # Move tensors to CPU and get python float values
+                # Note: .item() causes a GPU-CPU sync which impacts performance
+                mv_val = self.experts.laser_MV.item()
+                il_val = self.experts.laser_I_L.item()
+
+                log_entry = {
+                    # "timestamp": time.time(),
+                    "layer": self.layer_idx,
+                    "mv": mv_val,
+                    "il": il_val,
+                    # "pid": os.getpid()
+                }
+
+                # Append to JSONL file
+                with open(self.log_file, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(log_entry) + "\n")
+            except Exception:
+                # Silently ignore errors to prevent crashing the inference
+                pass
 
         # return to 1d if input is 1d
         return final_hidden_states.squeeze(0) if is_input_1d else final_hidden_states
@@ -315,7 +367,14 @@ class Qwen3MoeAttention(nn.Module):
 
 
 class Qwen3MoeDecoderLayer(nn.Module):
-    def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
+    def __init__(
+        self,
+        vllm_config: VllmConfig, 
+        prefix: str = "",
+        laser_config: LaserConfig | None = None,
+        enable_logging: bool = False,
+        log_file: str = "laser_moe_log.txt",
+    ) -> None:
         super().__init__()
 
         config = vllm_config.model_config.hf_text_config
@@ -351,7 +410,11 @@ class Qwen3MoeDecoderLayer(nn.Module):
             config.num_experts > 0 and (layer_idx + 1) % config.decoder_sparse_step == 0
         ):
             self.mlp = Qwen3MoeSparseMoeBlock(
-                vllm_config=vllm_config, prefix=f"{prefix}.mlp"
+                vllm_config=vllm_config,
+                prefix=f"{prefix}.mlp", 
+                laser_config=laser_config,
+                enable_logging=enable_logging,
+                log_file=log_file,
             )
         else:
             self.mlp = Qwen3MoeMLP(
@@ -409,9 +472,71 @@ class Qwen3MoeModel(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.embed_tokens",
         )
+
+        self.enable_laser_logging = False
+        self.laser_log_file = None
+
+        # parse LASER config groups if any
+        if "laser_configs" in vllm_config.additional_config:
+            raw = vllm_config.additional_config["laser_configs"]
+
+            if not isinstance(raw, dict):
+                raise ValueError("laser_configs must be a dict of name → config_dict")
+
+            self.enable_laser_logging = vllm_config.additional_config.get("enable_laser_logging", False)
+            self.laser_log_file = vllm_config.additional_config.get("laser_log_file", "laser_moe_log.jsonl")
+
+            specific_configs = {}
+            shared_params = {}
+
+            for key, value in raw.items():
+                if isinstance(value, dict):
+                    specific_configs[key] = value
+                else:
+                    shared_params[key] = value
+
+            laser_configs = {}
+            for name, cfg_dict in specific_configs.items():
+                merged_kwargs = shared_params.copy()
+                merged_kwargs.update(cfg_dict)
+
+                try:
+                    laser_configs[name] = LaserConfig(**merged_kwargs)
+                except TypeError as e:
+                    raise TypeError(f"Error initializing LaserConfig for '{name}': {e}")
+                
+                if self.enable_laser_logging:
+                    laser_configs[name].log_metrics = True
+
+            assert len(laser_configs) == 3, "Expected 3 LASER configs for early, middle, and final layers."
+
+            self.laser_configs = laser_configs
+
+        def get_layer_config(prefix: str) -> LaserConfig | None:
+            if not hasattr(self, "laser_configs"):
+                return None
+            
+            try:
+                layer_idx = int(prefix.split(".")[-1])
+            except ValueError:
+                return None
+            
+            if layer_idx < config.num_hidden_layers // 3:
+                return self.laser_configs["early"]
+            elif layer_idx < 2 * config.num_hidden_layers // 3:
+                return self.laser_configs["middle"]
+            else:
+                return self.laser_configs["final"]
+            
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
-            lambda prefix: Qwen3MoeDecoderLayer(vllm_config=vllm_config, prefix=prefix),
+            lambda prefix: Qwen3MoeDecoderLayer(
+                vllm_config=vllm_config,
+                prefix=prefix,
+                laser_config=get_layer_config(prefix),
+                enable_logging=self.enable_laser_logging,
+                log_file=self.laser_log_file,
+            ),
             prefix=f"{prefix}.layers",
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
