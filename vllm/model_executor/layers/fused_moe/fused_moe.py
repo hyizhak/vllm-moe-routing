@@ -69,6 +69,7 @@ def _laser_routing_kernel(
     sort_noise_ptr,      # [M, E] (Noise for Sorting)
     out_weights_ptr,     # [M, K]
     out_indices_ptr,     # [M, K]
+    counts_ptr,          # [E]
     
     # Strides
     stride_logits_m, stride_logits_e,
@@ -203,6 +204,8 @@ def _laser_routing_kernel(
             safe_idx = tl.where((best_idx < 0) | (best_idx >= n_experts), 0, best_idx)
             
             tl.store(out_i_row + i * stride_out_k, safe_idx)
+
+            tl.atomic_add(counts_ptr + safe_idx, 1.0)
             
             # Retrieve original prob. 
             picked_prob = tl.sum(tl.where(off_e == safe_idx, probs, 0.0))

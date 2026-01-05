@@ -63,6 +63,7 @@ from benchmark_dataset import (
     BurstGPTDataset,
     ConversationDataset,
     HuggingFaceDataset,
+    GSM8KDataset,
     InstructCoderDataset,
     MTBenchDataset,
     NextEditPredictionDataset,
@@ -757,7 +758,11 @@ def main(args: argparse.Namespace):
     elif args.dataset_name == "hf":
         # all following datasets are implemented from the
         # HuggingFaceDataset base class
-        if args.dataset_path in VisionArenaDataset.SUPPORTED_DATASET_PATHS:
+        if args.dataset_path in GSM8KDataset.SUPPORTED_DATASET_PATHS:
+            dataset_class = GSM8KDataset
+            args.hf_split = "train"
+            args.hf_subset = "main"
+        elif args.dataset_path in VisionArenaDataset.SUPPORTED_DATASET_PATHS:
             dataset_class = VisionArenaDataset
             args.hf_split = "train"
             args.hf_subset = None

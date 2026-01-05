@@ -16,7 +16,7 @@ def load_single_log(model, c_val, m_value):
     Loads a specific JSONL log file for a given 'c' value.
     Parses steps based on layer reset logic.
     """
-    file_path = os.path.join(LOG_DIR, f"{model}-laser-{c_val}-{m_value}_moe_log.jsonl")
+    file_path = os.path.join(LOG_DIR, f"{model}-laser-{c_val}-{m_value}_moe_chunked_log.jsonl")
     
     if not os.path.exists(file_path):
         print(f"Warning: File not found: {file_path}")
@@ -48,9 +48,6 @@ def load_single_log(model, c_val, m_value):
     
     # Filter Warmup: Keep only steps AFTER the warmup period
     df_clean = df[df['step'] > WARMUP_STEPS].copy()
-    # Filter Anormalies: Remove rows with integer 'mv' or 'il'
-    df_clean = df_clean[~(df_clean['mv'] % 1 == 0.0)]
-    df_clean = df_clean[~(df_clean['il'] % 1 == 0.0)]
     
     return df_clean
 
@@ -144,7 +141,7 @@ def main(model, c_value):
         ax2.grid(True, linestyle='--', alpha=0.6)
     
     plt.tight_layout()
-    plt.savefig(f"plots/{model}_laser_balance_analysis.png", dpi=300)
+    plt.savefig(f"plots/{model}_laser_chunked_balance_analysis.png", dpi=300)
 
 if __name__ == "__main__":
     model = sys.argv[1] if len(sys.argv) > 1 else "mixtral"

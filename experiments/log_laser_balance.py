@@ -89,12 +89,14 @@ def run_single_experiment(k):
         "final":  {"epsilon_high": 0.8, "t_fix":0.0},
         "max_candidates": 6,
         "m_choices": k,
+        "noise_multiplier": 4.0,
+        "chunk_size": 128,
     }
     
     additional_config = {
         "laser_configs": laser_config,
         "enable_laser_logging": True,
-        "laser_log_file": f"{log_dir}/mixtral-laser-6-{k}_moe_log.jsonl"
+        "laser_log_file": f"{log_dir}/mixtral-laser-6-{k}_moe_chunked_log.jsonl"
     }
 
     if os.path.exists(additional_config["laser_log_file"]):
@@ -108,6 +110,7 @@ def run_single_experiment(k):
             trust_remote_code=True,
             enforce_eager=True,
             additional_config=additional_config,
+            # max_num_batched_tokens=32,
             # Optional: adjust memory util if needed
             # gpu_memory_utilization=0.90 
         )

@@ -960,12 +960,13 @@ class LaserConfig:
         load_scale_factor (float): A large constant used to construct the sort key to ensure load balancing takes precedence over score.
     """
     epsilon_high: float = 0.7
-    t_fix: float = 0.6
+    t_fix: float = 0.
     max_candidates: int = 4
     m_choices: int = 3
+    chunk_size: int = 32
     load_decay: float = 0.9
     mode: LaserMode = LaserMode.TOP
     log_metrics: bool = False
     load_scale_factor: float = 1e6
-    noise_multiplier: float = 5.0
+    noise_multiplier: float = 0.0
 

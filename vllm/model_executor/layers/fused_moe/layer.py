@@ -2160,6 +2160,10 @@ class LaserRoutingMixin:
         M, E = gating_output.shape
         gating_output = gating_output.to(torch.float32)
 
+        chunk_size = getattr(self.laser_config, "chunk_size", 0)
+        if chunk_size <= 0:
+            chunk_size = M
+
         # =========================================================
         # 1. Common Setup
         # =========================================================
@@ -2202,35 +2206,70 @@ class LaserRoutingMixin:
 
         if self.triton_kernel is not None:
             try:
+                working_loads = self.laser_loads.clone()
+
                 BLOCK_SIZE = max(1 << (E - 1).bit_length(), 128)
-                grid = (M, )
-                self.triton_kernel[grid](
-                    logits_ptr=gating_output,
-                    loads_ptr=self.laser_loads,
-                    select_noise_ptr=select_noise,
-                    subsample_noise_ptr=subsample_noise,
-                    sort_noise_ptr=noise_sort,
-                    out_weights_ptr=topk_weights,
-                    out_indices_ptr=topk_ids,
-                    # Strides
-                    stride_logits_m=gating_output.stride(0), stride_logits_e=gating_output.stride(1),
-                    stride_sel_noise_m=select_noise.stride(0), stride_sel_noise_e=select_noise.stride(1),
-                    stride_sub_noise_m=subsample_noise.stride(0),
-                    stride_sub_noise_e=subsample_noise.stride(1),
-                    stride_sort_noise_m=noise_sort.stride(0), stride_sort_noise_e=noise_sort.stride(1),
-                    stride_out_m=topk_ids.stride(0), stride_out_k=topk_ids.stride(1),
-                    # Constants
-                    n_experts=E,
-                    top_k=topk,
-                    max_candidates=c_param,
-                    m_choices=m_param,
-                    epsilon_high=self.laser_config.epsilon_high,
-                    t_fix=self.laser_config.t_fix,
-                    load_scale_factor=self.laser_config.load_scale_factor,
-                    is_random_mode=int(is_random_mode),
-                    BLOCK_SIZE=BLOCK_SIZE,
-                )
+                for start_idx in range(0, M, chunk_size):
+                    end_idx = min(start_idx + chunk_size, M)
+                    current_batch = end_idx - start_idx
+                    grid = (current_batch, )
+
+                    chunk_counts_buffer = torch.zeros(
+                        self.global_num_experts, 
+                        device=gating_output.device, 
+                        dtype=torch.float32
+                    )
+
+                    s_logits = gating_output[start_idx:end_idx]
+                    s_sel_noise = select_noise[start_idx:end_idx] if is_random_mode else select_noise # dummy slice
+                    s_sub_noise = subsample_noise[start_idx:end_idx]
+                    s_sort_noise = noise_sort[start_idx:end_idx]
+
+                    s_out_weights = topk_weights[start_idx:end_idx]
+                    s_out_ids = topk_ids[start_idx:end_idx]
+
+                    self.triton_kernel[grid](
+                        logits_ptr=s_logits,
+                        loads_ptr=working_loads,
+                        select_noise_ptr=s_sel_noise,
+                        subsample_noise_ptr=s_sub_noise,
+                        sort_noise_ptr=s_sort_noise,
+                        out_weights_ptr=s_out_weights,
+                        out_indices_ptr=s_out_ids,
+                        counts_ptr=chunk_counts_buffer,
+                        # Strides
+                        stride_logits_m=s_logits.stride(0), stride_logits_e=s_logits.stride(1),
+                        stride_sel_noise_m=s_sel_noise.stride(0), stride_sel_noise_e=s_sel_noise.stride(1),
+                        stride_sub_noise_m=s_sub_noise.stride(0), stride_sub_noise_e=s_sub_noise.stride(1),
+                        stride_sort_noise_m=s_sort_noise.stride(0), stride_sort_noise_e=s_sort_noise.stride(1),
+                        stride_out_m=s_out_weights.stride(0), stride_out_k=s_out_weights.stride(1),
+                        # Constants
+                        n_experts=E,
+                        top_k=topk,
+                        max_candidates=c_param,
+                        m_choices=m_param,
+                        epsilon_high=self.laser_config.epsilon_high,
+                        t_fix=self.laser_config.t_fix,
+                        load_scale_factor=self.laser_config.load_scale_factor,
+                        is_random_mode=int(is_random_mode),
+                        BLOCK_SIZE=BLOCK_SIZE,
+                    )
+
+                    if end_idx < M:
+                        chunk_counts = chunk_counts_buffer
+                        
+                        # TP Sync 
+                        if self.tp_size > 1:
+                            chunk_counts = tensor_model_parallel_all_reduce(chunk_counts)
+                        
+                        # Update Working Loads
+                        total = chunk_counts.sum().clamp_min(1.0)
+                        batch_frac = chunk_counts / total
+                        decay = self.laser_config.load_decay
+                        working_loads.mul_(decay).add_(batch_frac * (1.0 - decay))
+
                 use_fallback = False
+                
             except Exception as e:
                 logger.warning(f"[{self.__class__.__name__}] Triton kernel failed, using Python fallback. Error: {e}")
                 use_fallback = True
@@ -2238,51 +2277,103 @@ class LaserRoutingMixin:
         if use_fallback:
             probs = F.softmax(gating_output, dim=-1)
 
-            # Step A: Baseline
-            base_weights, base_indices = torch.topk(probs, topk, dim=-1)
-            topk_mass = base_weights.sum(dim=-1)
-            needs_laser = topk_mass < self.laser_config.epsilon_high
-            
-            # Step B: Filter Candidates
-            threshold = base_weights[:, 0:1] * self.laser_config.t_fix
-            mask_T = probs >= threshold
-            mask_T.scatter_(1, base_indices, True)
-            
-            sel_scores = select_noise if is_random_mode else probs
-            sel_scores = sel_scores.masked_fill(~mask_T, -float('inf'))
-            
-            _, cand_indices = torch.topk(sel_scores, k=c_param, dim=-1)
+            working_loads = self.laser_loads.clone()
 
-            # Power of m slections
-            rand_scores_local = torch.gather(subsample_noise, 1, cand_indices)
-            _, local_indices = torch.topk(rand_scores_local, k=m_param, dim=-1)
-            final_subset_indices = torch.gather(cand_indices, 1, local_indices)
+            # Initialize lists to collect results from chunks
+            all_weights_list = []
+            all_ids_list = []
 
-            is_candidate = torch.zeros_like(mask_T)
-            is_candidate.scatter_(1, final_subset_indices, True)
-            is_candidate = is_candidate & mask_T
-            
-            # Step C: Scoring (Re-use the noise generated above)
-            # Key = (Load * Factor) - Prob + Noise
-            # We select Smallest Key => Largest (-Key)
-            # Triton kernel used Negated Key logic, here we stick to Python logic
-            
-            # Construct Sort Key: Smallest is best
-            current_loads_term = self.laser_loads.unsqueeze(0) * self.laser_config.load_scale_factor
-            sort_keys = current_loads_term - probs + noise_sort
-            # sort_keys = current_loads_term - probs
-            
-            # Mask non-candidates to +inf (so they are last)
-            sort_keys = sort_keys.masked_fill(~is_candidate, float('inf'))
-            
-            # Select Final (Smallest Key)
-            _, topk_ids = torch.topk(sort_keys, topk, dim=-1, largest=False)
-            topk_weights = torch.gather(probs, 1, topk_ids)
-            
-            # Merge Results
-            mask_exp = needs_laser.unsqueeze(1).expand(-1, topk)
-            topk_ids = torch.where(mask_exp, topk_ids, base_indices).to(torch.int32)
-            topk_weights = torch.where(mask_exp, topk_weights, base_weights)
+            for start_idx in range(0, M, chunk_size):
+                end_idx = min(start_idx + chunk_size, M)
+
+                # 1. Slice Inputs for this chunk
+                chunk_probs = probs[start_idx:end_idx]
+                chunk_sel_noise = select_noise[start_idx:end_idx] if is_random_mode else None # Optimize slice
+                chunk_sub_noise = subsample_noise[start_idx:end_idx]
+                chunk_noise_sort = noise_sort[start_idx:end_idx]
+                
+                # --- Step A: Baseline (Top-K on Raw Probs) ---
+                chunk_base_weights, chunk_base_indices = torch.topk(chunk_probs, topk, dim=-1)
+                chunk_topk_mass = chunk_base_weights.sum(dim=-1)
+                chunk_needs_laser = chunk_topk_mass < self.laser_config.epsilon_high
+                
+                # --- Step B: Filter Candidates ---
+                threshold = chunk_base_weights[:, 0:1] * self.laser_config.t_fix
+                mask_T = chunk_probs >= threshold
+                mask_T.scatter_(1, chunk_base_indices, True)
+                
+                # Select Noise logic
+                if is_random_mode:
+                    c_scores = chunk_sel_noise
+                else:
+                    c_scores = chunk_probs
+                
+                c_scores = c_scores.masked_fill(~mask_T, -float('inf'))
+                
+                _, chunk_cand_indices = torch.topk(c_scores, k=c_param, dim=-1)
+
+                # Power of m selections
+                rand_scores_local = torch.gather(chunk_sub_noise, 1, chunk_cand_indices)
+                _, local_indices = torch.topk(rand_scores_local, k=m_param, dim=-1)
+                final_subset_indices = torch.gather(chunk_cand_indices, 1, local_indices)
+
+                is_candidate = torch.zeros_like(mask_T)
+                is_candidate.scatter_(1, final_subset_indices, True)
+                is_candidate = is_candidate & mask_T
+                
+                # --- Step C: Scoring with DYNAMIC LOAD ---
+                current_loads_term = working_loads.unsqueeze(0) * self.laser_config.load_scale_factor
+                
+                sort_keys = current_loads_term - chunk_probs + chunk_noise_sort
+                
+                # Mask non-candidates
+                sort_keys = sort_keys.masked_fill(~is_candidate, float('inf'))
+                
+                # Select Final
+                _, chunk_topk_ids = torch.topk(sort_keys, topk, dim=-1, largest=False)
+                chunk_topk_weights = torch.gather(chunk_probs, 1, chunk_topk_ids)
+                
+                # Merge Results (Fallback to baseline if LASER not needed)
+                mask_exp = chunk_needs_laser.unsqueeze(1).expand(-1, topk)
+                chunk_final_ids = torch.where(mask_exp, chunk_topk_ids, chunk_base_indices).to(torch.int32)
+                chunk_final_weights = torch.where(mask_exp, chunk_topk_weights, chunk_base_weights)
+                
+                # Collect results
+                all_weights_list.append(chunk_final_weights)
+                all_ids_list.append(chunk_final_ids)
+
+                # --- Intra-Batch Load Update ---
+                # Only perform this if we have more chunks coming
+                if end_idx < M:
+                    # We must simulate the load update so the next chunk sees it.
+                    # This logic mirrors the global update logic at the end of the function.
+                    with torch.no_grad():
+                        flat_indices = chunk_final_ids.view(-1)
+                        chunk_counts = torch.zeros(
+                            self.global_num_experts, 
+                            device=flat_indices.device, 
+                            dtype=torch.float32
+                        )
+                        ones = torch.ones_like(flat_indices, dtype=torch.float32)
+                        chunk_counts.scatter_add_(0, flat_indices, ones)
+
+                        # [Important]: If using TP, we must sync here to get global view,
+                        # otherwise Herding protection is only local.
+                        if self.tp_size > 1:
+                            chunk_counts = tensor_model_parallel_all_reduce(chunk_counts)
+
+                        # Calculate fraction relative to this chunk
+                        # Note: Avoid div by zero if chunk is somehow empty (unlikely)
+                        curr_total = chunk_counts.sum().clamp_min(1.0)
+                        chunk_frac = chunk_counts / curr_total
+                        
+                        # Apply EMA update to working_loads
+                        decay = self.laser_config.load_decay
+                        working_loads.mul_(decay).add_(chunk_frac * (1.0 - decay))
+
+            # Concatenate all chunks to form the full batch result
+            topk_weights = torch.cat(all_weights_list, dim=0)
+            topk_ids = torch.cat(all_ids_list, dim=0)
         
         # =========================================================
         # 4. Common Final
