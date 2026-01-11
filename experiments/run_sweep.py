@@ -84,8 +84,7 @@ def main():
         for input_len, output_len in io_pairs:
             for concurrency, num_prompts in cp_pairs:
                 for arrival_rate in arrival_rates:
-                    if arrival_rate > concurrency:
-                        run_benchmark(common_args, result_dir, dataset, dataset_path, input_len, output_len, concurrency, num_prompts, arrival_rate)
+                    run_benchmark(common_args, result_dir, dataset, dataset_path, input_len, output_len, concurrency, num_prompts, arrival_rate)
 
 
 

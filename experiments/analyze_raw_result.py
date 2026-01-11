@@ -5,15 +5,16 @@ import pandas as pd
 import matplotlib.pyplot as plt
 
 RESULT_DIRS = [
-    # "mixtral-fp8-tp2-results",
-    "mixtral-laser-6-4-tp2-results",
-    "mixtral-laser-6-5-tp2-results",
-    "mixtral-laser-6-3-tp2-results"
+    "mixtral-fp8-tp2-results",
+    "mixtral-laser-6-4-results",
+    "mixtral-laser-6-5-results",
+    "mixtral-laser-6-3-results"
 ]
 OUTPUT_DIRS = [
-    # "mixtral-fp8-tp2-analysis",
-    "mixtral-laser-6-4-tp2-analysis",
-    "mixtral-laser-6-5-tp2-analysis", "mixtral-laser-6-3-tp2-analysis"
+    "mixtral-fp8-tp2-analysis",
+    "mixtral-laser-6-4-analysis",
+    "mixtral-laser-6-5-analysis",
+    "mixtral-laser-6-3-analysis"
 ]
 
 # RESULT_DIRS = [

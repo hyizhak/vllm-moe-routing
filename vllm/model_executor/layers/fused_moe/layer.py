@@ -2206,9 +2206,14 @@ class LaserRoutingMixin:
 
         if self.triton_kernel is not None:
             try:
-                working_loads = self.laser_loads.clone()
-
+                # working_loads = self.laser_loads.clone()
+                working_loads = torch.zeros(
+                    self.global_num_experts, 
+                    device=gating_output.device, 
+                    dtype=torch.float32
+                )
                 BLOCK_SIZE = max(1 << (E - 1).bit_length(), 128)
+
                 for start_idx in range(0, M, chunk_size):
                     end_idx = min(start_idx + chunk_size, M)
                     current_batch = end_idx - start_idx
@@ -2228,9 +2233,10 @@ class LaserRoutingMixin:
                     s_out_weights = topk_weights[start_idx:end_idx]
                     s_out_ids = topk_ids[start_idx:end_idx]
 
+                    working_loads_fraction = working_loads / max(start_idx, 1)
                     self.triton_kernel[grid](
                         logits_ptr=s_logits,
-                        loads_ptr=working_loads,
+                        loads_ptr=working_loads_fraction,
                         select_noise_ptr=s_sel_noise,
                         subsample_noise_ptr=s_sub_noise,
                         sort_noise_ptr=s_sort_noise,
@@ -2263,10 +2269,7 @@ class LaserRoutingMixin:
                             chunk_counts = tensor_model_parallel_all_reduce(chunk_counts)
                         
                         # Update Working Loads
-                        total = chunk_counts.sum().clamp_min(1.0)
-                        batch_frac = chunk_counts / total
-                        decay = self.laser_config.load_decay
-                        working_loads.mul_(decay).add_(batch_frac * (1.0 - decay))
+                        working_loads.add_(chunk_counts)
 
                 use_fallback = False
                 
@@ -2277,7 +2280,12 @@ class LaserRoutingMixin:
         if use_fallback:
             probs = F.softmax(gating_output, dim=-1)
 
-            working_loads = self.laser_loads.clone()
+            # working_loads = self.laser_loads.clone()
+            working_loads = torch.zeros(
+                self.global_num_experts, 
+                device=gating_output.device, 
+                dtype=torch.float32
+            )
 
             # Initialize lists to collect results from chunks
             all_weights_list = []
@@ -2322,7 +2330,8 @@ class LaserRoutingMixin:
                 is_candidate = is_candidate & mask_T
                 
                 # --- Step C: Scoring with DYNAMIC LOAD ---
-                current_loads_term = working_loads.unsqueeze(0) * self.laser_config.load_scale_factor
+                working_loads_fraction = working_loads / max(start_idx, 1)
+                current_loads_term = working_loads_fraction.unsqueeze(0) * self.laser_config.load_scale_factor
                 
                 sort_keys = current_loads_term - chunk_probs + chunk_noise_sort
                 
@@ -2362,14 +2371,7 @@ class LaserRoutingMixin:
                         if self.tp_size > 1:
                             chunk_counts = tensor_model_parallel_all_reduce(chunk_counts)
 
-                        # Calculate fraction relative to this chunk
-                        # Note: Avoid div by zero if chunk is somehow empty (unlikely)
-                        curr_total = chunk_counts.sum().clamp_min(1.0)
-                        chunk_frac = chunk_counts / curr_total
-                        
-                        # Apply EMA update to working_loads
-                        decay = self.laser_config.load_decay
-                        working_loads.mul_(decay).add_(chunk_frac * (1.0 - decay))
+                        working_loads.add_(chunk_counts)
 
             # Concatenate all chunks to form the full batch result
             topk_weights = torch.cat(all_weights_list, dim=0)

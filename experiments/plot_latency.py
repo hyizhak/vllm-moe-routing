@@ -9,9 +9,9 @@ import itertools  # For automatic cycling of colors and markers
 # ------------------------------------------------------------
 # 1. Change laser_data to a list of file paths
 laser_files = [
-    "mixtral-laser-6-3-tp2-analysis/all_results_combined.csv",
-    "mixtral-laser-6-4-tp2-analysis/all_results_combined.csv",
-    "mixtral-laser-6-5-tp2-analysis/all_results_combined.csv",
+    "mixtral-laser-6-3-analysis/all_results_combined.csv",
+    "mixtral-laser-6-4-analysis/all_results_combined.csv",
+    "mixtral-laser-6-5-analysis/all_results_combined.csv",
 ]
 # laser_files = [
 #     "deepseek-laser-10-7-tp2-analysis/all_results_combined.csv",
@@ -92,7 +92,7 @@ linestyles = itertools.cycle(['--', '-.', ':']) # Cycle linestyles
 
 # --- Plot Baseline (Reference) ---
 ax1.plot(
-    df_baseline["arrival_rate"], df_baseline["p99_e2el"],
+    df_baseline["arrival_rate"], df_baseline["e2el"],
     marker=baseline_marker, linestyle=baseline_style, color=baseline_color,
     linewidth=2.5, label="Baseline (Mixtral)", zorder=10
 )
@@ -113,7 +113,7 @@ for i, df in enumerate(dfs_laser):
     
     # Plot E2EL
     ax1.plot(
-        df["arrival_rate"], df["p99_e2el"],
+        df["arrival_rate"], df["e2el"],
         marker=marker, linestyle=style, color=color,
         linewidth=2, label=label, alpha=0.8
     )
@@ -130,7 +130,7 @@ for i, df in enumerate(dfs_laser):
 # ------------------------------------------------------------
 
 # Left: E2EL
-ax1.set_title("p99 End-to-End Latency (E2EL)", fontsize=14, fontweight="bold")
+ax1.set_title("Mean End-to-End Latency (E2EL)", fontsize=14, fontweight="bold")
 ax1.set_xlabel("Request Rate (req/s)", fontsize=12)
 ax1.set_ylabel("ms / token", fontsize=12)
 ax1.set_xticks(all_rates)

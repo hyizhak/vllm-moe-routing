@@ -1,118 +1,218 @@
+import argparse
 import json
 import os
 import multiprocessing
 import time
+
 from vllm import LLM, SamplingParams
 from datasets import load_dataset
 from utils.dataset_utils import format_gsm8k_prompt
 
-# ================= Configuration =================
-MODEL_PATH = "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8"
-# MODEL_PATH = "deepseek-ai/DeepSeek-V2-Lite-Chat"
-# DATASET_PATH = "/home/hyizhan/data/ShareGPT_V3_unfiltered_cleaned_split.json"
-DATASET_PATH = "openai/gsm8k"
-TENSOR_PARALLEL_SIZE = 1  
-MAX_NUM_PROMPTS = 400 
+# ================= Global Configuration =================
 
-# The list of values to sweep
+# Maximum number of prompts to evaluate
+MAX_NUM_PROMPTS = 1000
+
+# Dataset configuration (currently GSM8K only)
+DATASET_NAME = "openai/gsm8k"
+DATASET_CONFIG = "main"
+DATASET_SPLIT = "test"
+
+# Tensor parallelism
+TENSOR_PARALLEL_SIZE = 1
+
 CANDIDATE_VALUES = [3, 4, 5]
-# ===============================================
 
-def load_sharegpt_data(file_path, limit=None):
-    print(f"Loading dataset from {file_path}...")
-    with open(file_path, 'r', encoding='utf-8') as f:
-        dataset = json.load(f)
-    
-    prompts = []
-    for entry in dataset:
-        if "conversations" not in entry: continue
-        convs = entry["conversations"]
-        if not convs: continue
-        
-        first_prompt = None
-        for msg in convs:
-            if msg["from"] in ["human", "user"]:
-                first_prompt = msg["value"]
-                break
-        
-        if first_prompt:
-            prompts.append(first_prompt)
-        if limit and len(prompts) >= limit:
-            break
-    print(f"Loaded {len(prompts)} prompts.")
-    return prompts
+# Per-model configuration registry.
+# You can tune each model's path and LASER parameters here.
+MODEL_CONFIGS = {
+    "mixtral": {
+        "model_path": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
+        "laser_stage_params": {
+            "early":  {"epsilon_high": 1.0, "t_fix": 0.0},
+            "middle": {"epsilon_high": 1.0, "t_fix": 0.0},
+            "final":  {"epsilon_high": 1.0, "t_fix": 0.0},
+        },
+        # Shared LASER parameters across stages
+        "laser_common_params": {
+            "max_candidates": 6,
+            "noise_multiplier": 0.0,
+            "chunk_size": 32,
+        },
+        "candidate_m_values": [3, 4, 5],
+    },
+    "deepseek": {
+        "model_path": "deepseek-ai/DeepSeek-V2-Lite-Chat",
+        "laser_stage_params": {
+            "early":  {"epsilon_high": 1.0, "t_fix": 0.0},
+            "middle": {"epsilon_high": 1.0, "t_fix": 0.0},
+            "final":  {"epsilon_high": 1.0, "t_fix": 0.0},
+        },
+        "laser_common_params": {
+            "max_candidates": 24,
+            "noise_multiplier": 0.0,
+            "chunk_size": 32,
+        },
+        "candidate_m_values": [9, 12, 15],
+    },
+    "qwen": {
+        "model_path": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+        "laser_stage_params": {
+            "early":  {"epsilon_high": 0.8, "t_fix": 0.0},
+            "middle": {"epsilon_high": 0.8, "t_fix": 0.0},
+            "final":  {"epsilon_high": 0.8, "t_fix": 0.0},
+        },
+        "laser_common_params": {
+            "max_candidates": 32,
+            "noise_multiplier": 0.0,
+            "chunk_size": 32,
+        },
+        "candidate_m_values": [10, 12, 14, 16, 18, 20],
+    },
+}
 
-def load_gsm8k_data(file_path, limit=None):
+
+# ================= Data Loading =================
+
+def load_gsm8k_data(dataset_name: str,
+                    dataset_config: str,
+                    dataset_split: str,
+                    limit: int | None = None) -> list[str]:
     """
     Load GSM8K dataset from HuggingFace and format prompts.
+
+    Parameters
+    ----------
+    dataset_name : str
+        Name of the dataset on HuggingFace (e.g. "openai/gsm8k").
+    dataset_config : str
+        Dataset configuration (e.g. "main").
+    dataset_split : str
+        Split to use (e.g. "test").
+    limit : int or None
+        Optional maximum number of prompts to load.
+
+    Returns
+    -------
+    prompts : list of str
+        List of formatted prompts.
     """
-    print(f"Loading GSM8K dataset from HuggingFace...")
-    
-    # Load the "main" config of GSM8K, using the "test" split (standard for eval)
-    dataset = load_dataset(file_path, "main", split="test")
-    
-    prompts = []
-    for i, entry in enumerate(dataset):
-        if limit and len(prompts) >= limit:
+    print(f"Loading GSM8K dataset '{dataset_name}' (config='{dataset_config}', split='{dataset_split}')...")
+
+    dataset = load_dataset(dataset_name, dataset_config, split=dataset_split)
+
+    prompts: list[str] = []
+    for entry in dataset:
+        if limit is not None and len(prompts) >= limit:
             break
-            
+
         question = entry["question"]
-        
-        # Construct the standard GSM8K Prompt format
         prompt_text = format_gsm8k_prompt(question)
-        
         prompts.append(prompt_text)
 
     print(f"Loaded {len(prompts)} prompts from GSM8K.")
     return prompts
 
-def run_single_experiment(k):
+
+# ================= Core Experiment Logic =================
+
+def build_laser_config(model_cfg: dict, m_choices: int) -> dict:
     """
-    Run a single inference session with a specific max_candidates value.
-    This function will be run in a separate process.
+    Build the LASER configuration dictionary for a given model and m_choices.
+
+    Parameters
+    ----------
+    model_cfg : dict
+        Configuration entry from MODEL_CONFIGS for the selected model.
+    m_choices : int
+        The value of m_choices to use in this run.
+
+    Returns
+    -------
+    laser_config : dict
+        The final LASER configuration to be passed via additional_config.
     """
-    print(f"\n{'='*40}")
-    print(f"Starting Experiment with max_candidates = {k}")
-    print(f"{'='*40}")
+    stage_params = model_cfg["laser_stage_params"]
+    common_params = model_cfg["laser_common_params"]
 
-    # 1. Prepare Data inside the process
-    prompts = load_gsm8k_data(DATASET_PATH, limit=MAX_NUM_PROMPTS)
+    laser_config = {
+        "early": stage_params["early"],
+        "middle": stage_params["middle"],
+        "final": stage_params["final"],
+        # Shared LASER keys
+        "max_candidates": common_params["max_candidates"],
+        "m_choices": m_choices,
+        "noise_multiplier": common_params["noise_multiplier"],
+        "chunk_size": common_params["chunk_size"],
+    }
+    return laser_config
 
-    # 2. Construct the Config dynamically
 
+def run_single_experiment(model_name: str,
+                          model_cfg: dict,
+                          m_choices: int) -> None:
+    """
+    Run a single inference experiment for a specific model and m_choices.
+
+    This function is intended to be run in a separate process so that
+    GPU memory is cleaned up after each sweep.
+
+    Parameters
+    ----------
+    model_name : str
+        Key of the model in MODEL_CONFIGS ("mixtral", "deepseek", "qwen", ...).
+    model_cfg : dict
+        The configuration entry for the given model.
+    m_choices : int
+        Value of m_choices to sweep (used in LASER).
+    """
+    print("\n" + "=" * 60)
+    print(f"Starting experiment for model='{model_name}' with m_choices={m_choices}")
+    print("=" * 60)
+
+    # 1. Prepare data inside the process
+    prompts = load_gsm8k_data(
+        dataset_name=DATASET_NAME,
+        dataset_config=DATASET_CONFIG,
+        dataset_split=DATASET_SPLIT,
+        limit=MAX_NUM_PROMPTS,
+    )
+
+    # 2. Build LASER configuration and additional_config
     log_dir = "balancing_log"
     os.makedirs(log_dir, exist_ok=True)
 
-    laser_config = {
-        "early":  {"epsilon_high": 0.72, "t_fix":0.0},
-        "middle": {"epsilon_high": 0.75, "t_fix":0.0},
-        "final":  {"epsilon_high": 0.8, "t_fix":0.0},
-        "max_candidates": 6,
-        "m_choices": k,
-        "noise_multiplier": 4.0,
-        "chunk_size": 128,
-    }
-    
-    additional_config = {
+    laser_config = build_laser_config(model_cfg, m_choices)
+
+    additional_config = dict(model_cfg.get("additional_config_base", {}))
+    additional_config.update({
         "laser_configs": laser_config,
         "enable_laser_logging": True,
-        "laser_log_file": f"{log_dir}/mixtral-laser-6-{k}_moe_chunked_log.jsonl"
-    }
+        "laser_log_file": os.path.join(
+            log_dir,
+            f"{model_name}-laser-"
+            f"{laser_config['max_candidates']}-{m_choices}_moe_chunked_log.jsonl",
+        ),
+    })
 
-    if os.path.exists(additional_config["laser_log_file"]):
-        os.remove(additional_config["laser_log_file"])
+    # Remove previous log file if exists
+    log_file = additional_config["laser_log_file"]
+    if os.path.exists(log_file):
+        os.remove(log_file)
 
-    # 3. Initialize vLLM
+    # 3. Initialize vLLM and run generation
     try:
         llm = LLM(
-            model=MODEL_PATH,
+            model=model_cfg["model_path"],
             tensor_parallel_size=TENSOR_PARALLEL_SIZE,
             trust_remote_code=True,
             enforce_eager=True,
             additional_config=additional_config,
+            max_model_len=8192,
+            # Example: adjust if you want to cap packed tokens
             # max_num_batched_tokens=32,
-            # Optional: adjust memory util if needed
-            # gpu_memory_utilization=0.90 
+            # Example: control GPU memory utilization
+            # gpu_memory_utilization=0.90,
         )
 
         sampling_params = SamplingParams(
@@ -121,31 +221,74 @@ def run_single_experiment(k):
             max_tokens=256,
         )
 
-        print(f"Running generation for m={k}...")
+        print(f"Running generation for model='{model_name}', m_choices={m_choices}...")
         outputs = llm.generate(prompts, sampling_params)
-        print(f"Experiment m={k} finished. Processed {len(outputs)} requests.")
-        
+        print(f"Experiment for model='{model_name}', m_choices={m_choices} finished.")
+        print(f"Processed {len(outputs)} requests.")
+
     except Exception as e:
-        print(f"! Error in experiment m={k}: {e}")
+        print(f"[ERROR] Experiment failed for model='{model_name}', m_choices={m_choices}: {e}")
         raise e
 
-def main():
-    # Loop through your desired candidate values
-    for k in CANDIDATE_VALUES:
-        # Use multiprocessing to isolate GPU memory contexts
-        # This ensures proper cleanup after each run
-        p = multiprocessing.Process(target=run_single_experiment, args=(k,))
+
+# ================= CLI / Main =================
+
+def parse_args() -> argparse.Namespace:
+    """
+    Parse command-line arguments.
+
+    Returns
+    -------
+    args : argparse.Namespace
+        Parsed arguments with fields:
+          - model: which model configuration to use.
+    """
+    parser = argparse.ArgumentParser(
+        description="Sweep LASER m_choices for different MoE LLMs."
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        required=True,
+        choices=list(MODEL_CONFIGS.keys()),
+        help="Which model configuration to use "
+             "(e.g. 'mixtral', 'deepseek', 'qwen').",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    model_name = args.model
+
+    if model_name not in MODEL_CONFIGS:
+        raise ValueError(f"Unknown model '{model_name}'. "
+                         f"Available: {list(MODEL_CONFIGS.keys())}")
+
+    model_cfg = MODEL_CONFIGS[model_name]
+
+    m_candidates = model_cfg["candidate_m_values"]
+
+    # Loop through desired values of m_choices.
+    for m in m_candidates:
+        # Use multiprocessing to isolate GPU context for each run.
+        p = multiprocessing.Process(
+            target=run_single_experiment,
+            args=(model_name, model_cfg, m),
+        )
         p.start()
-        p.join()  # Wait for the process to finish before starting the next one
-        
-        # Check if process exited cleanly
+        p.join()
+
+        # Check for abnormal termination
         if p.exitcode != 0:
-            print(f"Process for m={k} failed with exit code {p.exitcode}")
-        
-        # Optional: Cool down GPU
+            print(f"[WARN] Process for model='{model_name}', m_choices={m} "
+                  f"exited with code {p.exitcode}")
+
+        # Optional: cool down GPU a bit between runs
         time.sleep(2)
 
+
 if __name__ == "__main__":
-    # Standard boilerplate for multiprocessing
-    multiprocessing.set_start_method('spawn', force=True)
+    # Required for multiprocessing on some platforms (esp. spawn mode)
+    multiprocessing.set_start_method("spawn", force=True)
     main()
