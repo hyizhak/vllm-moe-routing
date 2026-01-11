@@ -44,9 +44,9 @@ MODEL_CONFIGS = {
     "deepseek": {
         "model_path": "deepseek-ai/DeepSeek-V2-Lite-Chat",
         "laser_stage_params": {
-            "early":  {"epsilon_high": 1.0, "t_fix": 0.0},
-            "middle": {"epsilon_high": 1.0, "t_fix": 0.0},
-            "final":  {"epsilon_high": 1.0, "t_fix": 0.0},
+            "early":  {"epsilon_high": 0.6, "t_fix": 0.0},
+            "middle": {"epsilon_high": 0.6, "t_fix": 0.0},
+            "final":  {"epsilon_high": 0.6, "t_fix": 0.0},
         },
         "laser_common_params": {
             "max_candidates": 24,
