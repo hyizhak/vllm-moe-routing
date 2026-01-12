@@ -2318,10 +2318,12 @@ class LaserRoutingMixin:
                 
                 c_scores = c_scores.masked_fill(~mask_T, -float('inf'))
                 
-                _, chunk_cand_indices = torch.topk(c_scores, k=c_param, dim=-1)
+                c_values, chunk_cand_indices = torch.topk(c_scores, k=c_param, dim=-1)
 
                 # Power of m selections
                 rand_scores_local = torch.gather(chunk_sub_noise, 1, chunk_cand_indices)
+                invalid_mask = c_values == -float('inf')
+                rand_scores_local = rand_scores_local.masked_fill(invalid_mask, -float('inf'))
                 _, local_indices = torch.topk(rand_scores_local, k=m_param, dim=-1)
                 final_subset_indices = torch.gather(chunk_cand_indices, 1, local_indices)
 

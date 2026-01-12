@@ -3,6 +3,7 @@ import json
 import os
 import multiprocessing
 import time
+from copy import deepcopy
 
 from vllm import LLM, SamplingParams
 from datasets import load_dataset
@@ -20,8 +21,6 @@ DATASET_SPLIT = "test"
 
 # Tensor parallelism
 TENSOR_PARALLEL_SIZE = 1
-
-CANDIDATE_VALUES = [3, 4, 5]
 
 # Per-model configuration registry.
 # You can tune each model's path and LASER parameters here.
@@ -58,16 +57,16 @@ MODEL_CONFIGS = {
     "qwen": {
         "model_path": "Qwen/Qwen3-30B-A3B-Instruct-2507",
         "laser_stage_params": {
-            "early":  {"epsilon_high": 0.8, "t_fix": 0.0},
-            "middle": {"epsilon_high": 0.8, "t_fix": 0.0},
-            "final":  {"epsilon_high": 0.8, "t_fix": 0.0},
+            "early":  {"epsilon_high": 0.6, "t_fix": 0.3},
+            "middle": {"epsilon_high": 0.6, "t_fix": 0.3},
+            "final":  {"epsilon_high": 0.6, "t_fix": 0.3},
         },
         "laser_common_params": {
-            "max_candidates": 32,
+            "max_candidates": 16,
             "noise_multiplier": 0.0,
             "chunk_size": 32,
         },
-        "candidate_m_values": [10, 12, 14, 16, 18, 20],
+        "candidate_m_values": [9, 10, 11, 12, 13, 14],
     },
 }
 
@@ -116,24 +115,39 @@ def load_gsm8k_data(dataset_name: str,
 
 # ================= Core Experiment Logic =================
 
-def build_laser_config(model_cfg: dict, m_choices: int) -> dict:
+def build_laser_config(model_cfg: dict,
+                       m_choices: int,
+                       pure_topk: bool = False) -> dict:
     """
     Build the LASER configuration dictionary for a given model and m_choices.
+
+    If pure_topk is True, epsilon_high is forced to 0.0 for all stages,
+    which effectively disables LASER and yields pure Top-K routing.
 
     Parameters
     ----------
     model_cfg : dict
         Configuration entry from MODEL_CONFIGS for the selected model.
     m_choices : int
-        The value of m_choices to use in this run.
+        The value of m_choices to use in this run (ignored logically for pure Top-K).
+    pure_topk : bool
+        If True, set epsilon_high <= 0 so LASER never triggers.
 
     Returns
     -------
     laser_config : dict
         The final LASER configuration to be passed via additional_config.
     """
-    stage_params = model_cfg["laser_stage_params"]
+    # Make a shallow copy of stage params to avoid mutating the global registry
+    stage_params = deepcopy(model_cfg["laser_stage_params"])
     common_params = model_cfg["laser_common_params"]
+
+    if pure_topk:
+        # Force epsilon_high to 0.0 so that:
+        #   topk_mass < epsilon_high
+        # is never true, and LASER is never used.
+        for phase in stage_params:
+            stage_params[phase]["epsilon_high"] = 0.0
 
     laser_config = {
         "early": stage_params["early"],
@@ -150,7 +164,8 @@ def build_laser_config(model_cfg: dict, m_choices: int) -> dict:
 
 def run_single_experiment(model_name: str,
                           model_cfg: dict,
-                          m_choices: int) -> None:
+                          m_choices: int,
+                          pure_topk: bool = False) -> None:
     """
     Run a single inference experiment for a specific model and m_choices.
 
@@ -164,10 +179,14 @@ def run_single_experiment(model_name: str,
     model_cfg : dict
         The configuration entry for the given model.
     m_choices : int
-        Value of m_choices to sweep (used in LASER).
+        Value of m_choices to sweep (used in LASER). Ignored logically if pure_topk=True.
+    pure_topk : bool
+        If True, epsilon_high is forced to 0.0, giving pure Top-K routing.
     """
+    mode_str = "TOPK (epsilon_high=0)" if pure_topk else f"LASER (m_choices={m_choices})"
+
     print("\n" + "=" * 60)
-    print(f"Starting experiment for model='{model_name}' with m_choices={m_choices}")
+    print(f"Starting experiment for model='{model_name}' in mode: {mode_str}")
     print("=" * 60)
 
     # 1. Prepare data inside the process
@@ -182,17 +201,22 @@ def run_single_experiment(model_name: str,
     log_dir = "balancing_log"
     os.makedirs(log_dir, exist_ok=True)
 
-    laser_config = build_laser_config(model_cfg, m_choices)
+    laser_config = build_laser_config(model_cfg, m_choices, pure_topk=pure_topk)
 
     additional_config = dict(model_cfg.get("additional_config_base", {}))
+
+    if pure_topk:
+        log_filename = f"{model_name}-topk_moe_chunked_log.jsonl"
+    else:
+        log_filename = (
+            f"{model_name}-laser-"
+            f"{laser_config['max_candidates']}-{m_choices}_moe_chunked_log.jsonl"
+        )
+
     additional_config.update({
         "laser_configs": laser_config,
         "enable_laser_logging": True,
-        "laser_log_file": os.path.join(
-            log_dir,
-            f"{model_name}-laser-"
-            f"{laser_config['max_candidates']}-{m_choices}_moe_chunked_log.jsonl",
-        ),
+        "laser_log_file": os.path.join(log_dir, log_filename),
     })
 
     # Remove previous log file if exists
@@ -221,13 +245,13 @@ def run_single_experiment(model_name: str,
             max_tokens=256,
         )
 
-        print(f"Running generation for model='{model_name}', m_choices={m_choices}...")
+        print(f"Running generation for model='{model_name}' in mode: {mode_str} ...")
         outputs = llm.generate(prompts, sampling_params)
-        print(f"Experiment for model='{model_name}', m_choices={m_choices} finished.")
+        print(f"Experiment for model='{model_name}' in mode: {mode_str} finished.")
         print(f"Processed {len(outputs)} requests.")
 
     except Exception as e:
-        print(f"[ERROR] Experiment failed for model='{model_name}', m_choices={m_choices}: {e}")
+        print(f"[ERROR] Experiment failed for model='{model_name}' in mode: {mode_str}: {e}")
         raise e
 
 
@@ -244,7 +268,7 @@ def parse_args() -> argparse.Namespace:
           - model: which model configuration to use.
     """
     parser = argparse.ArgumentParser(
-        description="Sweep LASER m_choices for different MoE LLMs."
+        description="Sweep LASER m_choices for different MoE LLMs, plus a pure Top-K baseline."
     )
     parser.add_argument(
         "--model",
@@ -266,29 +290,40 @@ def main() -> None:
                          f"Available: {list(MODEL_CONFIGS.keys())}")
 
     model_cfg = MODEL_CONFIGS[model_name]
-
     m_candidates = model_cfg["candidate_m_values"]
 
-    # Loop through desired values of m_choices.
-    for m in m_candidates:
-        # Use multiprocessing to isolate GPU context for each run.
-        p = multiprocessing.Process(
-            target=run_single_experiment,
-            args=(model_name, model_cfg, m),
-        )
-        p.start()
-        p.join()
+    # 1) Sweep LASER configurations with different m_choices
+    # for m in m_candidates:
+    #     p = multiprocessing.Process(
+    #         target=run_single_experiment,
+    #         args=(model_name, model_cfg, m, False),
+    #     )
+    #     p.start()
+    #     p.join()
 
-        # Check for abnormal termination
-        if p.exitcode != 0:
-            print(f"[WARN] Process for model='{model_name}', m_choices={m} "
-                  f"exited with code {p.exitcode}")
+    #     if p.exitcode != 0:
+    #         print(f"[WARN] Process for model='{model_name}', m_choices={m} "
+    #               f"exited with code {p.exitcode}")
 
-        # Optional: cool down GPU a bit between runs
-        time.sleep(2)
+    #     time.sleep(2)
+
+    # 2) Run one additional baseline experiment: pure Top-K (epsilon_high=0)
+    #    m_choices is irrelevant logically here, so we can just pass the first candidate.
+    base_m = m_candidates[0] if m_candidates else 1
+    p = multiprocessing.Process(
+        target=run_single_experiment,
+        args=(model_name, model_cfg, base_m, True),
+    )
+    p.start()
+    p.join()
+
+    if p.exitcode != 0:
+        print(f"[WARN] Process for model='{model_name}', pure Top-K baseline "
+              f"exited with code {p.exitcode}")
+
+    time.sleep(2)
 
 
 if __name__ == "__main__":
-    # Required for multiprocessing on some platforms (esp. spawn mode)
     multiprocessing.set_start_method("spawn", force=True)
     main()
