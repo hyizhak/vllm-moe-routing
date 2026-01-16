@@ -138,6 +138,7 @@ def _laser_routing_kernel(
             max_val, max_idx = tl.max(temp_probs_write, axis=0, return_indices=True)
             tl.store(out_i_row + i * stride_out_k, max_idx)
             tl.store(out_w_row + i * stride_out_k, max_val)
+            tl.atomic_add(counts_ptr + max_idx, 1.0)
             temp_probs_write = tl.where(off_e == max_idx, -2.0, temp_probs_write)
     else:
         # Step C
