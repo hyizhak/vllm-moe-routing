@@ -4,18 +4,18 @@ import re
 import pandas as pd
 import matplotlib.pyplot as plt
 
-RESULT_DIRS = [
-    "mixtral-fp8-tp2-results",
-    "mixtral-laser-6-4-results",
-    "mixtral-laser-6-5-results",
-    "mixtral-laser-6-3-results"
-]
-OUTPUT_DIRS = [
-    "mixtral-fp8-tp2-analysis",
-    "mixtral-laser-6-4-analysis",
-    "mixtral-laser-6-5-analysis",
-    "mixtral-laser-6-3-analysis"
-]
+# RESULT_DIRS = [
+#     "mixtral-fp8-tp2-results",
+#     "mixtral-laser-6-4-results",
+#     "mixtral-laser-6-5-results",
+#     "mixtral-laser-6-3-results"
+# ]
+# OUTPUT_DIRS = [
+#     "mixtral-fp8-tp2-analysis",
+#     "mixtral-laser-6-4-analysis",
+#     "mixtral-laser-6-5-analysis",
+#     "mixtral-laser-6-3-analysis"
+# ]
 
 # RESULT_DIRS = [
 #     "deepseek-tp2-results",
@@ -29,6 +29,27 @@ OUTPUT_DIRS = [
 #     "deepseek-laser-10-8-tp2-analysis",
 #     "deepseek-laser-10-9-tp2-analysis"
 # ]
+
+RESULT_DIRS = [
+    "qwen-results",
+    "qwen-laser-topk-results",
+    "qwen-laser-16-9-results",
+    "qwen-laser-16-10-results",
+    "qwen-laser-16-11-results",
+    "qwen-laser-16-12-results",
+    "qwen-laser-16-13-results",
+    "qwen-laser-16-14-results",
+]
+OUTPUT_DIRS = [
+    "qwen-analysis",
+    "qwen-laser-topk-analysis",
+    "qwen-laser-16-9-analysis",
+    "qwen-laser-16-10-analysis",
+    "qwen-laser-16-11-analysis",
+    "qwen-laser-16-12-analysis",
+    "qwen-laser-16-13-analysis",
+    "qwen-laser-16-14-analysis",
+]
 
 for RESULT_DIR, OUTPUT_DIR in zip(RESULT_DIRS, OUTPUT_DIRS):
     if not os.path.exists(RESULT_DIR):

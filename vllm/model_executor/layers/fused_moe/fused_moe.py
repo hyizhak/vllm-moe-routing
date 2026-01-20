@@ -115,7 +115,7 @@ def _laser_routing_kernel(
     topk_mass = 0.0
     baseline_max_score = 0.0
     
-    for i in range(top_k):
+    for i in tl.static_range(top_k):
         max_val, max_idx = tl.max(temp_probs_A, axis=0, return_indices=True)
         if i == 0: 
             baseline_max_score = max_val
@@ -134,7 +134,7 @@ def _laser_routing_kernel(
         # Fast Path
         # Re-using probs, we need to mask it again to ensure we pick correctly
         temp_probs_write = probs
-        for i in range(top_k):
+        for i in tl.static_range(top_k):
             max_val, max_idx = tl.max(temp_probs_write, axis=0, return_indices=True)
             tl.store(out_i_row + i * stride_out_k, max_idx)
             tl.store(out_w_row + i * stride_out_k, max_val)
@@ -162,7 +162,7 @@ def _laser_routing_kernel(
             is_candidate = mask_T
         else:
             temp_sel = sel_scores
-            for i in range(max_candidates):
+            for i in tl.static_range(max_candidates):
                 c_val, c_idx = tl.max(temp_sel, axis=0, return_indices=True)
                 if c_val > -float('inf'):
                     is_candidate = is_candidate | (off_e == c_idx)
@@ -176,7 +176,7 @@ def _laser_routing_kernel(
         is_subset = (off_e == -1) # Init False
 
         temp_sub = sub_scores
-        for k in range(m_choices):
+        for k in tl.static_range(m_choices):
             s_val, s_idx = tl.max(temp_sub, axis=0, return_indices=True)
             if s_val > -float('inf'):
                 is_subset = is_subset | (off_e == s_idx)
@@ -195,24 +195,18 @@ def _laser_routing_kernel(
         
         final_scores = tl.where(is_final_candidate, neg_sort_key, -float('inf'))
              
-        for i in range(top_k):
+        for i in tl.static_range(top_k):
             best_val, best_idx = tl.max(final_scores, axis=0, return_indices=True)
             
-            # [SAFETY CHECK] If best_val is -inf, something went wrong (no candidates).
-            # Fallback to 0 to avoid crash, though this implies algorithm failure.
-            # In Triton we can't easily assert, but we can clamp index.
-            # (Ideally we should fallback to baseline if this happens, but hard to branch here)
-            safe_idx = tl.where((best_idx < 0) | (best_idx >= n_experts), 0, best_idx)
-            
-            tl.store(out_i_row + i * stride_out_k, safe_idx)
+            tl.store(out_i_row + i * stride_out_k, best_idx)
 
-            tl.atomic_add(counts_ptr + safe_idx, 1.0)
+            tl.atomic_add(counts_ptr + best_idx, 1.0)
             
             # Retrieve original prob. 
-            picked_prob = tl.sum(tl.where(off_e == safe_idx, probs, 0.0))
+            picked_prob = tl.sum(tl.where(off_e == best_idx, probs, 0.0))
             tl.store(out_w_row + i * stride_out_k, picked_prob)
             
-            final_scores = tl.where(off_e == safe_idx, -float('inf'), final_scores)
+            final_scores = tl.where(off_e == best_idx, -float('inf'), final_scores)
 
 
 @triton.jit

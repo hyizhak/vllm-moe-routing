@@ -969,4 +969,5 @@ class LaserConfig:
     log_metrics: bool = False
     load_scale_factor: float = 1e6
     noise_multiplier: float = 0.0
+    locality_bias: float = 1.0
 

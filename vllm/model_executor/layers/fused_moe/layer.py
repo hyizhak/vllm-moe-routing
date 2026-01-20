@@ -2141,6 +2141,15 @@ class LaserRoutingMixin:
             self.global_num_experts, dtype=torch.float32
         )
 
+        is_local_expert = (self.expert_map != -1) if self.expert_map is not None else torch.ones(
+            self.global_num_experts, dtype=torch.bool
+        )
+        bias_value = getattr(self.laser_config, "locality_bias", 1.0)
+        self.register_buffer(
+            "locality_bias_mask", 
+            torch.where(is_local_expert, torch.tensor(bias_value), torch.tensor(0.0))
+        )
+
     def laser_routing(
         self,
         hidden_states: torch.Tensor,
@@ -2177,6 +2186,8 @@ class LaserRoutingMixin:
             device=gating_output.device, 
             dtype=torch.float32
         )
+
+        expected_load_per_expert = (M * topk) / self.global_num_experts
 
         # Noise Generation & TP Sync
         token_impact = 1.0 / max(M, 1)
@@ -2230,7 +2241,7 @@ class LaserRoutingMixin:
                     s_out_weights = topk_weights[start_idx:end_idx]
                     s_out_ids = topk_ids[start_idx:end_idx]
 
-                    working_loads_fraction = self.working_loads / max(start_idx, 1)
+                    working_loads_fraction = self.working_loads / expected_load_per_expert
                     self.triton_kernel[grid](
                         logits_ptr=s_logits,
                         loads_ptr=working_loads_fraction,
@@ -2322,7 +2333,7 @@ class LaserRoutingMixin:
                 is_candidate = is_candidate & mask_T
                 
                 # --- Step C: Scoring with DYNAMIC LOAD ---
-                working_loads_fraction = self.working_loads / max(start_idx, 1)
+                working_loads_fraction = self.working_loads / expected_load_per_expert
                 current_loads_term = working_loads_fraction.unsqueeze(0) * self.laser_config.load_scale_factor
                 
                 sort_keys = current_loads_term - chunk_probs + chunk_noise_sort
