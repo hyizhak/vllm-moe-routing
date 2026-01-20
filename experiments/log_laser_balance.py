@@ -55,7 +55,7 @@ MODEL_CONFIGS = {
             "laser_common_params": {
                 "max_candidates": 16,
                 "noise_multiplier": 0.0,
-                "chunk_size": 64,
+                "chunk_size": 32,
             },
             "candidate_m_values": [9, 10, 11, 12, 13, 14],
         },
@@ -69,7 +69,7 @@ MODEL_CONFIGS = {
             "laser_common_params": {
                 "max_candidates": 16,
                 "noise_multiplier": 0.0,
-                "chunk_size": 64,
+                "chunk_size": 32,
             },
             "candidate_m_values": [9, 10, 11, 12, 13, 14],
         },
@@ -83,7 +83,7 @@ MODEL_CONFIGS = {
             "laser_common_params": {
                 "max_candidates": 16,
                 "noise_multiplier": 0.0,
-                "chunk_size": 64,
+                "chunk_size": 32,
             },
             "candidate_m_values": [9, 10, 11, 12, 13, 14],
         },

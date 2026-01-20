@@ -2190,14 +2190,14 @@ class LaserRoutingMixin:
         expected_load_per_expert = (M * topk) / self.global_num_experts
 
         # Noise Generation & TP Sync
-        token_impact = 1.0 / max(M, 1)
-        load_step = token_impact * self.laser_config.load_scale_factor
-        noise_std = self.laser_config.noise_multiplier * load_step
+        # token_impact = 1.0 / max(M, 1)
+        # load_step = token_impact * self.laser_config.load_scale_factor
+        # noise_std = self.laser_config.noise_multiplier * load_step
 
         is_random_mode = self.laser_config.mode == LaserMode.RANDOM
 
         if get_tensor_model_parallel_rank() == 0:
-            noise_sort = torch.randn_like(gating_output) * noise_std
+            # noise_sort = torch.randn_like(gating_output) * noise_std
             subsample_noise = torch.rand_like(gating_output)
             if is_random_mode:
                 select_noise = torch.rand_like(gating_output)
@@ -2205,14 +2205,14 @@ class LaserRoutingMixin:
                 select_noise = torch.zeros_like(gating_output)
         else:
             # waiting for broadcast
-            noise_sort = torch.zeros_like(gating_output)
+            # noise_sort = torch.zeros_like(gating_output)
             subsample_noise = torch.zeros_like(gating_output)
             select_noise = torch.zeros_like(gating_output)
 
         # TP Sync
         if self.tp_size > 1:
             subsample_noise = tensor_model_parallel_all_reduce(subsample_noise)
-            noise_sort = tensor_model_parallel_all_reduce(noise_sort)
+            # noise_sort = tensor_model_parallel_all_reduce(noise_sort)
             if is_random_mode:
                 select_noise = tensor_model_parallel_all_reduce(select_noise)
 
@@ -2236,7 +2236,7 @@ class LaserRoutingMixin:
                     s_logits = gating_output[start_idx:end_idx]
                     s_sel_noise = select_noise[start_idx:end_idx] if is_random_mode else select_noise # dummy slice
                     s_sub_noise = subsample_noise[start_idx:end_idx]
-                    s_sort_noise = noise_sort[start_idx:end_idx]
+                    # s_sort_noise = noise_sort[start_idx:end_idx]
 
                     s_out_weights = topk_weights[start_idx:end_idx]
                     s_out_ids = topk_ids[start_idx:end_idx]
@@ -2247,7 +2247,7 @@ class LaserRoutingMixin:
                         loads_ptr=working_loads_fraction,
                         select_noise_ptr=s_sel_noise,
                         subsample_noise_ptr=s_sub_noise,
-                        sort_noise_ptr=s_sort_noise,
+                        # sort_noise_ptr=s_sort_noise,
                         out_weights_ptr=s_out_weights,
                         out_indices_ptr=s_out_ids,
                         counts_ptr=chunk_counts,
@@ -2255,7 +2255,7 @@ class LaserRoutingMixin:
                         stride_logits_m=s_logits.stride(0), stride_logits_e=s_logits.stride(1),
                         stride_sel_noise_m=s_sel_noise.stride(0), stride_sel_noise_e=s_sel_noise.stride(1),
                         stride_sub_noise_m=s_sub_noise.stride(0), stride_sub_noise_e=s_sub_noise.stride(1),
-                        stride_sort_noise_m=s_sort_noise.stride(0), stride_sort_noise_e=s_sort_noise.stride(1),
+                        # stride_sort_noise_m=s_sort_noise.stride(0), stride_sort_noise_e=s_sort_noise.stride(1),
                         stride_out_m=s_out_weights.stride(0), stride_out_k=s_out_weights.stride(1),
                         # Constants
                         n_experts=E,
@@ -2299,7 +2299,7 @@ class LaserRoutingMixin:
                 chunk_probs = probs[start_idx:end_idx]
                 chunk_sel_noise = select_noise[start_idx:end_idx] if is_random_mode else None # Optimize slice
                 chunk_sub_noise = subsample_noise[start_idx:end_idx]
-                chunk_noise_sort = noise_sort[start_idx:end_idx]
+                # chunk_noise_sort = noise_sort[start_idx:end_idx]
                 
                 # --- Step A: Baseline (Top-K on Raw Probs) ---
                 chunk_base_weights, chunk_base_indices = torch.topk(chunk_probs, topk, dim=-1)
@@ -2336,7 +2336,8 @@ class LaserRoutingMixin:
                 working_loads_fraction = self.working_loads / expected_load_per_expert
                 current_loads_term = working_loads_fraction.unsqueeze(0) * self.laser_config.load_scale_factor
                 
-                sort_keys = current_loads_term - chunk_probs + chunk_noise_sort
+                # sort_keys = current_loads_term - chunk_probs + chunk_noise_sort
+                sort_keys = current_loads_term - chunk_probs
                 
                 # Mask non-candidates
                 sort_keys = sort_keys.masked_fill(~is_candidate, float('inf'))
