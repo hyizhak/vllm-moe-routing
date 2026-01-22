@@ -137,6 +137,8 @@ class MixtralMoE(nn.Module):
             layer_match = re.search(r"\.layers\.(\d+)\.", prefix)
             self.layer_idx = int(layer_match.group(1)) if layer_match else -1
             self.log_file = log_file
+            with open(self.log_file, "w") as f: 
+                f.write("")
             
         if self.laser_config:
             self.experts = LaserMoE(
@@ -181,6 +183,7 @@ class MixtralMoE(nn.Module):
         if self.enable_logging and hasattr(self.experts, "laser_MV") and hasattr(self.experts, "laser_I_L"):
             try:
                 import json
+                import os
                 # Move tensors to CPU and get python float values
                 # Note: .item() causes a GPU-CPU sync which impacts performance
                 mv_val = self.experts.laser_MV.item()
@@ -197,6 +200,8 @@ class MixtralMoE(nn.Module):
                 # Append to JSONL file
                 with open(self.log_file, "a", encoding="utf-8") as f:
                     f.write(json.dumps(log_entry) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
             except Exception:
                 # Silently ignore errors to prevent crashing the inference
                 pass

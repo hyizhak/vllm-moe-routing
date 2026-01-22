@@ -9,22 +9,22 @@ import itertools  # For automatic cycling of colors and markers
 # ------------------------------------------------------------
 # 1. Change laser_data to a list of file paths
 # laser_files = [
-#     "mixtral-laser-6-3-analysis/all_results_combined.csv",
-#     "mixtral-laser-6-4-analysis/all_results_combined.csv",
-#     "mixtral-laser-6-5-analysis/all_results_combined.csv",
+#     "results/mixtral-laser-6-3-analysis/all_results_combined.csv",
+#     "results/mixtral-laser-6-4-analysis/all_results_combined.csv",
+#     "results/mixtral-laser-6-5-analysis/all_results_combined.csv",
 # ]
 # laser_files = [
-#     "deepseek-laser-10-7-tp2-analysis/all_results_combined.csv",
-#     "deepseek-laser-10-8-tp2-analysis/all_results_combined.csv",
-#     "deepseek-laser-10-9-tp2-analysis/all_results_combined.csv",
+#     "results/deepseek-laser-10-7-tp2-analysis/all_results_combined.csv",
+#     "results/deepseek-laser-10-8-tp2-analysis/all_results_combined.csv",
+#     "results/deepseek-laser-10-9-tp2-analysis/all_results_combined.csv",
 # ]
 laser_files = [
-    "qwen-laser-16-9-analysis/all_results_combined.csv",
-    "qwen-laser-16-10-analysis/all_results_combined.csv",
-    "qwen-laser-16-11-analysis/all_results_combined.csv",
-    "qwen-laser-16-12-analysis/all_results_combined.csv",
-    "qwen-laser-16-13-analysis/all_results_combined.csv",
-    "qwen-laser-16-14-analysis/all_results_combined.csv",
+    "results/qwen-laser-16-9-analysis/all_results_combined.csv",
+    "results/qwen-laser-16-10-analysis/all_results_combined.csv",
+    "results/qwen-laser-16-11-analysis/all_results_combined.csv",
+    "results/qwen-laser-16-12-analysis/all_results_combined.csv",
+    "results/qwen-laser-16-13-analysis/all_results_combined.csv",
+    "results/qwen-laser-16-14-analysis/all_results_combined.csv",
 ]
 
 # 2. Corresponding legend names (must match the length of laser_files)
@@ -47,9 +47,9 @@ laser_legends = [
     "LASER (c=16, m=14)",
 ]
 
-# baseline_data = "mixtral-fp8-tp2-analysis/all_results_combined.csv"
-# baseline_data = "deepseek-tp2-analysis/all_results_combined.csv"
-baseline_data = "qwen-analysis/all_results_combined.csv"
+# baseline_data = "results/mixtral-analysis/all_results_combined.csv"
+# baseline_data = "results/deepseek-tp2-analysis/all_results_combined.csv"
+baseline_data = "results/qwen-analysis/all_results_combined.csv"
 
 # ------------------------------------------------------------
 # Data Loading

@@ -16,9 +16,9 @@ SCORE_DIR = "../lm-eval/"
 DATASET_CHOICES = ["gsm8k", "arc_easy", "arc_challenge", "mmlu"]
 
 MODEL_CONFIGS = {
-    "mixtral": {"values": [3, 4, 5], "num_layers": 32, "warmup_steps": 5},
-    "deepseek": {"values": [9, 12, 15], "num_layers": 27, "warmup_steps": 5},
-    "qwen": {"values": [9, 10, 11, 12, 13, 14], "num_layers": 48, "warmup_steps": 5},
+    "mixtral": {"values": [3, 4, 5], "num_layers": 32, "warmup_steps": 5, "I_max": 2},
+    "deepseek": {"values": [9, 12, 15], "num_layers": 27, "warmup_steps": 5, "I_max": 12},
+    "qwen": {"values": [9, 10, 11, 12, 13, 14], "num_layers": 48, "warmup_steps": 5, "I_max": 12},
 }
 
 SCORE_METRIC_KEY = {
@@ -110,6 +110,14 @@ def load_single_log(model: str, dataset_key: str, c_val: int, m_value: int, warm
         print(f"Warning: No valid records in {file_path}")
         return None
 
+    max_step = df["step"].max()
+    cutoff_step = int(max_step * 0.6)  # drop last 40% steps as padding
+    df = df[df["step"] <= cutoff_step]
+
+    if df.empty:
+        print(f"Warning: All data removed after padding filtering in {file_path}")
+        return None
+
     df_clean = df[df["step"] > warmup_steps]
     if df_clean.empty:
         print(f"Warning: Only warmup steps present in {file_path}")
@@ -144,6 +152,14 @@ def load_topk_log(model: str, dataset_key: str, warmup_steps: int):
     df = _infer_step_from_layer_reset(records)
     if df is None or df.empty:
         print(f"Warning: No valid records in Top-K log {path}")
+        return None
+
+    max_step = df["step"].max()
+    cutoff_step = int(max_step * 0.6)  # drop last 40% steps as padding
+    df = df[df["step"] <= cutoff_step]
+
+    if df.empty:
+        print(f"Warning: All data removed after padding filtering in {path}")
         return None
 
     df_clean = df[df["step"] > warmup_steps]
@@ -369,6 +385,7 @@ def plot_balance_analysis(model: str, dataset_key: str, c_value: int):
     values = cfg["values"]
     warmup_steps = cfg["warmup_steps"]
     num_layers = cfg["num_layers"]
+    I_max = cfg["I_max"]
 
     os.makedirs(PLOT_DIR, exist_ok=True)
     print(f"Processing SINGLE: model='{model}', dataset='{dataset_key}', c={c_value}...")
@@ -410,7 +427,7 @@ def plot_balance_analysis(model: str, dataset_key: str, c_value: int):
 
     ax_top.set_title(DATASET_TITLES.get(dataset_key, dataset_key))
     ax_top.set_ylabel("Iagg")
-    ax_top.set_ylim(0, 12)
+    ax_top.set_ylim(0.8, I_max)
 
     # ---- Bottom: Score ----
     van_score = _values_for_vanilla_across_ticks(topk["score"], n_m)

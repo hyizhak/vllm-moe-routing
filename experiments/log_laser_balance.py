@@ -17,18 +17,34 @@ TENSOR_PARALLEL_SIZE = 1
 
 MODEL_CONFIGS = {
     "mixtral": {
-        "model_path": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
-        "laser_stage_params": {
-            "early":  {"epsilon_high": 1.0, "t_fix": 0.0},
-            "middle": {"epsilon_high": 1.0, "t_fix": 0.0},
-            "final":  {"epsilon_high": 1.0, "t_fix": 0.0},
+        "gsm8k": {
+            "model_path": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
+            "laser_stage_params": {
+                "early":  {"epsilon_high": 0.6, "t_fix": 0.22},
+                "middle": {"epsilon_high": 0.6, "t_fix": 0.22},
+                "final":  {"epsilon_high": 0.6, "t_fix": 0.22},
+            },
+            "laser_common_params": {
+                "max_candidates": 6,
+                "noise_multiplier": 0.0,
+                "chunk_size": 32,
+            },
+            "candidate_m_values": [3, 4, 5],
         },
-        "laser_common_params": {
-            "max_candidates": 6,
-            "noise_multiplier": 0.0,
-            "chunk_size": 32,
-        },
-        "candidate_m_values": [3, 4, 5],
+        "arc": {
+            "model_path": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
+            "laser_stage_params": {
+                "early":  {"epsilon_high": 0.6, "t_fix": 0.5},
+                "middle": {"epsilon_high": 0.6, "t_fix": 0.5},
+                "final":  {"epsilon_high": 0.6, "t_fix": 0.5},
+            },
+            "laser_common_params": {
+                "max_candidates": 6,
+                "noise_multiplier": 0.0,
+                "chunk_size": 32,
+            },
+            "candidate_m_values": [3, 4, 5],
+        }
     },
     "deepseek": {
         "model_path": "deepseek-ai/DeepSeek-V2-Lite-Chat",
@@ -307,6 +323,11 @@ def run_single_experiment(model_name: str,
         print(f"Running generation: model='{model_name}', dataset='{dataset_key}', mode: {mode_str} ...")
         outputs = llm.generate(prompts, sampling_params)
         print(f"Finished. Processed {len(outputs)} requests.")
+
+        total_tokens = sum(len(o.outputs[0].token_ids) for o in outputs)
+        print(f"DEBUG: Configuration m={m_choices}, Mode={mode_str}")
+        print(f"DEBUG: Total generated tokens: {total_tokens}")
+        print(f"DEBUG: Average tokens per prompt: {total_tokens / len(outputs):.2f}")
 
     except Exception as e:
         print(f"[ERROR] Failed: model='{model_name}', dataset='{dataset_key}', mode: {mode_str}: {e}")
