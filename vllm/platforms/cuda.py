@@ -544,6 +544,24 @@ class NvmlCudaPlatform(CudaPlatformBase):
                 handle = pynvml.nvmlDeviceGetHandleByIndex(physical_idx)
                 uuid = pynvml.nvmlDeviceGetUUID(handle)
                 uuid_to_index[uuid] = physical_idx
+
+                try:
+                    mode, _ = pynvml.nvmlDeviceGetMigMode(handle)
+                    if mode != pynvml.NVML_DEVICE_MIG_ENABLE:
+                        continue
+                except pynvml.NVMLError:
+                    continue
+
+                max_mig_device_count = pynvml.nvmlDeviceGetMaxMigDeviceCount(handle)
+                for mig_idx in range(max_mig_device_count):
+                    try:
+                        mig_handle = pynvml.nvmlDeviceGetMigDeviceHandleByIndex(handle, mig_idx)
+                        mig_uuid = pynvml.nvmlDeviceGetUUID(mig_handle)
+                        
+                        uuid_to_index[mig_uuid] = physical_idx
+                    except pynvml.NVMLError:
+                        continue
+                    
             except pynvml.NVMLError as e:
                 logger.warning(
                     "Failed to get UUID for device %s: %s. "
