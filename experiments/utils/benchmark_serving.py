@@ -64,6 +64,7 @@ from benchmark_dataset import (
     ConversationDataset,
     HuggingFaceDataset,
     GSM8KDataset,
+    HumanEvalDataset,
     InstructCoderDataset,
     MTBenchDataset,
     NextEditPredictionDataset,
@@ -762,6 +763,10 @@ def main(args: argparse.Namespace):
             dataset_class = GSM8KDataset
             args.hf_split = "train"
             args.hf_subset = "main"
+        elif args.dataset_path in HumanEvalDataset.SUPPORTED_DATASET_PATHS:
+            dataset_class = HumanEvalDataset
+            args.hf_split = "test"  # HumanEval usually only has a 'test' split
+            args.hf_subset = None
         elif args.dataset_path in VisionArenaDataset.SUPPORTED_DATASET_PATHS:
             dataset_class = VisionArenaDataset
             args.hf_split = "train"

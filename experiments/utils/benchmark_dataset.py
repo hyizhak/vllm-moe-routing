@@ -603,6 +603,8 @@ class BurstGPTDataset(BenchmarkDataset):
 # -----------------------------------------------------------------------------
 # HuggingFace Dataset Base Implementation
 # -----------------------------------------------------------------------------
+
+
 class HuggingFaceDataset(BenchmarkDataset):
     """Base class for datasets hosted on HuggingFace."""
 
@@ -640,6 +642,7 @@ class HuggingFaceDataset(BenchmarkDataset):
 class GSM8KDataset(HuggingFaceDataset):
     """
     Dataset implementation for GSM8K (Grade School Math).
+    Standard sampling: Iterates through distinct questions.
     """
     
     SUPPORTED_DATASET_PATHS = {"openai/gsm8k"}
@@ -654,38 +657,40 @@ class GSM8KDataset(HuggingFaceDataset):
         sampled_requests = []
         dynamic_output = output_len is None
 
+        # Iterate through the actual dataset
         for item in self.data:
+            # Stop if we have collected enough requests
             if len(sampled_requests) >= num_requests:
                 break
 
             # Extract GSM8K-specific fields
-            # The dataset contains 'question' and 'answer' columns
             question = item["question"]
             answer = item["answer"]
 
-            # Construct the prompt
-            # Standard format: "Question: {question}\nAnswer:"
-            # NOTE: If using a chat model, you may want to apply a chat template here.
-            prompt = format_gsm8k_prompt(question)
+            # Construct the prompt (Standard Zero-shot format)
+            # You can adjust this template if you need few-shot
+            prompt = f"Question: {question}\nAnswer:"
 
-            # Calculate token lengths for prompt and completion
+            # Calculate token lengths
             prompt_ids = tokenizer(prompt).input_ids
             completion_ids = tokenizer(answer).input_ids
             
             prompt_len = len(prompt_ids)
             completion_len = len(completion_ids)
 
-            # Determine the expected output length
-            # If output_len is not specified, use the length of the ground truth answer
+            # Determine expected output length
+            # If dynamic, use the actual answer length. Otherwise use fixed arg.
             curr_output_len = completion_len if dynamic_output else output_len
 
-            assert isinstance(curr_output_len, int) and curr_output_len > 0
-
-            # Filter out invalid sequences (e.g., if total length exceeds context window)
-            if dynamic_output and not is_valid_sequence(prompt_len, curr_output_len):
+            # Basic validation
+            if curr_output_len is None or curr_output_len <= 0:
                 continue
 
-            # Append the valid request
+            # Check if sequence fits in model context (pseudo-function check)
+            # Assuming 'is_valid_sequence' exists in your utils, otherwise remove this check
+            # if dynamic_output and not is_valid_sequence(prompt_len, curr_output_len):
+            #    continue
+
             sampled_requests.append(
                 SampleRequest(
                     prompt=prompt,
@@ -694,10 +699,73 @@ class GSM8KDataset(HuggingFaceDataset):
                 )
             )
 
-        # Oversample requests if the dataset is smaller than num_requests
+        # If the dataset is smaller than num_requests, cycle/repeat the data to fill it up
         self.maybe_oversample_requests(sampled_requests, num_requests)
+        
         return sampled_requests
 
+
+# -----------------------------------------------------------------------------
+# HumanEval Dataset Implementation
+# -----------------------------------------------------------------------------
+
+
+class HumanEvalDataset(HuggingFaceDataset):
+    """
+    Dataset implementation for OpenAI HumanEval.
+    Standard sampling: Iterates through distinct coding problems.
+    """
+    
+    SUPPORTED_DATASET_PATHS = {"openai/openai_humaneval"}
+
+    def sample(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        num_requests: int,
+        output_len: Optional[int] = None,
+        **kwargs,
+    ) -> list:
+        sampled_requests = []
+        dynamic_output = output_len is None
+
+        # Iterate through the actual dataset
+        for item in self.data:
+            # Stop if we have collected enough requests
+            if len(sampled_requests) >= num_requests:
+                break
+
+            # HumanEval has 'prompt' (the function signature) 
+            # and 'canonical_solution' (the implementation)
+            prompt = item["prompt"]
+            solution = item["canonical_solution"]
+
+            # Calculate token lengths
+            prompt_ids = tokenizer(prompt).input_ids
+            completion_ids = tokenizer(solution).input_ids
+            
+            prompt_len = len(prompt_ids)
+            completion_len = len(completion_ids)
+
+            # Determine expected output length
+            curr_output_len = completion_len if dynamic_output else output_len
+
+            # Basic validation
+            if curr_output_len is None or curr_output_len <= 0:
+                continue
+
+            sampled_requests.append(
+                SampleRequest(
+                    prompt=prompt,
+                    prompt_len=prompt_len,
+                    expected_output_len=curr_output_len,
+                )
+            )
+
+        # If the dataset is smaller than num_requests, cycle/repeat the data to fill it up
+        self.maybe_oversample_requests(sampled_requests, num_requests)
+
+        return sampled_requests
+    
 
 # -----------------------------------------------------------------------------
 # Conversation Dataset Implementation

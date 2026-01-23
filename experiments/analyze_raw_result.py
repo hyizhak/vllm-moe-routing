@@ -58,14 +58,13 @@ def parse_filename(fname: str):
 
 def build_dirs(model: str, p: str, results_root: str):
     """
-    Degree is fixed to 2:
-      baseline: results/{model}-{p}2-results
-      variant:  results/{model}-{variant}-{p}2-results
+    baseline: results/{model}-{p}-results
+    variant:  results/{model}-{variant}-{p}-results
     """
     if model not in MODEL_VARIANTS:
         raise ValueError(f"Unknown model '{model}'. Expected one of: {list(MODEL_VARIANTS.keys())}")
 
-    suffix = f"{p}2"
+    suffix = p
     result_dirs = []
     output_dirs = []
 
@@ -193,7 +192,7 @@ def plot_grouped_subplots(df: pd.DataFrame, output_dir: str, label: str):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True, choices=list(MODEL_VARIANTS.keys()))
-    parser.add_argument("--p", required=True, choices=["tp", "pp", "ep"], help="Folder suffix will be {p}2")
+    parser.add_argument("--p", required=True, help="Folder suffix will be {p}")
     parser.add_argument("--results-root", default="results", help="Root dir containing result folders")
     args = parser.parse_args()
 
