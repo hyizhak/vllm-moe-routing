@@ -10,6 +10,11 @@ import itertools
 # ------------------------------------------------------------
 # Set global font family to Times New Roman
 plt.rcParams['font.family'] = 'Nimbus Roman'
+plt.rcParams['font.size'] = 24
+plt.rcParams['axes.labelsize'] = 24
+plt.rcParams['xtick.labelsize'] = 18
+plt.rcParams['ytick.labelsize'] = 18
+plt.rcParams['legend.fontsize'] = 12
 
 # ------------------------------------------------------------
 # Fixed experiment layout 
@@ -125,7 +130,7 @@ def main():
     # ------------------------------------------------------------
     def plot_metric(metric_col, ylabel, title_suffix, filename_suffix):
         # Create a square figure (6x6 inches)
-        plt.figure(figsize=(6, 6))
+        plt.figure(figsize=(6, 6), layout="tight")
 
         # Reset cycle iterators so both plots have same colors for same models
         colors = plt.cm.tab10(np.linspace(0, 1, 10))
@@ -175,18 +180,17 @@ def main():
         # 3. Formatting
         # plt.title(f"{args.model} {args.p} {title_suffix}", fontsize=16, fontweight="bold")
         
-        # REQUIRED: Axis labels font size 14
-        plt.xlabel("Request Rate (req/s)", fontsize=14)
-        plt.ylabel(ylabel, fontsize=14)
+        plt.xlabel("Request Rate (req/s)")
+        plt.ylabel(ylabel)
         
         plt.xticks(all_rates)
         plt.grid(True, linestyle="--", alpha=0.7)
-        plt.legend(fontsize=10, loc="best")
+        plt.legend(loc="best")
         
         # Save
         outname = f"{args.model}_{args.p}_{args.dataset}_{filename_suffix}.png"
         output_path = os.path.join(args.outdir, outname)
-        plt.savefig(output_path, dpi=300, bbox_inches="tight")
+        plt.savefig(output_path, dpi=300, bbox_inches='tight', pad_inches=0.02)
         print(f"Saved: {output_path}")
         plt.close()
 
