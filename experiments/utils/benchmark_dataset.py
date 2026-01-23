@@ -713,7 +713,7 @@ class GSM8KDataset(HuggingFaceDataset):
 class HumanEvalDataset(HuggingFaceDataset):
     """
     Dataset implementation for OpenAI HumanEval.
-    Standard sampling: Iterates through distinct coding problems.
+    Targeting code generation tasks is excellent for stressing specific 'Code Experts' in MoE.
     """
     
     SUPPORTED_DATASET_PATHS = {"openai/openai_humaneval"}
@@ -725,18 +725,14 @@ class HumanEvalDataset(HuggingFaceDataset):
         output_len: Optional[int] = None,
         **kwargs,
     ) -> list:
-        sampled_requests = []
+        seed_request = None
         dynamic_output = output_len is None
 
-        # Iterate through the actual dataset
+        # Iterate through the dataset to find a SINGLE valid "seed" request.
+        # HumanEval data structure typically has 'prompt' and 'canonical_solution'.
         for item in self.data:
-            # Stop if we have collected enough requests
-            if len(sampled_requests) >= num_requests:
-                break
-
-            # HumanEval has 'prompt' (the function signature) 
-            # and 'canonical_solution' (the implementation)
             prompt = item["prompt"]
+            # We use the canonical solution to estimate the expected output length
             solution = item["canonical_solution"]
 
             # Calculate token lengths
@@ -746,23 +742,29 @@ class HumanEvalDataset(HuggingFaceDataset):
             prompt_len = len(prompt_ids)
             completion_len = len(completion_ids)
 
-            # Determine expected output length
+            # Determine the expected output length
             curr_output_len = completion_len if dynamic_output else output_len
 
-            # Basic validation
-            if curr_output_len is None or curr_output_len <= 0:
+            # Ensure valid length
+            assert isinstance(curr_output_len, int) and curr_output_len > 0
+
+            # Filter out invalid sequences
+            if dynamic_output and not is_valid_sequence(prompt_len, curr_output_len):
                 continue
 
-            sampled_requests.append(
-                SampleRequest(
-                    prompt=prompt,
-                    prompt_len=prompt_len,
-                    expected_output_len=curr_output_len,
-                )
+            # Found a valid request. Store it as the seed and stop searching.
+            seed_request = SampleRequest(
+                prompt=prompt,
+                prompt_len=prompt_len,
+                expected_output_len=curr_output_len,
             )
+            break
 
-        # If the dataset is smaller than num_requests, cycle/repeat the data to fill it up
-        self.maybe_oversample_requests(sampled_requests, num_requests)
+        if seed_request is None:
+            raise ValueError("No valid prompts found in the HumanEval dataset.")
+
+        # Replicate the single seed request 'num_requests' times to force a hotspot.
+        sampled_requests = [seed_request] * num_requests
 
         return sampled_requests
     
