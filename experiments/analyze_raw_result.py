@@ -12,7 +12,7 @@ import matplotlib.pyplot as plt
 MODEL_VARIANTS = {
     # baseline + laser-6-{3,4,5}
     "mixtral": [
-        "",  # baseline
+        "topk",  
         "laser-6-3",
         "laser-6-4",
         "laser-6-5",
@@ -31,8 +31,8 @@ MODEL_VARIANTS = {
         "laser-16-10",
         "laser-16-11",
         "laser-16-12",
-        "laser-16-13",
-        "laser-16-14",
+        # "laser-16-13",
+        # "laser-16-14",
     ],
 }
 
