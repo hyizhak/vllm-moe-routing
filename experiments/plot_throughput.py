@@ -185,7 +185,7 @@ def main():
         
         plt.xticks(all_rates)
         plt.grid(True, linestyle="--", alpha=0.7)
-        plt.legend(loc="best")
+        # plt.legend(loc="best")
         
         # Save
         outname = f"{args.model}_{args.p}_{args.dataset}_{filename_suffix}.png"
@@ -193,6 +193,67 @@ def main():
         plt.savefig(output_path, dpi=300, bbox_inches='tight', pad_inches=0.02)
         print(f"Saved: {output_path}")
         plt.close()
+
+    def save_legend_only():
+        # Create a dummy figure
+        fig = plt.figure(figsize=(12, 1.2))
+        ax = fig.add_subplot(111)
+
+        handles = []
+        labels = []
+
+        # ---- Baseline (must match plot style) ----
+        h_base, = ax.plot(
+            [],
+            [],
+            marker="o",
+            linestyle="-",
+            color="black",
+            linewidth=2.5,
+            label="Top-k baseline",
+        )
+        handles.append(h_base)
+        labels.append("Top-k baseline")
+
+        # ---- LASER variants ----
+        colors = plt.cm.tab10(np.linspace(0, 1, 10))
+        markers = itertools.cycle(["s", "^", "v", "D", "P", "X"])
+        linestyles = itertools.cycle(["--", "-.", ":"])
+
+        for i, label in enumerate(laser_legends):
+            h, = ax.plot(
+                [],
+                [],
+                marker=next(markers),
+                linestyle=next(linestyles),
+                color=colors[i % len(colors)],
+                linewidth=2,
+                label=label,
+            )
+            handles.append(h)
+            labels.append(label)
+
+        # Remove axes
+        ax.axis("off")
+
+        # Single-row legend
+        legend = ax.legend(
+            handles,
+            labels,
+            loc="center",
+            ncol=len(handles),
+            frameon=False,
+            columnspacing=1.5,
+            handlelength=2.5,
+        )
+
+        outname = f"{args.model}_throughput_legend.png"
+        output_path = os.path.join(args.outdir, outname)
+        plt.savefig(output_path, dpi=300, bbox_inches="tight", pad_inches=0.02)
+        plt.close()
+
+        print(f"Saved legend: {output_path}")
+
 
     # ------------------------------------------------------------
     # Generate Plots
@@ -213,6 +274,8 @@ def main():
         title_suffix="Throughput", 
         filename_suffix="throughput"
     )
+
+    save_legend_only()
 
 if __name__ == "__main__":
     main()

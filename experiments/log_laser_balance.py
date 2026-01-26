@@ -8,7 +8,7 @@ from typing import Any
 
 from vllm import LLM, SamplingParams
 from datasets import load_dataset
-from utils.dataset_utils import format_gsm8k_prompt, format_mcq_prompt
+from utils.dataset_utils import format_gsm8k_prompt, format_mcq_prompt, format_humaneval_prompt, maybe_oversample_requests
 
 # ================= Global Configuration =================
 
@@ -44,7 +44,21 @@ MODEL_CONFIGS = {
                 "chunk_size": 32,
             },
             "candidate_m_values": [3, 4, 5],
-        }
+        },
+        "humaneval": {
+            "model_path": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
+            "laser_stage_params": {
+                "early":  {"epsilon_high": 0.7, "t_fix": 0.2},
+                "middle": {"epsilon_high": 0.75, "t_fix": 0.2},
+                "final":  {"epsilon_high": 0.8, "t_fix": 0.2},
+            },
+            "laser_common_params": {
+                "max_candidates": 6,
+                "noise_multiplier": 0.0,
+                "chunk_size": 32,
+            },
+            "candidate_m_values": [3, 4, 5],
+        },
     },
     "deepseek": {
         "model_path": "deepseek-ai/DeepSeek-V2-Lite-Chat",
@@ -103,6 +117,20 @@ MODEL_CONFIGS = {
             },
             "candidate_m_values": [9, 10, 11, 12, 13, 14],
         },
+        "humaneval": {
+            "model_path": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+            "laser_stage_params": {
+                "early":  {"epsilon_high": 0.6, "t_fix": 0.22},
+                "middle": {"epsilon_high": 0.6, "t_fix": 0.22},
+                "final":  {"epsilon_high": 0.6, "t_fix": 0.22},
+            },
+            "laser_common_params": {
+                "max_candidates": 16,
+                "noise_multiplier": 0.0,
+                "chunk_size": 32,
+            },
+            "candidate_m_values": [9, 10, 11, 12, 13, 14],
+        },
     }
 }
 
@@ -134,6 +162,12 @@ DATASET_SPECS: dict[str, dict[str, str]] = {
         "split": "test",
         "kind": "mcq",
     },
+    "humaneval": {
+        "name": "openai/openai_humaneval",
+        "config": None,
+        "split": "test",
+        "kind": "code",
+    }
 }
 
 # ================= Prompt Formatting Helpers =================
@@ -207,6 +241,9 @@ def load_prompts(dataset_key: str, limit: int | None = None) -> list[str]:
         if kind == "gsm8k":
             question = entry["question"]
             prompts.append(format_gsm8k_prompt(question))
+        elif kind == "code":
+            prompt = entry["prompt"]
+            prompts.append(format_humaneval_prompt(prompt))
         else:
             # MCQ family
             if dataset_key.startswith("arc_") or dataset_key == "mmlu":
@@ -215,7 +252,9 @@ def load_prompts(dataset_key: str, limit: int | None = None) -> list[str]:
                 # fallback: try "question" only
                 prompts.append(format_mcq_prompt(entry.get("question", "")))
 
-    print(f"Loaded {len(prompts)} prompts from dataset_key='{dataset_key}'.")
+    prompts = maybe_oversample_requests(prompts, limit) if limit is not None else prompts
+    print(f"Loaded {len(prompts)} prompts from dataset '{dataset_key}'.")
+
     return prompts
 
 
@@ -352,7 +391,7 @@ def parse_args() -> argparse.Namespace:
         type=str,
         required=True,
         choices=list(DATASET_SPECS.keys()),
-        help="Which dataset to run: gsm8k, arc_easy, arc_challenge, mmlu.",
+        help="Which dataset to run: gsm8k, arc_easy, arc_challenge, mmlu, humaneval.",
     )
     return parser.parse_args()
 

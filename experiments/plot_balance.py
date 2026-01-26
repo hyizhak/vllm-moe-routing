@@ -6,6 +6,8 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import seaborn as sns
 from matplotlib import rcParams
+import itertools
+import numpy as np
 
 # ================= Configuration =================
 
@@ -14,12 +16,12 @@ PLOT_DIR = "plots"
 
 SCORE_DIR = "../lm-eval/"
 
-DATASET_CHOICES = ["gsm8k", "arc_easy", "arc_challenge", "mmlu"]
+DATASET_CHOICES = ["gsm8k", "arc_easy", "arc_challenge", "mmlu", "humaneval"]
 
 MODEL_CONFIGS = {
     "mixtral": {"values": [3, 4, 5], "num_layers": 32, "warmup_steps": 5, "I_max": 2},
     "deepseek": {"values": [9, 12, 15], "num_layers": 27, "warmup_steps": 5, "I_max": 12},
-    "qwen": {"values": [9, 10, 11, 12, 13, 14], "num_layers": 48, "warmup_steps": 5, "I_max": 12},
+    "qwen": {"values": [9, 10, 11, 12, 13, 14], "num_layers": 48, "warmup_steps": 5, "I_max": 12.2},
 }
 
 SCORE_METRIC_KEY = {
@@ -27,6 +29,7 @@ SCORE_METRIC_KEY = {
     "arc_easy": "acc,none",
     "arc_challenge": "acc,none",
     "mmlu": "acc,none",
+    "humaneval_instruct": "pass@1,create_test"
 }
 
 # ====== Style constants ======
@@ -154,6 +157,9 @@ def load_topk_log(model: str, dataset_key: str, warmup_steps: int):
 
 
 def _load_score_from_json(path: str, dataset_key: str) -> float | None:
+    if dataset_key.startswith("humaneval"):
+        dataset_key = "humaneval_instruct"
+        
     if not os.path.exists(path):
         return None
 
@@ -182,6 +188,8 @@ def score_json_path_for_setting(model: str, dataset_key: str, c_value: int, m_va
         sub_dir = f"{model}-results"
     elif dataset_key.startswith("arc_"):
         sub_dir = f"{model}-laser-{c_value}-{m_value}-arc-results"
+    elif dataset_key.startswith("humaneval"):
+        sub_dir = f"{model}-laser-{c_value}-{m_value}-humaneval-results"
     else:
         sub_dir = f"{model}-laser-{c_value}-{m_value}-gsm8k-results"
     return os.path.join(SCORE_DIR, sub_dir, "results_all_tasks.json")
@@ -256,53 +264,120 @@ def save_mv_plot(model: str, dataset_key: str, c_value: int):
     warmup_steps = cfg["warmup_steps"]
 
     _set_plot_style()
-    
-    # 6x6 Square
+
     fig, ax = plt.subplots(1, 1, figsize=(6, 6), layout="tight")
 
-    # Top-K baseline
+    colors = plt.cm.tab10(np.linspace(0, 1, 10))
+    markers = itertools.cycle(["s", "^", "v", "D", "P", "X"])
+    linestyles = itertools.cycle(["--", "-.", ":"])
+
     df_topk = load_topk_log(model, dataset_key, warmup_steps)
     if df_topk is not None and "mv" in df_topk.columns:
         layer_mv_topk = df_topk.groupby("layer")["mv"].mean()
         ax.plot(
             layer_mv_topk.index,
             layer_mv_topk.values,
-            linestyle="--",
-            linewidth=2,
+            marker="o",
+            linestyle="-",
             color="black",
-            label="topk",
+            linewidth=2.5,
+            label="Top-k baseline",
+            zorder=10,
         )
 
-    # LASER
-    colors = sns.color_palette("viridis", len(values))
-    for idx, m in enumerate(values):
+    for i, m in enumerate(values):
         df = load_single_log(model, dataset_key, c_value, m, warmup_steps)
         if df is None or "mv" not in df.columns:
             continue
+
         layer_mv = df.groupby("layer")["mv"].mean()
         ax.plot(
             layer_mv.index,
             layer_mv.values,
-            marker="o",
-            markersize=5,
-            linewidth=2,
-            color=colors[idx],
-            label=f"m={m}",
+            marker=next(markers),
+            linestyle=next(linestyles),
+            color=colors[i % len(colors)],
+            linewidth=2.0,
+            alpha=0.8,
+            label=f"LASER (c={c_value}, m={m})",
         )
 
-    # Styling: No Title, Nimbus Roman 14 (via global style)
     ax.set_xlabel("Layer ID")
     ax.set_ylabel("MV")
     ax.set_xticks(range(0, num_layers, max(1, num_layers // 8)))
-    
-    # Simple legend inside
-    # ax.legend(frameon=False)
 
     plt.tight_layout()
     out_path = os.path.join(PLOT_DIR, f"{model}_{dataset_key}_mv.png")
-    plt.savefig(out_path, dpi=300, bbox_inches='tight', pad_inches=0.)
+    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.0)
     plt.close(fig)
     print(f"Saved MV plot: {out_path}")
+
+
+def save_mv_legend_only(model: str, c_value: int):
+    """
+    Legend-only image for MV plots.
+    """
+    _set_plot_style()
+
+    cfg = MODEL_CONFIGS[model]
+    values = cfg["values"]
+
+    fig = plt.figure(figsize=(12, 1.2))
+    ax = fig.add_subplot(111)
+
+    handles = []
+    labels = []
+
+    # Baseline handle (matches MV baseline style)
+    h_base, = ax.plot(
+        [],
+        [],
+        marker="o",
+        linestyle="-",
+        color="black",
+        linewidth=2.5,
+        label="Top-k baseline",
+    )
+    handles.append(h_base)
+    labels.append("Top-k baseline")
+
+    # LASER handles (match MV LASER style)
+    colors = plt.cm.tab10(np.linspace(0, 1, 10))
+    markers = itertools.cycle(["s", "^", "v", "D", "P", "X"])
+    linestyles = itertools.cycle(["--", "-.", ":"])
+
+    for i, m in enumerate(values):
+        h, = ax.plot(
+            [],
+            [],
+            marker=next(markers),
+            linestyle=next(linestyles),
+            color=colors[i % len(colors)],
+            linewidth=2.0,
+            alpha=0.8,
+            label=f"LASER (c={c_value}, m={m})",
+        )
+        handles.append(h)
+        labels.append(f"LASER (c={c_value}, m={m})")
+
+    ax.axis("off")
+
+    ax.legend(
+        handles,
+        labels,
+        loc="center",
+        ncol=len(handles),
+        frameon=False,
+        columnspacing=1.5,
+        handlelength=2.5,
+        handletextpad=0.6,
+        borderaxespad=0.0,
+    )
+
+    out_path = os.path.join(PLOT_DIR, f"{model}_mv_legend.png")
+    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.02)
+    plt.close(fig)
+    print(f"Saved MV legend-only plot: {out_path}")
 
 
 def save_iagg_plot(model: str, dataset_key: str, c_value: int):
@@ -394,13 +469,126 @@ def save_score_plot(model: str, dataset_key: str, c_value: int):
     print(f"Saved Score plot: {out_path}")
 
 
+def save_global_legend_only():
+    """
+    Save a single global legend for Iagg + Score plots.
+    Dataset-independent. Generated once per run.
+    """
+    _set_plot_style()
+
+    fig, ax = plt.subplots(1, 1, figsize=(10.5, 1.0))
+    ax.axis("off")
+
+    handles = []
+    labels = []
+
+    # ---------- Iagg ----------
+    h_loadonly, = ax.plot(
+        [], [],
+        linestyle=":",
+        linewidth=2.6,
+        color=LOADONLY_COLOR,
+        label="Load-only (I=1)",
+    )
+    handles.append(h_loadonly)
+    labels.append("Load-only (I=1)")
+
+    h_van_p50, = ax.plot(
+        [], [],
+        color=VANILLA_COLOR,
+        marker="^",
+        markersize=8,
+        linewidth=2.2,
+        label="Vanilla P50",
+    )
+    handles.append(h_van_p50)
+    labels.append("Vanilla P50")
+
+    h_van_p95, = ax.plot(
+        [], [],
+        color=VANILLA_COLOR,
+        marker="s",
+        markersize=7,
+        linewidth=2.2,
+        linestyle=":",
+        label="Vanilla P95",
+    )
+    handles.append(h_van_p95)
+    labels.append("Vanilla P95")
+
+    h_las_p50, = ax.plot(
+        [], [],
+        color=LASER_COLOR,
+        marker="o",
+        markersize=8,
+        linewidth=2.2,
+        label="LASER P50",
+    )
+    handles.append(h_las_p50)
+    labels.append("LASER P50")
+
+    h_las_p95, = ax.plot(
+        [], [],
+        color=LASER_COLOR,
+        marker="D",
+        markersize=7,
+        linewidth=2.2,
+        linestyle="--",
+        label="LASER P95",
+    )
+    handles.append(h_las_p95)
+    labels.append("LASER P95")
+
+    # ---------- Score ----------
+    h_score_van, = ax.plot(
+        [], [],
+        color=VANILLA_COLOR,
+        linewidth=2.0,
+        linestyle="--",
+        label="Score: Vanilla",
+    )
+    handles.append(h_score_van)
+    labels.append("Score: Vanilla")
+
+    h_score_las, = ax.plot(
+        [], [],
+        color=LASER_COLOR,
+        marker="o",
+        markersize=4,
+        markeredgecolor="gray",
+        markeredgewidth=1.5,
+        linewidth=2.0,
+        label="Score: LASER",
+    )
+    handles.append(h_score_las)
+    labels.append("Score: LASER")
+
+    ax.legend(
+        handles,
+        labels,
+        loc="center",
+        ncol=len(handles),
+        frameon=False,
+        columnspacing=1.2,
+        handlelength=2.2,
+        handletextpad=0.6,
+        borderaxespad=0.0,
+    )
+
+    out_path = os.path.join(PLOT_DIR, "balance_legend_global.png")
+    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.02)
+    plt.close(fig)
+    print(f"Saved global legend-only plot: {out_path}")
+
 # ---------------- MAIN ----------------
 
 def process_datasets(model: str, datasets: list[str], c_value: int):
     os.makedirs(PLOT_DIR, exist_ok=True)
     
     for dataset in datasets:
+
         print(f"--- Processing {dataset} ---")
+
         # 1. MV Plot
         save_mv_plot(model, dataset, c_value)
         
@@ -409,6 +597,9 @@ def process_datasets(model: str, datasets: list[str], c_value: int):
         
         # 3. Score Plot
         save_score_plot(model, dataset, c_value)
+
+    save_global_legend_only()
+    save_mv_legend_only(model, c_value)
 
 
 def parse_args():

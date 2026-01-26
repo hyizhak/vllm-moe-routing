@@ -93,6 +93,7 @@ def run_evaluation(config_path="eval_config.yaml"):
                 apply_chat_template=True,         # Ensure that chat models receive correct formatting
                 system_instruction=sys_prompt,    # Inject task-specific system prompt
                 log_samples=False,                 # Disable sample logging for cleaner output
+                confirm_run_unsafe_code=True      # Confirm running any unsafe code
             )
 
             if results is None:

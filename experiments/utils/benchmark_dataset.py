@@ -37,7 +37,7 @@ from vllm.lora.utils import get_adapter_absolute_path
 from vllm.multimodal import MultiModalDataDict
 from vllm.transformers_utils.tokenizer import AnyTokenizer, get_tokenizer
 
-from dataset_utils import format_gsm8k_prompt
+from dataset_utils import format_gsm8k_prompt, format_humaneval_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -667,9 +667,8 @@ class GSM8KDataset(HuggingFaceDataset):
             question = item["question"]
             answer = item["answer"]
 
-            # Construct the prompt (Standard Zero-shot format)
-            # You can adjust this template if you need few-shot
-            prompt = f"Question: {question}\nAnswer:"
+            # Construct the prompt 
+            prompt = format_gsm8k_prompt(question)
 
             # Calculate token lengths
             prompt_ids = tokenizer(prompt).input_ids
@@ -728,44 +727,35 @@ class HumanEvalDataset(HuggingFaceDataset):
         seed_request = None
         dynamic_output = output_len is None
 
-        # Iterate through the dataset to find a SINGLE valid "seed" request.
-        # HumanEval data structure typically has 'prompt' and 'canonical_solution'.
+        sampled_requests = []
         for item in self.data:
-            prompt = item["prompt"]
-            # We use the canonical solution to estimate the expected output length
+            if len(sampled_requests) >= num_requests:
+                break
+
+            prompt = format_humaneval_prompt(item["prompt"])
             solution = item["canonical_solution"]
 
-            # Calculate token lengths
             prompt_ids = tokenizer(prompt).input_ids
-            completion_ids = tokenizer(solution).input_ids
+            solution_ids = tokenizer(solution).input_ids
             
             prompt_len = len(prompt_ids)
-            completion_len = len(completion_ids)
+            solution_len = len(solution_ids)
 
-            # Determine the expected output length
-            curr_output_len = completion_len if dynamic_output else output_len
+            curr_output_len = solution_len if dynamic_output else output_len
 
-            # Ensure valid length
-            assert isinstance(curr_output_len, int) and curr_output_len > 0
-
-            # Filter out invalid sequences
-            if dynamic_output and not is_valid_sequence(prompt_len, curr_output_len):
+            if curr_output_len is None or curr_output_len <= 0:
                 continue
 
-            # Found a valid request. Store it as the seed and stop searching.
-            seed_request = SampleRequest(
-                prompt=prompt,
-                prompt_len=prompt_len,
-                expected_output_len=curr_output_len,
+            sampled_requests.append(
+                SampleRequest(
+                    prompt=prompt,
+                    prompt_len=prompt_len,
+                    expected_output_len=curr_output_len,
+                )
             )
-            break
 
-        if seed_request is None:
-            raise ValueError("No valid prompts found in the HumanEval dataset.")
-
-        # Replicate the single seed request 'num_requests' times to force a hotspot.
-        sampled_requests = [seed_request] * num_requests
-
+        self.maybe_oversample_requests(sampled_requests, num_requests)
+        
         return sampled_requests
     
 
