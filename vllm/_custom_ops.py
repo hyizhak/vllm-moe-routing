@@ -1959,6 +1959,40 @@ def topk_softmax(
     )
 
 
+def laser_routing(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    counts: torch.Tensor,
+    gating_output: torch.Tensor,
+    loads: torch.Tensor,
+    select_noise: torch.Tensor,
+    subsample_noise: torch.Tensor,
+    top_k: int,
+    max_candidates: int,
+    m_choices: int,
+    epsilon_high: float,
+    t_fix: float,
+    load_scale_factor: float,
+    is_random_mode: bool,
+) -> None:
+    torch.ops._moe_C.laser_routing(
+        topk_weights,
+        topk_ids,
+        counts,
+        gating_output,
+        loads,
+        select_noise,
+        subsample_noise,
+        top_k,
+        max_candidates,
+        m_choices,
+        epsilon_high,
+        t_fix,
+        load_scale_factor,
+        is_random_mode,
+    )
+
+
 def grouped_topk(
     scores: torch.Tensor,
     num_expert_group: int,

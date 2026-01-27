@@ -8,6 +8,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
       "token_expert_indices, Tensor gating_output, bool renormalize) -> ()");
   m.impl("topk_softmax", torch::kCUDA, &topk_softmax);
 
+  // Apply LASER routing to the gating outputs.
+  m.def(
+      "laser_routing(Tensor! topk_weights, Tensor! topk_indices, Tensor! "
+      "counts, Tensor gating_output, Tensor loads, Tensor select_noise, "
+      "Tensor subsample_noise, int top_k, int max_candidates, int m_choices, "
+      "float epsilon_high, float t_fix, float load_scale_factor, "
+      "bool is_random_mode) -> ()");
+  m.impl("laser_routing", torch::kCUDA, &laser_routing);
+
   // Calculate the result of moe by summing up the partial results
   // from all selected experts.
   m.def("moe_sum(Tensor input, Tensor! output) -> ()");

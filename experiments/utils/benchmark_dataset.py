@@ -681,14 +681,9 @@ class GSM8KDataset(HuggingFaceDataset):
             # If dynamic, use the actual answer length. Otherwise use fixed arg.
             curr_output_len = completion_len if dynamic_output else output_len
 
-            # Basic validation
+            # Validation
             if curr_output_len is None or curr_output_len <= 0:
                 continue
-
-            # Check if sequence fits in model context (pseudo-function check)
-            # Assuming 'is_valid_sequence' exists in your utils, otherwise remove this check
-            # if dynamic_output and not is_valid_sequence(prompt_len, curr_output_len):
-            #    continue
 
             sampled_requests.append(
                 SampleRequest(

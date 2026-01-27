@@ -1,0 +1,1024 @@
+/*
+ * Adapted from vLLM topk softmax kernels.
+ * Copyright (c) 2024, The vLLM team.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include <type_traits>
+#include <cfloat>
+#include <torch/all.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include "../cuda_compat.h"
+#include "../cub_helpers.h"
+
+#ifndef USE_ROCM
+    #include <cuda_bf16.h>
+    #include <cuda_fp16.h>
+#else
+    #include <hip/hip_bf16.h>
+    #include <hip/hip_fp16.h>
+    typedef __hip_bfloat16 __nv_bfloat16;
+    typedef __hip_bfloat162 __nv_bfloat162;
+#endif
+
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+
+namespace vllm {
+namespace moe {
+
+/// Aligned array type
+template <
+    typename T,
+    int N,
+    int Alignment = sizeof(T) * N
+>
+struct alignas(Alignment) AlignedArray {
+    T data[N];
+};
+
+template <typename T>
+__device__ __forceinline__ float toFloat(T value) {
+    if constexpr (std::is_same_v<T, float>) {
+        return value;
+    } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        return __bfloat162float(value);
+    } else if constexpr (std::is_same_v<T, __half>) {
+        return __half2float(value);
+    }
+}
+
+constexpr float kNegInf = -1.0e20f;
+constexpr int kMaxTopKSupported = 16;
+constexpr int kMaxCandidatesSupported = 16;
+constexpr int kMaxMChoicesSupported = 16;
+static_assert(kMaxMChoicesSupported <= kMaxCandidatesSupported, "m_choices must be <= max_candidates");
+
+// Vectorized row load into float row_chunk.
+template <int VPT, int ELTS_PER_LDG, int LDG_PER_THREAD, int THREADS_PER_ROW, typename InputType>
+__device__ __forceinline__ void load_row_chunk(const InputType* thread_read_ptr, float* row_chunk) {
+    if constexpr (std::is_same_v<InputType, float>) {
+        using VecType = AlignedArray<float, ELTS_PER_LDG>;
+        VecType* row_chunk_vec_ptr = reinterpret_cast<VecType*>(row_chunk);
+        const VecType* vec_thread_read_ptr = reinterpret_cast<const VecType*>(thread_read_ptr);
+#pragma unroll
+        for (int ii = 0; ii < LDG_PER_THREAD; ++ii) {
+            row_chunk_vec_ptr[ii] = vec_thread_read_ptr[ii * THREADS_PER_ROW];
+        }
+    } else if constexpr (std::is_same_v<InputType, __nv_bfloat16>) {
+        if constexpr (ELTS_PER_LDG >= 2) {
+            using VecType = AlignedArray<__nv_bfloat16, ELTS_PER_LDG>;
+            float2* row_chunk_f2 = reinterpret_cast<float2*>(row_chunk);
+            const VecType* vec_thread_read_ptr = reinterpret_cast<const VecType*>(thread_read_ptr);
+#pragma unroll
+            for (int ii = 0; ii < LDG_PER_THREAD; ++ii) {
+                VecType vec = vec_thread_read_ptr[ii * THREADS_PER_ROW];
+                int base_idx_f2 = ii * ELTS_PER_LDG / 2;
+#pragma unroll
+                for (int jj = 0; jj < ELTS_PER_LDG / 2; ++jj) {
+                    row_chunk_f2[base_idx_f2 + jj] = __bfloat1622float2(
+                        *reinterpret_cast<const __nv_bfloat162*>(vec.data + jj * 2)
+                    );
+                }
+            }
+        } else { // ELTS_PER_LDG == 1
+#pragma unroll
+            for (int ii = 0; ii < LDG_PER_THREAD; ++ii) {
+                const __nv_bfloat16* scalar_ptr = thread_read_ptr + ii * THREADS_PER_ROW;
+                row_chunk[ii] = __bfloat162float(*scalar_ptr);
+            }
+        }
+    } else if constexpr (std::is_same_v<InputType, __half>) {
+        if constexpr (ELTS_PER_LDG >= 2) {
+            using VecType = AlignedArray<__half, ELTS_PER_LDG>;
+            float2* row_chunk_f2 = reinterpret_cast<float2*>(row_chunk);
+            const VecType* vec_thread_read_ptr = reinterpret_cast<const VecType*>(thread_read_ptr);
+#pragma unroll
+            for (int ii = 0; ii < LDG_PER_THREAD; ++ii) {
+                VecType vec = vec_thread_read_ptr[ii * THREADS_PER_ROW];
+                int base_idx_f2 = ii * ELTS_PER_LDG / 2;
+#pragma unroll
+                for (int jj = 0; jj < ELTS_PER_LDG / 2; ++jj) {
+                    row_chunk_f2[base_idx_f2 + jj] = __half22float2(
+                        *reinterpret_cast<const __half2*>(vec.data + jj * 2)
+                    );
+                }
+            }
+        } else { // ELTS_PER_LDG == 1
+#pragma unroll
+            for (int ii = 0; ii < LDG_PER_THREAD; ++ii) {
+                const __half* scalar_ptr = thread_read_ptr + ii * THREADS_PER_ROW;
+                row_chunk[ii] = __half2float(*scalar_ptr);
+            }
+        }
+    }
+}
+
+// Warp-level optimized LASER routing kernel.
+template <int VPT, int NUM_EXPERTS, int WARPS_PER_CTA, int BYTES_PER_LDG, int WARP_SIZE_PARAM,
+          typename IndType, typename InputType = float>
+__launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
+    void laserRoutingSoftmax(
+        const InputType* input,
+        const InputType* select_noise,
+        const InputType* subsample_noise,
+        const float* loads,
+        float* output,
+        IndType* indices,
+        float* counts,
+        const int num_rows,
+        const int top_k,
+        const int max_candidates,
+        const int m_choices,
+        const float epsilon_high,
+        const float t_fix,
+        const float load_scale_factor,
+        const bool is_random_mode)
+{
+    static_assert(std::is_same_v<InputType, float> || std::is_same_v<InputType, __nv_bfloat16> ||
+                      std::is_same_v<InputType, __half>,
+                  "InputType must be float, __nv_bfloat16, or __half");
+
+    static_assert(BYTES_PER_LDG == (BYTES_PER_LDG & -BYTES_PER_LDG), "BYTES_PER_LDG must be power of 2");
+    static_assert(BYTES_PER_LDG <= 16, "BYTES_PER_LDG must be leq 16");
+
+    static constexpr int ELTS_PER_LDG = BYTES_PER_LDG / sizeof(InputType);
+    static constexpr int ELTS_PER_ROW = NUM_EXPERTS;
+    static constexpr int THREADS_PER_ROW = ELTS_PER_ROW / VPT;
+    static constexpr int LDG_PER_THREAD = VPT / ELTS_PER_LDG;
+
+    if constexpr (std::is_same_v<InputType, __nv_bfloat16> || std::is_same_v<InputType, __half>) {
+        static_assert(ELTS_PER_LDG == 1 || ELTS_PER_LDG % 2 == 0,
+            "ELTS_PER_LDG must be 1 or even for 16-bit conversion");
+    }
+
+    static_assert(VPT % ELTS_PER_LDG == 0, "VPT must be multiple of ELTS_PER_LDG");
+    static_assert(WARP_SIZE_PARAM % THREADS_PER_ROW == 0, "THREADS_PER_ROW must divide warp size");
+    static_assert(THREADS_PER_ROW == (THREADS_PER_ROW & -THREADS_PER_ROW), "THREADS_PER_ROW must be power of 2");
+    static_assert(THREADS_PER_ROW <= WARP_SIZE_PARAM, "THREADS_PER_ROW can be at most warp size");
+
+    static constexpr int ELTS_PER_WARP = WARP_SIZE_PARAM * VPT;
+    static constexpr int ROWS_PER_WARP = ELTS_PER_WARP / ELTS_PER_ROW;
+    static constexpr int ROWS_PER_CTA = WARPS_PER_CTA * ROWS_PER_WARP;
+
+    static_assert(ELTS_PER_WARP % ELTS_PER_ROW == 0, "ELTS_PER_WARP must be divisible by ELTS_PER_ROW");
+
+    const int cta_base_row = blockIdx.x * ROWS_PER_CTA;
+    const int warp_base_row = cta_base_row + threadIdx.y * ROWS_PER_WARP;
+    const int thread_row_in_warp = threadIdx.x / THREADS_PER_ROW;
+    const int thread_row = warp_base_row + thread_row_in_warp;
+    if (thread_row >= num_rows) {
+        return;
+    }
+
+    const int thread_group_idx = threadIdx.x % THREADS_PER_ROW;
+    const InputType* thread_row_ptr = input + thread_row * ELTS_PER_ROW;
+    const int first_elt_read_by_thread = thread_group_idx * ELTS_PER_LDG;
+    const InputType* thread_read_ptr = thread_row_ptr + first_elt_read_by_thread;
+
+    float row_probs[VPT];
+    load_row_chunk<VPT, ELTS_PER_LDG, LDG_PER_THREAD, THREADS_PER_ROW, InputType>(thread_read_ptr, row_probs);
+
+    float thread_max = row_probs[0];
+#pragma unroll
+    for (int ii = 1; ii < VPT; ++ii) {
+        thread_max = max(thread_max, row_probs[ii]);
+    }
+#pragma unroll
+    for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+        thread_max = max(thread_max, VLLM_SHFL_XOR_SYNC_WIDTH(thread_max, mask, THREADS_PER_ROW));
+    }
+
+    float row_sum = 0.0f;
+#pragma unroll
+    for (int ii = 0; ii < VPT; ++ii) {
+        row_probs[ii] = expf(row_probs[ii] - thread_max);
+        row_sum += row_probs[ii];
+    }
+#pragma unroll
+    for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+        row_sum += VLLM_SHFL_XOR_SYNC_WIDTH(row_sum, mask, THREADS_PER_ROW);
+    }
+
+    const float reciprocal_row_sum = 1.f / row_sum;
+#pragma unroll
+    for (int ii = 0; ii < VPT; ++ii) {
+        row_probs[ii] = row_probs[ii] * reciprocal_row_sum;
+    }
+
+    // Baseline top-k on probabilities.
+    float row_work[VPT];
+#pragma unroll
+    for (int ii = 0; ii < VPT; ++ii) {
+        row_work[ii] = row_probs[ii];
+    }
+
+    int baseline_idx[kMaxTopKSupported];
+    float baseline_val[kMaxTopKSupported];
+    float topk_mass = 0.f;
+    float baseline_max = kNegInf;
+
+    const int start_col = first_elt_read_by_thread;
+    static constexpr int COLS_PER_GROUP_LDG = ELTS_PER_LDG * THREADS_PER_ROW;
+
+#pragma unroll 1
+    for (int k_idx = 0; k_idx < top_k; ++k_idx) {
+        float max_val = kNegInf;
+        int expert = -1;
+#pragma unroll
+        for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD; ++ldg, col += COLS_PER_GROUP_LDG) {
+#pragma unroll
+            for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+                float val = row_work[ldg * ELTS_PER_LDG + ii];
+                int idx = col + ii;
+                if (val > max_val || (val == max_val && idx < expert)) {
+                    max_val = val;
+                    expert = idx;
+                }
+            }
+        }
+#pragma unroll
+        for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+            float other_max = VLLM_SHFL_XOR_SYNC_WIDTH(max_val, mask, THREADS_PER_ROW);
+            int other_expert = VLLM_SHFL_XOR_SYNC_WIDTH(expert, mask, THREADS_PER_ROW);
+            if (other_max > max_val || (other_max == max_val && other_expert < expert)) {
+                max_val = other_max;
+                expert = other_expert;
+            }
+        }
+
+        baseline_idx[k_idx] = expert;
+        baseline_val[k_idx] = max_val;
+        if (k_idx == 0) {
+            baseline_max = max_val;
+        }
+        topk_mass += max_val;
+
+        if (k_idx + 1 < top_k) {
+            if (expert >= 0) {
+                const int ldg_group_for_expert = expert / COLS_PER_GROUP_LDG;
+                const int thread_to_clear_in_group = (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
+                if (thread_group_idx == thread_to_clear_in_group) {
+                    const int offset_for_expert = expert % ELTS_PER_LDG;
+                    row_work[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = kNegInf;
+                }
+            }
+        }
+    }
+
+    const bool needs_laser = topk_mass < epsilon_high;
+
+    float* out_w_row = output + thread_row * top_k;
+    IndType* out_i_row = indices + thread_row * top_k;
+
+    if (!needs_laser) {
+        if (thread_group_idx == 0) {
+            for (int k_idx = 0; k_idx < top_k; ++k_idx) {
+                const int idx = baseline_idx[k_idx];
+                const float val = baseline_val[k_idx];
+                out_w_row[k_idx] = val;
+                out_i_row[k_idx] = static_cast<IndType>(idx);
+                if (idx >= 0) {
+                    atomicAdd(counts + idx, 1.0f);
+                }
+            }
+        }
+        return;
+    }
+
+    // Optional selection noise load (for random mode).
+    float row_sel[VPT];
+    if (is_random_mode) {
+        const InputType* sel_row_ptr = select_noise + thread_row * ELTS_PER_ROW;
+        const InputType* sel_thread_ptr = sel_row_ptr + first_elt_read_by_thread;
+        load_row_chunk<VPT, ELTS_PER_LDG, LDG_PER_THREAD, THREADS_PER_ROW, InputType>(sel_thread_ptr, row_sel);
+    } else {
+#pragma unroll
+        for (int ii = 0; ii < VPT; ++ii) {
+            row_sel[ii] = row_probs[ii];
+        }
+    }
+
+    const float threshold = baseline_max * t_fix;
+
+#pragma unroll
+    for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD; ++ldg, col += COLS_PER_GROUP_LDG) {
+#pragma unroll
+        for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+            const int idx = col + ii;
+            float prob = row_probs[ldg * ELTS_PER_LDG + ii];
+            bool in_baseline = false;
+#pragma unroll
+            for (int j = 0; j < kMaxTopKSupported; ++j) {
+                if (j >= top_k) break;
+                if (idx == baseline_idx[j]) {
+                    in_baseline = true;
+                    break;
+                }
+            }
+            const bool mask_T = (prob >= threshold) || in_baseline;
+            const float sel_val = row_sel[ldg * ELTS_PER_LDG + ii];
+            row_work[ldg * ELTS_PER_LDG + ii] = mask_T ? sel_val : kNegInf;
+        }
+    }
+
+    int candidate_idx[kMaxCandidatesSupported];
+#pragma unroll 1
+    for (int c_idx = 0; c_idx < max_candidates; ++c_idx) {
+        float max_val = kNegInf;
+        int expert = -1;
+#pragma unroll
+        for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD; ++ldg, col += COLS_PER_GROUP_LDG) {
+#pragma unroll
+            for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+                float val = row_work[ldg * ELTS_PER_LDG + ii];
+                int idx = col + ii;
+                if (val > max_val || (val == max_val && idx < expert)) {
+                    max_val = val;
+                    expert = idx;
+                }
+            }
+        }
+#pragma unroll
+        for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+            float other_max = VLLM_SHFL_XOR_SYNC_WIDTH(max_val, mask, THREADS_PER_ROW);
+            int other_expert = VLLM_SHFL_XOR_SYNC_WIDTH(expert, mask, THREADS_PER_ROW);
+            if (other_max > max_val || (other_max == max_val && other_expert < expert)) {
+                max_val = other_max;
+                expert = other_expert;
+            }
+        }
+        const bool valid = max_val > kNegInf * 0.5f;
+        candidate_idx[c_idx] = valid ? expert : -1;
+        if (c_idx + 1 < max_candidates && valid) {
+            const int ldg_group_for_expert = expert / COLS_PER_GROUP_LDG;
+            const int thread_to_clear_in_group = (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
+            if (thread_group_idx == thread_to_clear_in_group) {
+                const int offset_for_expert = expert % ELTS_PER_LDG;
+                row_work[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = kNegInf;
+            }
+        }
+    }
+
+    // Subsample m_choices using subsample_noise on candidate set.
+    float cand_scores[kMaxCandidatesSupported];
+    const InputType* sub_row_ptr = subsample_noise + thread_row * ELTS_PER_ROW;
+#pragma unroll
+    for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
+        if (c_idx < max_candidates) {
+            const int idx = candidate_idx[c_idx];
+            cand_scores[c_idx] = (idx >= 0) ? toFloat(sub_row_ptr[idx]) : kNegInf;
+        } else {
+            cand_scores[c_idx] = kNegInf;
+        }
+    }
+
+    // Reuse baseline_idx as subset indices.
+#pragma unroll 1
+    for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
+        float best_val = kNegInf;
+        int best_pos = -1;
+#pragma unroll
+        for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
+            if (c_idx >= max_candidates) break;
+            float val = cand_scores[c_idx];
+            if (val > best_val || (val == best_val && c_idx < best_pos)) {
+                best_val = val;
+                best_pos = c_idx;
+            }
+        }
+        if (best_pos >= 0 && best_val > kNegInf * 0.5f) {
+            baseline_idx[s_idx] = candidate_idx[best_pos];
+            cand_scores[best_pos] = kNegInf;
+        } else {
+            baseline_idx[s_idx] = -1;
+        }
+    }
+
+    // Build final scores for subset.
+#pragma unroll
+    for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD; ++ldg, col += COLS_PER_GROUP_LDG) {
+#pragma unroll
+        for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+            const int idx = col + ii;
+            bool in_subset = false;
+#pragma unroll
+            for (int s_idx = 0; s_idx < kMaxMChoicesSupported; ++s_idx) {
+                if (s_idx >= m_choices) break;
+                if (idx == baseline_idx[s_idx]) {
+                    in_subset = true;
+                    break;
+                }
+            }
+            float val = kNegInf;
+            if (in_subset) {
+                val = row_probs[ldg * ELTS_PER_LDG + ii] - loads[idx] * load_scale_factor;
+            }
+            row_work[ldg * ELTS_PER_LDG + ii] = val;
+        }
+    }
+
+#pragma unroll 1
+    for (int k_idx = 0; k_idx < top_k; ++k_idx) {
+        float max_val = kNegInf;
+        int expert = -1;
+#pragma unroll
+        for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD; ++ldg, col += COLS_PER_GROUP_LDG) {
+#pragma unroll
+            for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+                float val = row_work[ldg * ELTS_PER_LDG + ii];
+                int idx = col + ii;
+                if (val > max_val || (val == max_val && idx < expert)) {
+                    max_val = val;
+                    expert = idx;
+                }
+            }
+        }
+#pragma unroll
+        for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+            float other_max = VLLM_SHFL_XOR_SYNC_WIDTH(max_val, mask, THREADS_PER_ROW);
+            int other_expert = VLLM_SHFL_XOR_SYNC_WIDTH(expert, mask, THREADS_PER_ROW);
+            if (other_max > max_val || (other_max == max_val && other_expert < expert)) {
+                max_val = other_max;
+                expert = other_expert;
+            }
+        }
+
+        float picked_prob = 0.0f;
+#pragma unroll
+        for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD; ++ldg, col += COLS_PER_GROUP_LDG) {
+#pragma unroll
+            for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+                int idx = col + ii;
+                if (idx == expert) {
+                    picked_prob = row_probs[ldg * ELTS_PER_LDG + ii];
+                }
+            }
+        }
+#pragma unroll
+        for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+            picked_prob += VLLM_SHFL_XOR_SYNC_WIDTH(picked_prob, mask, THREADS_PER_ROW);
+        }
+
+        if (thread_group_idx == 0) {
+            out_w_row[k_idx] = picked_prob;
+            out_i_row[k_idx] = static_cast<IndType>(expert);
+            if (expert >= 0) {
+                atomicAdd(counts + expert, 1.0f);
+            }
+        }
+
+        if (k_idx + 1 < top_k) {
+            if (expert >= 0) {
+                const int ldg_group_for_expert = expert / COLS_PER_GROUP_LDG;
+                const int thread_to_clear_in_group = (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
+                if (thread_group_idx == thread_to_clear_in_group) {
+                    const int offset_for_expert = expert % ELTS_PER_LDG;
+                    row_work[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = kNegInf;
+                }
+            }
+        }
+    }
+}
+
+// Generic block-level LASER routing kernel for arbitrary num_experts.
+template <int TPB, typename IndType, typename InputType>
+__launch_bounds__(TPB) __global__
+void laserRoutingGeneric(
+    const InputType* input,
+    const InputType* select_noise,
+    const InputType* subsample_noise,
+    const float* loads,
+    float* output,
+    IndType* indices,
+    float* counts,
+    const int num_rows,
+    const int num_experts,
+    const int top_k,
+    const int max_candidates,
+    const int m_choices,
+    const float epsilon_high,
+    const float t_fix,
+    const float load_scale_factor,
+    const bool is_random_mode)
+{
+    const int row = blockIdx.x;
+    if (row >= num_rows) {
+        return;
+    }
+
+    using cub_kvp = cub::KeyValuePair<int, float>;
+    using BlockReduceKVP = cub::BlockReduce<cub_kvp, TPB>;
+    using BlockReduceF = cub::BlockReduce<float, TPB>;
+    __shared__ typename BlockReduceKVP::TempStorage kvpStorage;
+    __shared__ typename BlockReduceF::TempStorage floatStorage;
+    __shared__ float row_max;
+    __shared__ float row_sum;
+    __shared__ float baseline_max;
+    __shared__ int needs_laser;
+
+    extern __shared__ unsigned char smem[];
+    float* probs = reinterpret_cast<float*>(smem);
+    float* sel = probs + num_experts;
+    int offset = num_experts;
+    if (is_random_mode) {
+        offset += num_experts;
+    } else {
+        sel = probs;
+    }
+    int* baseline_idx = reinterpret_cast<int*>(probs + offset);
+    int* cand_idx = baseline_idx + top_k;
+    int* subset_idx = cand_idx + max_candidates;
+
+    const InputType* row_ptr = input + row * num_experts;
+    const InputType* sel_row_ptr = select_noise + row * num_experts;
+    const InputType* sub_row_ptr = subsample_noise + row * num_experts;
+
+    float thread_max = kNegInf;
+    for (int idx = threadIdx.x; idx < num_experts; idx += TPB) {
+        float val = toFloat(row_ptr[idx]);
+        thread_max = max(thread_max, val);
+    }
+    float max_val = BlockReduceF(floatStorage).Reduce(thread_max, CubMaxOp());
+    if (threadIdx.x == 0) {
+        row_max = max_val;
+    }
+    __syncthreads();
+
+    float thread_sum = 0.f;
+    for (int idx = threadIdx.x; idx < num_experts; idx += TPB) {
+        float val = expf(toFloat(row_ptr[idx]) - row_max);
+        probs[idx] = val;
+        thread_sum += val;
+        if (is_random_mode) {
+            sel[idx] = toFloat(sel_row_ptr[idx]);
+        }
+    }
+    float sum_val = BlockReduceF(floatStorage).Reduce(thread_sum, CubAddOp());
+    if (threadIdx.x == 0) {
+        row_sum = sum_val;
+    }
+    __syncthreads();
+
+    const float inv_sum = 1.f / row_sum;
+    for (int idx = threadIdx.x; idx < num_experts; idx += TPB) {
+        probs[idx] *= inv_sum;
+    }
+    __syncthreads();
+
+    float topk_mass = 0.f;
+    for (int k_idx = 0; k_idx < top_k; ++k_idx) {
+        cub_kvp thread_kvp;
+        thread_kvp.key = -1;
+        thread_kvp.value = kNegInf;
+        for (int idx = threadIdx.x; idx < num_experts; idx += TPB) {
+            float val = probs[idx];
+            bool skip = false;
+            for (int j = 0; j < k_idx; ++j) {
+                if (baseline_idx[j] == idx) {
+                    skip = true;
+                    break;
+                }
+            }
+            if (skip) {
+                continue;
+            }
+            if (val > thread_kvp.value) {
+                thread_kvp.value = val;
+                thread_kvp.key = idx;
+            }
+        }
+        cub_kvp result = BlockReduceKVP(kvpStorage).Reduce(thread_kvp, cub::ArgMax());
+        if (threadIdx.x == 0) {
+            baseline_idx[k_idx] = result.key;
+            if (k_idx == 0) {
+                baseline_max = result.value;
+            }
+            topk_mass += result.value;
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        needs_laser = (topk_mass < epsilon_high) ? 1 : 0;
+    }
+    __syncthreads();
+
+    float* out_w_row = output + row * top_k;
+    IndType* out_i_row = indices + row * top_k;
+
+    if (!needs_laser) {
+        if (threadIdx.x == 0) {
+            for (int k_idx = 0; k_idx < top_k; ++k_idx) {
+                const int idx = baseline_idx[k_idx];
+                const float val = probs[idx];
+                out_w_row[k_idx] = val;
+                out_i_row[k_idx] = static_cast<IndType>(idx);
+                if (idx >= 0) {
+                    atomicAdd(counts + idx, 1.0f);
+                }
+            }
+        }
+        return;
+    }
+
+    const float threshold = baseline_max * t_fix;
+    for (int c_idx = 0; c_idx < max_candidates; ++c_idx) {
+        cub_kvp thread_kvp;
+        thread_kvp.key = -1;
+        thread_kvp.value = kNegInf;
+        for (int idx = threadIdx.x; idx < num_experts; idx += TPB) {
+            float prob = probs[idx];
+            bool in_baseline = false;
+            for (int j = 0; j < top_k; ++j) {
+                if (baseline_idx[j] == idx) {
+                    in_baseline = true;
+                    break;
+                }
+            }
+            const bool mask_T = (prob >= threshold) || in_baseline;
+            if (!mask_T) {
+                continue;
+            }
+            float score = is_random_mode ? sel[idx] : prob;
+            bool skip = false;
+            for (int j = 0; j < c_idx; ++j) {
+                if (cand_idx[j] == idx) {
+                    skip = true;
+                    break;
+                }
+            }
+            if (skip) {
+                continue;
+            }
+            if (score > thread_kvp.value) {
+                thread_kvp.value = score;
+                thread_kvp.key = idx;
+            }
+        }
+        cub_kvp result = BlockReduceKVP(kvpStorage).Reduce(thread_kvp, cub::ArgMax());
+        if (threadIdx.x == 0) {
+            cand_idx[c_idx] = (result.value > kNegInf * 0.5f) ? result.key : -1;
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        // Subsample m_choices from candidate list using subsample_noise.
+        for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
+            float best_val = kNegInf;
+            int best_pos = -1;
+            for (int c_idx = 0; c_idx < max_candidates; ++c_idx) {
+                const int idx = cand_idx[c_idx];
+                if (idx < 0) {
+                    continue;
+                }
+                const float val = toFloat(sub_row_ptr[idx]);
+                if (val > best_val || (val == best_val && (best_pos < 0 || idx < cand_idx[best_pos]))) {
+                    best_val = val;
+                    best_pos = c_idx;
+                }
+            }
+            if (best_pos >= 0 && best_val > kNegInf * 0.5f) {
+                subset_idx[s_idx] = cand_idx[best_pos];
+                cand_idx[best_pos] = -1;
+            } else {
+                subset_idx[s_idx] = -1;
+            }
+        }
+
+        // Final top-k selection using load-adjusted score.
+        for (int k_idx = 0; k_idx < top_k; ++k_idx) {
+            float best_val = kNegInf;
+            int best_pos = -1;
+            for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
+                const int idx = subset_idx[s_idx];
+                if (idx < 0) {
+                    continue;
+                }
+                const float val = probs[idx] - loads[idx] * load_scale_factor;
+                if (val > best_val || (val == best_val && (best_pos < 0 || idx < subset_idx[best_pos]))) {
+                    best_val = val;
+                    best_pos = s_idx;
+                }
+            }
+            const int expert = (best_pos >= 0) ? subset_idx[best_pos] : -1;
+            const float prob = (expert >= 0) ? probs[expert] : 0.f;
+            out_w_row[k_idx] = prob;
+            out_i_row[k_idx] = static_cast<IndType>(expert);
+            if (expert >= 0) {
+                atomicAdd(counts + expert, 1.0f);
+            }
+            if (best_pos >= 0) {
+                subset_idx[best_pos] = -1;
+            }
+        }
+    }
+}
+
+namespace detail {
+// Constructs constants needed to partition the work across threads at compile time.
+template <int EXPERTS, int BYTES_PER_LDG, int WARP_SIZE_PARAM, typename InputType>
+struct TopkConstants {
+    static constexpr int ELTS_PER_LDG = BYTES_PER_LDG / sizeof(InputType);
+    static_assert(EXPERTS / (ELTS_PER_LDG * WARP_SIZE_PARAM) == 0 ||
+                      EXPERTS % (ELTS_PER_LDG * WARP_SIZE_PARAM) == 0,
+                  "Invalid expert config");
+    static constexpr int VECs_PER_THREAD = MAX(1, EXPERTS / (ELTS_PER_LDG * WARP_SIZE_PARAM));
+    static constexpr int VPT = VECs_PER_THREAD * ELTS_PER_LDG;
+    static constexpr int THREADS_PER_ROW = EXPERTS / VPT;
+    static const int ROWS_PER_WARP = WARP_SIZE_PARAM / THREADS_PER_ROW;
+};
+} // namespace detail
+
+template <int EXPERTS, int WARPS_PER_TB, int WARP_SIZE_PARAM, int MAX_BYTES_PER_LDG,
+          typename IndType, typename InputType>
+void laserRoutingLauncherHelper(
+    const InputType* input,
+    const InputType* select_noise,
+    const InputType* subsample_noise,
+    const float* loads,
+    float* output,
+    IndType* indices,
+    float* counts,
+    const int num_rows,
+    const int top_k,
+    const int max_candidates,
+    const int m_choices,
+    const float epsilon_high,
+    const float t_fix,
+    const float load_scale_factor,
+    const bool is_random_mode,
+    cudaStream_t stream)
+{
+    static constexpr int BYTES_PER_LDG = MIN(MAX_BYTES_PER_LDG, sizeof(InputType) * EXPERTS);
+    using Constants = detail::TopkConstants<EXPERTS, BYTES_PER_LDG, WARP_SIZE_PARAM, InputType>;
+    static constexpr int VPT = Constants::VPT;
+    static constexpr int ROWS_PER_WARP = Constants::ROWS_PER_WARP;
+
+    const int num_warps = (num_rows + ROWS_PER_WARP - 1) / ROWS_PER_WARP;
+    const int num_blocks = (num_warps + WARPS_PER_TB - 1) / WARPS_PER_TB;
+
+    dim3 block_dim(WARP_SIZE_PARAM, WARPS_PER_TB);
+    laserRoutingSoftmax<VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG, WARP_SIZE_PARAM, IndType, InputType>
+        <<<num_blocks, block_dim, 0, stream>>>(
+            input, select_noise, subsample_noise, loads, output, indices, counts, num_rows,
+            top_k, max_candidates, m_choices, epsilon_high, t_fix, load_scale_factor, is_random_mode);
+}
+
+#ifndef USE_ROCM
+#define LAUNCH_LASER(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)                          \
+    static_assert(WARP_SIZE == 32,                                                  \
+                  "Unsupported warp size. Only 32 is supported for CUDA");          \
+    laserRoutingLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, WARP_SIZE, MAX_BYTES>(   \
+        input, select_noise, subsample_noise, loads, output, indices, counts,       \
+        num_rows, top_k, max_candidates, m_choices, epsilon_high, t_fix,            \
+        load_scale_factor, is_random_mode, stream);
+#else
+#define LAUNCH_LASER(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)                             \
+    if (WARP_SIZE == 64) {                                                             \
+        laserRoutingLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, 64, MAX_BYTES>(          \
+            input, select_noise, subsample_noise, loads, output, indices, counts,     \
+            num_rows, top_k, max_candidates, m_choices, epsilon_high, t_fix,          \
+            load_scale_factor, is_random_mode, stream);                               \
+    } else if (WARP_SIZE == 32) {                                                      \
+        laserRoutingLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, 32, MAX_BYTES>(          \
+            input, select_noise, subsample_noise, loads, output, indices, counts,     \
+            num_rows, top_k, max_candidates, m_choices, epsilon_high, t_fix,          \
+            load_scale_factor, is_random_mode, stream);                               \
+    } else {                                                                           \
+        assert(false && "Unsupported warp size. Only 32 and 64 are supported");       \
+    }
+#endif
+
+template <typename IndType, typename InputType>
+void laserRoutingKernelLauncher(
+    const InputType* input,
+    const InputType* select_noise,
+    const InputType* subsample_noise,
+    const float* loads,
+    float* output,
+    IndType* indices,
+    float* counts,
+    const int num_rows,
+    const int num_experts,
+    const int top_k,
+    const int max_candidates,
+    const int m_choices,
+    const float epsilon_high,
+    const float t_fix,
+    const float load_scale_factor,
+    const bool is_random_mode,
+    cudaStream_t stream)
+{
+    static constexpr int WARPS_PER_TB = 4;
+    static constexpr int BYTES_PER_LDG_POWER_OF_2 = 16;
+#ifndef USE_ROCM
+    static constexpr int BYTES_PER_LDG_MULTIPLE_64 =
+        (std::is_same_v<InputType, __nv_bfloat16> || std::is_same_v<InputType, __half>) ? 4 : 8;
+#endif
+
+    const bool use_warp_kernel =
+        (top_k <= kMaxTopKSupported) &&
+        (max_candidates <= kMaxCandidatesSupported) &&
+        (m_choices <= kMaxMChoicesSupported);
+
+    if (use_warp_kernel) {
+        switch (num_experts) {
+            case 1:
+                LAUNCH_LASER(1, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 2:
+                LAUNCH_LASER(2, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 4:
+                LAUNCH_LASER(4, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 8:
+                LAUNCH_LASER(8, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 16:
+                LAUNCH_LASER(16, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 32:
+                LAUNCH_LASER(32, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 64:
+                LAUNCH_LASER(64, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 128:
+                LAUNCH_LASER(128, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 256:
+                LAUNCH_LASER(256, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+            case 512:
+                LAUNCH_LASER(512, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                return;
+#ifndef USE_ROCM
+            case 192:
+                LAUNCH_LASER(192, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
+                return;
+            case 320:
+                LAUNCH_LASER(320, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
+                return;
+            case 384:
+                LAUNCH_LASER(384, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
+                return;
+            case 448:
+                LAUNCH_LASER(448, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
+                return;
+            case 576:
+                LAUNCH_LASER(576, WARPS_PER_TB, BYTES_PER_LDG_MULTIPLE_64);
+                return;
+#endif
+            default:
+                break;
+        }
+    }
+
+    // Fallback generic kernel.
+    static constexpr int TPB = 256;
+    size_t shared_mem = sizeof(float) * num_experts; // probs
+    if (is_random_mode) {
+        shared_mem += sizeof(float) * num_experts; // sel scores
+    }
+    shared_mem += sizeof(int) * (top_k + max_candidates + m_choices);
+    laserRoutingGeneric<TPB, IndType, InputType><<<num_rows, TPB, shared_mem, stream>>>(
+        input, select_noise, subsample_noise, loads, output, indices, counts, num_rows,
+        num_experts, top_k, max_candidates, m_choices, epsilon_high, t_fix, load_scale_factor,
+        is_random_mode);
+}
+
+} // namespace moe
+} // namespace vllm
+
+// C++ bindings
+
+template <typename ComputeType>
+void dispatch_laser_routing_launch(
+    torch::Tensor& topk_weights,
+    torch::Tensor& topk_indices,
+    torch::Tensor& counts,
+    torch::Tensor& gating_output,
+    torch::Tensor& loads,
+    torch::Tensor& select_noise,
+    torch::Tensor& subsample_noise,
+    int num_rows,
+    int num_experts,
+    int top_k,
+    int max_candidates,
+    int m_choices,
+    float epsilon_high,
+    float t_fix,
+    float load_scale_factor,
+    bool is_random_mode,
+    cudaStream_t stream)
+{
+    if (topk_indices.scalar_type() == at::ScalarType::Int) {
+        vllm::moe::laserRoutingKernelLauncher<int, ComputeType>(
+            reinterpret_cast<const ComputeType*>(gating_output.data_ptr()),
+            reinterpret_cast<const ComputeType*>(select_noise.data_ptr()),
+            reinterpret_cast<const ComputeType*>(subsample_noise.data_ptr()),
+            loads.data_ptr<float>(),
+            topk_weights.data_ptr<float>(),
+            topk_indices.data_ptr<int>(),
+            counts.data_ptr<float>(),
+            num_rows, num_experts, top_k, max_candidates, m_choices,
+            epsilon_high, t_fix, load_scale_factor, is_random_mode, stream);
+    } else if (topk_indices.scalar_type() == at::ScalarType::UInt32) {
+        vllm::moe::laserRoutingKernelLauncher<uint32_t, ComputeType>(
+            reinterpret_cast<const ComputeType*>(gating_output.data_ptr()),
+            reinterpret_cast<const ComputeType*>(select_noise.data_ptr()),
+            reinterpret_cast<const ComputeType*>(subsample_noise.data_ptr()),
+            loads.data_ptr<float>(),
+            topk_weights.data_ptr<float>(),
+            topk_indices.data_ptr<uint32_t>(),
+            counts.data_ptr<float>(),
+            num_rows, num_experts, top_k, max_candidates, m_choices,
+            epsilon_high, t_fix, load_scale_factor, is_random_mode, stream);
+    } else {
+        TORCH_CHECK(topk_indices.scalar_type() == at::ScalarType::Long);
+        vllm::moe::laserRoutingKernelLauncher<int64_t, ComputeType>(
+            reinterpret_cast<const ComputeType*>(gating_output.data_ptr()),
+            reinterpret_cast<const ComputeType*>(select_noise.data_ptr()),
+            reinterpret_cast<const ComputeType*>(subsample_noise.data_ptr()),
+            loads.data_ptr<float>(),
+            topk_weights.data_ptr<float>(),
+            topk_indices.data_ptr<int64_t>(),
+            counts.data_ptr<float>(),
+            num_rows, num_experts, top_k, max_candidates, m_choices,
+            epsilon_high, t_fix, load_scale_factor, is_random_mode, stream);
+    }
+}
+
+void laser_routing(
+    torch::Tensor& topk_weights,            // [num_rows, top_k]
+    torch::Tensor& topk_indices,            // [num_rows, top_k]
+    torch::Tensor& counts,                  // [num_experts]
+    torch::Tensor& gating_output,           // [num_rows, num_experts]
+    torch::Tensor& loads,                   // [num_experts]
+    torch::Tensor& select_noise,            // [num_rows, num_experts]
+    torch::Tensor& subsample_noise,         // [num_rows, num_experts]
+    int64_t top_k,
+    int64_t max_candidates,
+    int64_t m_choices,
+    double epsilon_high,
+    double t_fix,
+    double load_scale_factor,
+    bool is_random_mode)
+{
+    const int num_experts = gating_output.size(-1);
+    const int num_rows = gating_output.numel() / num_experts;
+
+    int safe_top_k = static_cast<int>(top_k);
+    int safe_max_candidates = static_cast<int>(max_candidates);
+    int safe_m_choices = static_cast<int>(m_choices);
+
+    if (safe_top_k < 1) {
+        safe_top_k = 1;
+    }
+    safe_max_candidates = MAX(safe_max_candidates, safe_top_k);
+    safe_max_candidates = MIN(safe_max_candidates, num_experts);
+    safe_m_choices = MAX(safe_m_choices, safe_top_k);
+    safe_m_choices = MIN(safe_m_choices, safe_max_candidates);
+
+    TORCH_CHECK(topk_weights.scalar_type() == at::ScalarType::Float,
+                "topk_weights must be float32");
+    TORCH_CHECK(counts.scalar_type() == at::ScalarType::Float,
+                "counts must be float32");
+    TORCH_CHECK(loads.scalar_type() == at::ScalarType::Float,
+                "loads must be float32");
+
+    TORCH_CHECK(gating_output.is_contiguous(), "gating_output must be contiguous");
+    TORCH_CHECK(select_noise.is_contiguous(), "select_noise must be contiguous");
+    TORCH_CHECK(subsample_noise.is_contiguous(), "subsample_noise must be contiguous");
+
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(gating_output));
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    if (gating_output.scalar_type() == at::ScalarType::Float) {
+        dispatch_laser_routing_launch<float>(
+            topk_weights, topk_indices, counts, gating_output, loads, select_noise,
+            subsample_noise, num_rows, num_experts, safe_top_k,
+            safe_max_candidates, safe_m_choices,
+            static_cast<float>(epsilon_high), static_cast<float>(t_fix),
+            static_cast<float>(load_scale_factor), is_random_mode, stream);
+    } else if (gating_output.scalar_type() == at::ScalarType::Half) {
+        dispatch_laser_routing_launch<__half>(
+            topk_weights, topk_indices, counts, gating_output, loads, select_noise,
+            subsample_noise, num_rows, num_experts, safe_top_k,
+            safe_max_candidates, safe_m_choices,
+            static_cast<float>(epsilon_high), static_cast<float>(t_fix),
+            static_cast<float>(load_scale_factor), is_random_mode, stream);
+    } else if (gating_output.scalar_type() == at::ScalarType::BFloat16) {
+        dispatch_laser_routing_launch<__nv_bfloat16>(
+            topk_weights, topk_indices, counts, gating_output, loads, select_noise,
+            subsample_noise, num_rows, num_experts, safe_top_k,
+            safe_max_candidates, safe_m_choices,
+            static_cast<float>(epsilon_high), static_cast<float>(t_fix),
+            static_cast<float>(load_scale_factor), is_random_mode, stream);
+    } else {
+        TORCH_CHECK(false, "Unsupported gating_output data type: ", gating_output.scalar_type());
+    }
+}

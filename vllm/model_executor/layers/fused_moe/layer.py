@@ -2122,7 +2122,19 @@ class LaserRoutingMixin:
         Call this AFTER super().__init__ because it relies on self.global_num_experts
         and requires the nn.Module to be initialized to register buffers.
         """
-        # 1. Load Triton Kernel
+        # 1. Load CUDA kernel
+        self.cuda_kernel = None
+        if current_platform.is_cuda_alike():
+            try:
+                from vllm import _custom_ops as ops
+                if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "laser_routing"):
+                    self.cuda_kernel = ops.laser_routing
+                    logger.info_once(f"[{self.__class__.__name__}] CUDA LASER kernel loaded successfully.")
+            except Exception as e:
+                self.cuda_kernel = None
+                logger.warning(f"[{self.__class__.__name__}] CUDA LASER kernel failed: {e}")
+
+        # 2. Load Triton Kernel (fallback)
         self.triton_kernel = None
         try:
             from vllm.model_executor.layers.fused_moe.fused_moe import _laser_routing_kernel
@@ -2132,7 +2144,7 @@ class LaserRoutingMixin:
             self.triton_kernel = None
             logger.warning(f"[{self.__class__.__name__}] Triton kernel failed: {e}")
 
-        # 2. Register Buffers
+        # 3. Register Buffers
         # Note: self.global_num_experts comes from FusedMoE parent
         self.register_buffer("laser_I_L", torch.tensor(1.0))
         self.register_buffer("laser_MV", torch.tensor(0.0))
@@ -2162,12 +2174,12 @@ class LaserRoutingMixin:
         
         This method replaces the standard Top-K routing. It balances expert usage by considering historical load counts when the probability distribution is not sufficiently sharp.
         """        
-        c_param = min(self.laser_config.max_candidates, self.global_num_experts)
-        m_param = max(topk, min(self.laser_config.m_choices, c_param))
-
         # gating_output corresponds to router_logits [batch_size, num_experts]
         M, E = gating_output.shape
         gating_output = gating_output
+
+        c_param = max(topk, min(self.laser_config.max_candidates, E))
+        m_param = max(topk, min(self.laser_config.m_choices, c_param))
 
         chunk_size = getattr(self.laser_config, "chunk_size", 0)
         if chunk_size <= 0:
@@ -2217,11 +2229,67 @@ class LaserRoutingMixin:
                 select_noise = tensor_model_parallel_all_reduce(select_noise)
 
         # =========================================================
-        # 2. Routing (Try Triton -> Except Fallback)
+        # 2. Routing (Try CUDA -> Triton -> Python fallback)
         # =========================================================
         use_fallback = True
 
-        if self.triton_kernel is not None:
+        if self.cuda_kernel is not None:
+            try:
+                self.working_loads.zero_()
+
+                gating_output_c = (gating_output.contiguous()
+                                   if not gating_output.is_contiguous() else gating_output)
+                select_noise_c = (select_noise.contiguous()
+                                  if not select_noise.is_contiguous() else select_noise)
+                subsample_noise_c = (subsample_noise.contiguous()
+                                     if not subsample_noise.is_contiguous() else subsample_noise)
+
+                for start_idx in range(0, M, chunk_size):
+                    end_idx = min(start_idx + chunk_size, M)
+
+                    chunk_counts.zero_()
+
+                    s_logits = gating_output_c[start_idx:end_idx]
+                    s_sel_noise = select_noise_c[start_idx:end_idx]
+                    s_sub_noise = subsample_noise_c[start_idx:end_idx]
+
+                    s_out_weights = topk_weights[start_idx:end_idx]
+                    s_out_ids = topk_ids[start_idx:end_idx]
+
+                    working_loads_fraction = self.working_loads / expected_load_per_expert
+                    self.cuda_kernel(
+                        s_out_weights,
+                        s_out_ids,
+                        chunk_counts,
+                        s_logits,
+                        working_loads_fraction,
+                        s_sel_noise,
+                        s_sub_noise,
+                        topk,
+                        c_param,
+                        m_param,
+                        self.laser_config.epsilon_high,
+                        self.laser_config.t_fix,
+                        self.laser_config.load_scale_factor,
+                        bool(is_random_mode),
+                    )
+
+                    if end_idx < M:
+                        if self.tp_size > 1:
+                            chunk_counts = tensor_model_parallel_all_reduce(chunk_counts)
+
+                        self.working_loads.add_(chunk_counts)
+
+                use_fallback = False
+
+            except Exception as e:
+                logger.warning(
+                    f"[{self.__class__.__name__}] CUDA LASER kernel failed, "
+                    f"using fallback. Error: {e}"
+                )
+                use_fallback = True
+
+        if use_fallback and self.triton_kernel is not None:
             try:
                 self.working_loads.zero_()
                 BLOCK_SIZE = max(1 << (E - 1).bit_length(), 128)
@@ -2234,7 +2302,7 @@ class LaserRoutingMixin:
                     chunk_counts.zero_()
 
                     s_logits = gating_output[start_idx:end_idx]
-                    s_sel_noise = select_noise[start_idx:end_idx] if is_random_mode else select_noise # dummy slice
+                    s_sel_noise = select_noise[start_idx:end_idx]
                     s_sub_noise = subsample_noise[start_idx:end_idx]
                     # s_sort_noise = noise_sort[start_idx:end_idx]
 
@@ -2348,7 +2416,7 @@ class LaserRoutingMixin:
                 
                 # Merge Results (Fallback to baseline if LASER not needed)
                 mask_exp = chunk_needs_laser.unsqueeze(1).expand(-1, topk)
-                chunk_final_ids = torch.where(mask_exp, chunk_topk_ids, chunk_base_indices).to(torch.int32)
+                chunk_final_ids = torch.where(mask_exp, chunk_topk_ids, chunk_base_indices).long()
                 chunk_final_weights = torch.where(mask_exp, chunk_topk_weights, chunk_base_weights)
                 
                 # Collect results
@@ -2366,8 +2434,6 @@ class LaserRoutingMixin:
                         ones = torch.ones_like(flat_indices, dtype=torch.float32)
                         chunk_counts.scatter_add_(0, flat_indices, ones)
 
-                        # [Important]: If using TP, we must sync here to get global view,
-                        # otherwise Herding protection is only local.
                         if self.tp_size > 1:
                             chunk_counts = tensor_model_parallel_all_reduce(chunk_counts)
 
@@ -2413,14 +2479,6 @@ class LaserRoutingMixin:
                 new_I_L = max_per_expert / mean_per_expert
                 new_MV = (max_per_expert - mean_per_expert) / mean_per_expert
                 
-                # Handle edge cases (like total == 0) using torch.where.
-                # `torch.where` executes entirely on the GPU during the graph replay.
-                # is_valid = total_sum > 0
-                # final_I_L = torch.where(is_valid, new_I_L, torch.tensor(1.0, device=counts.device))
-                # final_MV = torch.where(is_valid, new_MV, torch.tensor(0.0, device=counts.device))
-
-                # Update the pre-registered buffers using in-place copy (.copy_)
-                # This is a valid side-effect in CUDA Graphs.
                 self.laser_I_L.copy_(new_I_L)
                 self.laser_MV.copy_(new_MV)
 

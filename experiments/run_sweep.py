@@ -1,6 +1,3 @@
-# File: experiments/run_sweep.py
-# Requires: pip install pyyaml
-
 import yaml
 import subprocess
 import os

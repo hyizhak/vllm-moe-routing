@@ -2,6 +2,8 @@ import os
 import argparse
 import pandas as pd
 import matplotlib.pyplot as plt
+import matplotlib.font_manager as fm
+import seaborn as sns
 import numpy as np
 import itertools
 
@@ -9,12 +11,34 @@ import itertools
 # Configuration
 # ------------------------------------------------------------
 # Set global font family to Times New Roman
-plt.rcParams['font.family'] = 'Nimbus Roman'
-plt.rcParams['font.size'] = 24
-plt.rcParams['axes.labelsize'] = 24
-plt.rcParams['xtick.labelsize'] = 18
-plt.rcParams['ytick.labelsize'] = 18
-plt.rcParams['legend.fontsize'] = 12
+
+def _set_plot_style():
+    """
+    - seaborn whitegrid, paper context
+    - Times New Roman (via explicit TTF addfont)
+    - no top/right spines
+    - light grid
+    - vector-friendly font embedding for PDF/PS
+    """
+    sns.set_theme(style="whitegrid", context="paper", font_scale=1.1)
+
+    fm.fontManager.addfont("utils/times-new-roman/times.ttf")
+    fm.fontManager.addfont("utils/times-new-roman/timesbd.ttf")
+    fm.fontManager.addfont("utils/times-new-roman/timesbi.ttf")
+    fm.fontManager.addfont("utils/times-new-roman/timesi.ttf")
+
+    plt.rcParams.update({
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "grid.alpha": 0.25,
+        "legend.frameon": False,
+        "pdf.fonttype": 42,
+        "ps.fonttype": 42,
+        "font.family": "Times New Roman",
+        "xtick.labelsize": 18,
+        "ytick.labelsize": 18,
+        "axes.labelsize": 20,
+    })
 
 # ------------------------------------------------------------
 # Fixed experiment layout 
@@ -129,8 +153,9 @@ def main():
     # Generic Plotting Function
     # ------------------------------------------------------------
     def plot_metric(metric_col, ylabel, title_suffix, filename_suffix):
+        _set_plot_style()
         # Create a square figure (6x6 inches)
-        plt.figure(figsize=(6, 6), layout="tight")
+        fig, ax = plt.subplots(1, 1, figsize=(6, 6), layout="tight")
 
         # Reset cycle iterators so both plots have same colors for same models
         colors = plt.cm.tab10(np.linspace(0, 1, 10))
@@ -138,13 +163,15 @@ def main():
         linestyles = itertools.cycle(["--", "-.", ":"])
 
         # 1. Plot Baseline
-        plt.plot(
+        ax.plot(
             df_baseline["arrival_rate"],
             df_baseline[metric_col],
+            c="black",
             marker="o",
-            linestyle="-",
-            color="black",
-            linewidth=2.5,
+            markersize=5.5,
+            linewidth=1.3,
+            markeredgewidth=0.8,
+            markeredgecolor="gray",
             label="Top-k baseline",
             zorder=10,
         )
@@ -166,14 +193,17 @@ def main():
                 current_col = get_throughput_key(df)
             
             if current_col and current_col in df.columns:
-                plt.plot(
+                ax.plot(
                     df["arrival_rate"],
                     df[current_col],
                     marker=marker,
                     linestyle=style,
                     color=color,
-                    linewidth=2,
-                    alpha=0.8,
+                    linewidth=1.3,
+                    markersize=5.5,
+                    markeredgewidth=0.8,
+                    markeredgecolor="gray",
+                    alpha=0.9,
                     label=label,
                 )
 
@@ -184,19 +214,19 @@ def main():
         plt.ylabel(ylabel)
         
         plt.xticks(all_rates)
-        plt.grid(True, linestyle="--", alpha=0.7)
         # plt.legend(loc="best")
         
         # Save
-        outname = f"{args.model}_{args.p}_{args.dataset}_{filename_suffix}.png"
+        outname = f"{args.model}_{args.p}_{args.dataset}_{filename_suffix}.pdf"
         output_path = os.path.join(args.outdir, outname)
+        sns.despine(fig)
         plt.savefig(output_path, dpi=300, bbox_inches='tight', pad_inches=0.02)
         print(f"Saved: {output_path}")
-        plt.close()
+        plt.close(fig)
 
     def save_legend_only():
         # Create a dummy figure
-        fig = plt.figure(figsize=(12, 1.2))
+        fig = plt.figure(figsize=(10.5, 1.0))
         ax = fig.add_subplot(111)
 
         handles = []
@@ -209,7 +239,10 @@ def main():
             marker="o",
             linestyle="-",
             color="black",
-            linewidth=2.5,
+            linewidth=1.3,
+            markersize=5.5,
+            markeredgewidth=0.8,
+            markeredgecolor="gray",
             label="Top-k baseline",
         )
         handles.append(h_base)
@@ -227,7 +260,10 @@ def main():
                 marker=next(markers),
                 linestyle=next(linestyles),
                 color=colors[i % len(colors)],
-                linewidth=2,
+                linewidth=1.3,
+                markersize=5.5,
+                markeredgewidth=0.8,
+                markeredgecolor="gray",
                 label=label,
             )
             handles.append(h)
@@ -237,20 +273,23 @@ def main():
         ax.axis("off")
 
         # Single-row legend
-        legend = ax.legend(
+        ax.legend(
             handles,
             labels,
             loc="center",
             ncol=len(handles),
             frameon=False,
-            columnspacing=1.5,
-            handlelength=2.5,
+            columnspacing=1.2,
+            handlelength=2.0,
+            handletextpad=0.5,
+            borderaxespad=0.0,
         )
 
-        outname = f"{args.model}_throughput_legend.png"
+        outname = f"{args.model}_throughput_legend.pdf"
         output_path = os.path.join(args.outdir, outname)
+        sns.despine(fig)
         plt.savefig(output_path, dpi=300, bbox_inches="tight", pad_inches=0.02)
-        plt.close()
+        plt.close(fig)
 
         print(f"Saved legend: {output_path}")
 
