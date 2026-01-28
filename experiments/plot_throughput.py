@@ -35,10 +35,12 @@ def _set_plot_style():
         "pdf.fonttype": 42,
         "ps.fonttype": 42,
         "font.family": "Times New Roman",
-        "xtick.labelsize": 18,
-        "ytick.labelsize": 18,
-        "axes.labelsize": 20,
+        "xtick.labelsize": 22,
+        "ytick.labelsize": 24,
+        "axes.labelsize": 28,
     })
+
+BASELINE_COLOR = "navy"
 
 # ------------------------------------------------------------
 # Fixed experiment layout 
@@ -166,10 +168,10 @@ def main():
         ax.plot(
             df_baseline["arrival_rate"],
             df_baseline[metric_col],
-            c="black",
+            c=BASELINE_COLOR,
             marker="o",
-            markersize=5.5,
-            linewidth=1.3,
+            markersize=8.5,
+            linewidth=2.5,
             markeredgewidth=0.8,
             markeredgecolor="gray",
             label="Top-k baseline",
@@ -199,11 +201,10 @@ def main():
                     marker=marker,
                     linestyle=style,
                     color=color,
-                    linewidth=1.3,
-                    markersize=5.5,
+                    linewidth=2.5,
+                    markersize=8.5,
                     markeredgewidth=0.8,
                     markeredgecolor="gray",
-                    alpha=0.9,
                     label=label,
                 )
 
@@ -238,9 +239,9 @@ def main():
             [],
             marker="o",
             linestyle="-",
-            color="black",
+            color=BASELINE_COLOR,
             linewidth=1.3,
-            markersize=5.5,
+            markersize=7.5,
             markeredgewidth=0.8,
             markeredgecolor="gray",
             label="Top-k baseline",
@@ -261,7 +262,7 @@ def main():
                 linestyle=next(linestyles),
                 color=colors[i % len(colors)],
                 linewidth=1.3,
-                markersize=5.5,
+                markersize=7.5,
                 markeredgewidth=0.8,
                 markeredgecolor="gray",
                 label=label,

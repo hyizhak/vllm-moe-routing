@@ -20,9 +20,9 @@ MODEL_CONFIGS = {
         "gsm8k": {
             "model_path": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
             "laser_stage_params": {
-                "early":  {"epsilon_high": 0.6, "t_fix": 0.22},
-                "middle": {"epsilon_high": 0.6, "t_fix": 0.22},
-                "final":  {"epsilon_high": 0.6, "t_fix": 0.22},
+                "early":  {"epsilon_high": 0.6, "t_fix": 0.1},
+                "middle": {"epsilon_high": 0.55, "t_fix": 0.05},
+                "final":  {"epsilon_high": 0.55, "t_fix": 0.1},
             },
             "laser_common_params": {
                 "max_candidates": 6,
@@ -34,9 +34,9 @@ MODEL_CONFIGS = {
         "arc": {
             "model_path": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
             "laser_stage_params": {
-                "early":  {"epsilon_high": 0.6, "t_fix": 0.5},
-                "middle": {"epsilon_high": 0.6, "t_fix": 0.5},
-                "final":  {"epsilon_high": 0.6, "t_fix": 0.5},
+                "early":  {"epsilon_high": 0.6, "t_fix": 0.4},
+                "middle": {"epsilon_high": 0.55, "t_fix": 0.3},
+                "final":  {"epsilon_high": 0.55, "t_fix": 0.5},
             },
             "laser_common_params": {
                 "max_candidates": 6,

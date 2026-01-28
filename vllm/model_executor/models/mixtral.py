@@ -428,9 +428,9 @@ class MixtralModel(nn.Module):
             except ValueError:
                 return None
             
-            if layer_idx < config.num_hidden_layers // 3:
+            if layer_idx < config.num_hidden_layers // 6:
                 return self.laser_configs["early"]
-            elif layer_idx < 2 * config.num_hidden_layers // 3:
+            elif layer_idx < 3 * config.num_hidden_layers // 5:
                 return self.laser_configs["middle"]
             else:
                 return self.laser_configs["final"]

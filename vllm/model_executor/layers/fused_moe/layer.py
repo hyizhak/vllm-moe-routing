@@ -2122,17 +2122,17 @@ class LaserRoutingMixin:
         Call this AFTER super().__init__ because it relies on self.global_num_experts
         and requires the nn.Module to be initialized to register buffers.
         """
-        # 1. Load CUDA kernel
+        # 1. Load CUDA kernel (disabled for cudagraph support)
         self.cuda_kernel = None
-        if current_platform.is_cuda_alike():
-            try:
-                from vllm import _custom_ops as ops
-                if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "laser_routing"):
-                    self.cuda_kernel = ops.laser_routing
-                    logger.info_once(f"[{self.__class__.__name__}] CUDA LASER kernel loaded successfully.")
-            except Exception as e:
-                self.cuda_kernel = None
-                logger.warning(f"[{self.__class__.__name__}] CUDA LASER kernel failed: {e}")
+        # if current_platform.is_cuda_alike():
+        #     try:
+        #         from vllm import _custom_ops as ops
+        #         if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "laser_routing"):
+        #             self.cuda_kernel = ops.laser_routing
+        #             logger.info_once(f"[{self.__class__.__name__}] CUDA LASER kernel loaded successfully.")
+        #     except Exception as e:
+        #         self.cuda_kernel = None
+        #         logger.warning(f"[{self.__class__.__name__}] CUDA LASER kernel failed: {e}")
 
         # 2. Load Triton Kernel (fallback)
         self.triton_kernel = None
@@ -2189,15 +2189,48 @@ class LaserRoutingMixin:
         # 1. Common Setup
         # =========================================================
 
-        # Prepare output tensors
-        topk_weights = torch.zeros(M, topk, dtype=torch.float32, device=gating_output.device)
-        topk_ids = torch.zeros(M, topk, dtype=torch.int32, device=gating_output.device)
+        is_random_mode = self.laser_config.mode == LaserMode.RANDOM
 
-        chunk_counts = torch.zeros(
-            self.global_num_experts, 
-            device=gating_output.device, 
-            dtype=torch.float32
-        )
+        # Prepare buffers
+        if getattr(self, "topk_weights", None) is None:
+            self.topk_weights = torch.zeros(M, topk, dtype=torch.float32, device=gating_output.device)
+            self.topk_ids = torch.zeros(M, topk, dtype=torch.int32, device=gating_output.device)
+            self.chunk_counts = torch.zeros(self.global_num_experts, device=gating_output.device, dtype=torch.float32)
+            self.subsample_noise = torch.zeros_like(gating_output)
+            self.select_noise = torch.zeros_like(gating_output)
+
+        topk_weights = self.topk_weights
+        topk_ids = self.topk_ids
+        chunk_counts = self.chunk_counts
+        topk_weights.zero_()
+        topk_ids.zero_()
+        chunk_counts.zero_()
+
+        select_noise = self.select_noise
+        subsample_noise = self.subsample_noise
+        # noise_sort = noise_sort
+
+        if get_tensor_model_parallel_rank() == 0:
+            # noise_sort = torch.randn_like(gating_output) * noise_std
+            subsample_noise.uniform_(0, 1)
+            if is_random_mode:
+                select_noise.uniform_(0, 1)
+            else:
+                select_noise.zero_()
+        else:
+            # waiting for broadcast
+            # noise_sort = torch.zeros_like(gating_output)
+            subsample_noise.zero_()
+            select_noise.zero_()
+
+        # TP Sync
+        if self.tp_size > 1:
+            temp = tensor_model_parallel_all_reduce(subsample_noise)
+            subsample_noise.copy_(temp)
+            # noise_sort = tensor_model_parallel_all_reduce(noise_sort)
+            if is_random_mode:
+                temp = tensor_model_parallel_all_reduce(select_noise)
+                select_noise.copy_(temp)
 
         expected_load_per_expert = (M * topk) / self.global_num_experts
 
@@ -2205,28 +2238,6 @@ class LaserRoutingMixin:
         # token_impact = 1.0 / max(M, 1)
         # load_step = token_impact * self.laser_config.load_scale_factor
         # noise_std = self.laser_config.noise_multiplier * load_step
-
-        is_random_mode = self.laser_config.mode == LaserMode.RANDOM
-
-        if get_tensor_model_parallel_rank() == 0:
-            # noise_sort = torch.randn_like(gating_output) * noise_std
-            subsample_noise = torch.rand_like(gating_output)
-            if is_random_mode:
-                select_noise = torch.rand_like(gating_output)
-            else:
-                select_noise = torch.zeros_like(gating_output)
-        else:
-            # waiting for broadcast
-            # noise_sort = torch.zeros_like(gating_output)
-            subsample_noise = torch.zeros_like(gating_output)
-            select_noise = torch.zeros_like(gating_output)
-
-        # TP Sync
-        if self.tp_size > 1:
-            subsample_noise = tensor_model_parallel_all_reduce(subsample_noise)
-            # noise_sort = tensor_model_parallel_all_reduce(noise_sort)
-            if is_random_mode:
-                select_noise = tensor_model_parallel_all_reduce(select_noise)
 
         # =========================================================
         # 2. Routing (Try CUDA -> Triton -> Python fallback)
@@ -2237,21 +2248,14 @@ class LaserRoutingMixin:
             try:
                 self.working_loads.zero_()
 
-                gating_output_c = (gating_output.contiguous()
-                                   if not gating_output.is_contiguous() else gating_output)
-                select_noise_c = (select_noise.contiguous()
-                                  if not select_noise.is_contiguous() else select_noise)
-                subsample_noise_c = (subsample_noise.contiguous()
-                                     if not subsample_noise.is_contiguous() else subsample_noise)
-
                 for start_idx in range(0, M, chunk_size):
                     end_idx = min(start_idx + chunk_size, M)
 
                     chunk_counts.zero_()
 
-                    s_logits = gating_output_c[start_idx:end_idx]
-                    s_sel_noise = select_noise_c[start_idx:end_idx]
-                    s_sub_noise = subsample_noise_c[start_idx:end_idx]
+                    s_logits = gating_output[start_idx:end_idx]
+                    s_sel_noise = select_noise[start_idx:end_idx]
+                    s_sub_noise = subsample_noise[start_idx:end_idx]
 
                     s_out_weights = topk_weights[start_idx:end_idx]
                     s_out_ids = topk_ids[start_idx:end_idx]
