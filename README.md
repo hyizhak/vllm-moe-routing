@@ -64,15 +64,11 @@ Start a vLLM server with LASER enabled by passing `--additional-config` as JSON.
 
 ```bash
 vllm serve neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8 \
-  --tensor-parallel-size 1 \
-  --quantization compressed-tensors \
-  --gpu-memory-utilization 0.9 \
-  --max-model-len 4096 \
   --additional-config '{
     "laser_configs": {
       "early": {"epsilon_high": 0.6, "t_fix": 0.1},
       "middle": {"epsilon_high": 0.55, "t_fix": 0.05},
-      "final": {"epsilon_high": 0.55, "t_fix": 0.1},
+      "final": {"epsilon_high": 0.55, "t_fix": 0.2},
       "max_candidates": 6,
       "m_choices": 3
     }
@@ -127,7 +123,7 @@ LASER is enabled via `additional_config.laser_configs`. You can set stage-specif
 | `epsilon_high` | If the Top‑K probability mass is **>= this value**, routing falls back to standard Top‑K (distribution is considered sharp). |
 | `t_fix` | Candidate threshold factor. Experts with score `>= t_fix * max_score` are eligible candidates. |
 | `max_candidates` (`c`) | Max number of candidates per token. |
-| `m_choices` (`m`) | Number of candidates subsampled before selecting final Top‑K by load. |
+| `d_choices` (`d`) | Number of candidates subsampled before selecting final Top‑K by load. |
 | `chunk_size` | Tokens per routing chunk (affects how quickly load is updated within a batch). |
 | `mode` | `top` (default) or `random` for candidate selection. |
 
@@ -145,7 +141,7 @@ additional_config:
       t_fix: 0.05
     final:
       epsilon_high: 0.55
-      t_fix: 0.1
+      t_fix: 0.2
     max_candidates: 6
     m_choices: 3
 ```
@@ -161,7 +157,7 @@ llm = LLM(
         "laser_configs": {
             "early": {"epsilon_high": 0.6, "t_fix": 0.1},
             "middle": {"epsilon_high": 0.55, "t_fix": 0.05},
-            "final": {"epsilon_high": 0.55, "t_fix": 0.1},
+            "final": {"epsilon_high": 0.55, "t_fix": 0.2},
             "max_candidates": 6,
             "m_choices": 3,
         }
