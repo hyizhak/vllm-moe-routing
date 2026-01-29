@@ -175,21 +175,65 @@ def _plot_inclusion_hist(freq: np.ndarray, out_path: str, title: Optional[str]):
     if title:
         plt.title(title)
     plt.tight_layout()
-    plt.savefig(out_path, dpi=200)
+    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.02)
     plt.close()
 
 
-def _plot_pair_hist(counts: np.ndarray, out_path: str, title: Optional[str]):
-    plt.figure(figsize=(8, 5))
-    sns.histplot(counts, bins=50, color="#E4572E", edgecolor="white")
-    plt.yscale("log")
-    plt.xlabel("Pair co-occurrence count")
-    plt.ylabel("Count of pairs (log)")
+def _plot_pair_heatmap(counts: np.ndarray, num_experts: int, out_path: str,
+                       title: Optional[str], tick_step: int,
+                       vmin: Optional[float], vmax: Optional[float],
+                       cbar_label: str):
+    matrix = np.zeros((num_experts, num_experts), dtype=np.float64)
+    triu = np.triu_indices(num_experts, k=1)
+    matrix[triu] = counts
+    matrix[(triu[1], triu[0])] = counts
+
+    # Log-scale for readability while keeping zeros visible.
+    display = np.log1p(matrix)
+    if vmin is None:
+        vmin = 0.0
+    if vmax is None:
+        vmax = float(np.quantile(display, 0.99))
+        if vmax <= vmin:
+            vmax = vmin + 1.0
+
+    plt.figure(figsize=(8, 7))
+    ax = sns.heatmap(
+        display,
+        cmap="viridis",
+        square=True,
+        cbar_kws={"label": cbar_label},
+        vmin=vmin,
+        vmax=vmax,
+        linewidths=0.5,
+        linecolor="#E0E0E0",
+    )
+    ticks = np.arange(0, num_experts, tick_step, dtype=int)
+    ax.set_xticks(ticks + 0.5)
+    ax.set_yticks(ticks + 0.5)
+    ax.set_xticklabels(ticks, rotation=0)
+    ax.set_yticklabels(ticks, rotation=0)
+    ax.set_xlabel("Expert j")
+    ax.set_ylabel("Expert i")
     if title:
-        plt.title(title)
+        ax.set_title(title)
     plt.tight_layout()
-    plt.savefig(out_path, dpi=200)
+    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.02)
     plt.close()
+
+
+def _gini(values: np.ndarray) -> float:
+    vals = np.asarray(values, dtype=np.float64).flatten()
+    vals = vals[vals >= 0]
+    if vals.size == 0:
+        return 0.0
+    mean = float(vals.mean())
+    if mean == 0.0:
+        return 0.0
+    sorted_vals = np.sort(vals)
+    n = sorted_vals.size
+    index = np.arange(1, n + 1, dtype=np.float64)
+    return float((2.0 * np.sum(index * sorted_vals) / (n * np.sum(sorted_vals))) - (n + 1.0) / n)
 
 
 def parse_args() -> argparse.Namespace:
@@ -203,11 +247,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--c", type=int, default=None, help="max_candidates (laser mode).")
     parser.add_argument("--m", type=int, default=None, help="m_choices (laser mode).")
     parser.add_argument("--layer", type=int, default=None, help="Filter to a single layer index.")
-    parser.add_argument("--warmup-steps", type=int, default=0, help="Drop initial steps.")
+    parser.add_argument("--warmup-steps", type=int, default=5, help="Drop initial steps.")
     parser.add_argument(
         "--max-step-frac",
         type=float,
-        default=1.0,
+        default=0.6,
         help="Use only the first fraction of steps (0-1].",
     )
     parser.add_argument(
@@ -215,6 +259,29 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default=None,
         help="Prefix for saved plot filenames.",
+    )
+    parser.add_argument(
+        "--heatmap-tick-step",
+        type=int,
+        default=None,
+        help="Tick step for heatmap axes (use to keep ticks consistent across runs).",
+    )
+    parser.add_argument(
+        "--heatmap-vmin",
+        type=float,
+        default=11.5,
+        help="Minimum value for heatmap color scale (on log1p counts).",
+    )
+    parser.add_argument(
+        "--heatmap-vmax",
+        type=float,
+        default=12.8,
+        help="Maximum value for heatmap color scale (on log1p counts).",
+    )
+    parser.add_argument(
+        "--norm",
+        action="store_true",
+        help="Normalize counts by mean pool size.",
     )
     return parser.parse_args()
 
@@ -248,14 +315,14 @@ def main() -> None:
         if stats["pool_size_sum"] > 0
         else None
     )
+    normalized_by_pool = args.norm
 
     os.makedirs(PLOT_DIR, exist_ok=True)
     _set_plot_style()
 
     prefix = args.output_prefix
     if prefix is None:
-        base = os.path.splitext(os.path.basename(log_path))[0]
-        prefix = base
+        prefix = args.model + f"_{args.dataset}_{args.mode}"
 
     inclusion_freq = candidate_counts / max(total_tokens, 1)
     inclusion_title = "Expert inclusion frequency"
@@ -263,16 +330,43 @@ def main() -> None:
         inclusion_title += f" ({pool_kind})"
     if pool_size_mean is not None:
         inclusion_title += f" | mean pool size {pool_size_mean:.2f}"
+        if pool_size_mean > 0:
+            inclusion_freq = inclusion_freq / pool_size_mean
+            normalized_by_pool = True
+            inclusion_title += " (normalized)"
 
-    inclusion_path = os.path.join(PLOT_DIR, f"{prefix}_candidate_inclusion_hist.png")
-    _plot_inclusion_hist(inclusion_freq, inclusion_path, inclusion_title)
+    inclusion_path = os.path.join(PLOT_DIR, f"{prefix}_candidate_inclusion_hist.pdf")
+    _plot_inclusion_hist(inclusion_freq, inclusion_path, None)
 
     pair_counts = pair_counts_upper
-    pair_title = "Pair co-occurrence counts"
+    pair_norm_denom = None
+    if pool_size_mean is not None:
+        pair_norm_denom = max(pool_size_mean * (pool_size_mean - 1.0) / 2.0, 1.0)
+        pair_counts = pair_counts / pair_norm_denom
+    pair_title = "Pair co-occurrence heatmap"
     if pool_kind:
         pair_title += f" ({pool_kind})"
-    pair_path = os.path.join(PLOT_DIR, f"{prefix}_pair_cooccurrence_hist.png")
-    _plot_pair_hist(pair_counts, pair_path, pair_title)
+    if normalized_by_pool:
+        pair_title += " (normalized)"
+    if args.heatmap_tick_step is None:
+        heatmap_tick_step = max(1, num_experts // 8)
+    else:
+        heatmap_tick_step = max(1, args.heatmap_tick_step)
+
+    pair_path = os.path.join(PLOT_DIR, f"{prefix}_pair_cooccurrence_heatmap.pdf")
+    cbar_label = "log(1 + co-occurrence count)"
+    if normalized_by_pool:
+        cbar_label = "log(1 + normalized co-occurrence)"
+    _plot_pair_heatmap(
+        pair_counts,
+        num_experts,
+        pair_path,
+        None,
+        heatmap_tick_step,
+        args.heatmap_vmin,
+        args.heatmap_vmax,
+        cbar_label,
+    )
 
     num_pairs = pair_counts.size
     sorted_counts = np.sort(pair_counts)
@@ -295,6 +389,12 @@ def main() -> None:
         print(f"Pool kind: {pool_kind}")
     if pool_size_mean is not None:
         print(f"Mean pool size: {pool_size_mean:.2f}")
+    if normalized_by_pool:
+        print("Normalized by mean pool size for inclusion/pair co-occurrence.")
+    inclusion_gini = _gini(inclusion_freq)
+    pair_gini = _gini(pair_counts)
+    print(f"Gini (expert inclusion): {inclusion_gini:.4f}")
+    print(f"Gini (pair co-occurrence): {pair_gini:.4f}")
     print(f"Total pairs: {num_pairs}")
     print(f"Top 1% threshold: {top_1pct_threshold:.2f} (pairs: {top_1pct_count})")
     print(f"Top 0.1% threshold: {top_01pct_threshold:.2f} (pairs: {top_01pct_count})")
@@ -303,9 +403,16 @@ def main() -> None:
         print(f"\n{label} (showing top {min(limit, len(indices))})")
         for idx in indices[:limit]:
             i, j = pairs[int(idx)]
-            count = pair_counts[int(idx)]
-            freq = count / max(total_tokens, 1)
-            print(f"  ({i}, {j}): {count:.0f}  freq={freq:.6f}")
+            norm_count = pair_counts[int(idx)]
+            raw_count = pair_counts_upper[int(idx)]
+            raw_freq = raw_count / max(total_tokens, 1)
+            freq = norm_count / max(total_tokens, 1)
+            if normalized_by_pool:
+                print(
+                    f"  ({i}, {j}): raw={raw_count:.0f}  freq={freq:.6f}  raw_freq={raw_freq:.6f}"
+                )
+            else:
+                print(f"  ({i}, {j}): {raw_count:.0f}  freq={freq:.6f}")
 
     _print_top("Top 1% pairs", top_1pct_indices)
     _print_top("Top 0.1% pairs", top_01pct_indices)

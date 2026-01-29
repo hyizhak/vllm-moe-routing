@@ -20,7 +20,7 @@ SCORE_DIR = "../lm-eval/"
 DATASET_CHOICES = ["gsm8k", "arc_easy", "arc_challenge", "mmlu", "humaneval"]
 
 MODEL_CONFIGS = {
-    "mixtral": {"values": [3, 4, 5], "num_layers": 32, "warmup_steps": 5, "I_max": 1.75},
+    "mixtral": {"values": [3, 4, 5], "num_layers": 32, "warmup_steps": 5, "I_max": 1.7},
     "deepseek": {"values": [9, 12, 15], "num_layers": 27, "warmup_steps": 5, "I_max": 12},
     "qwen": {"values": [9, 10, 11, 12, 13, 14], "num_layers": 48, "warmup_steps": 5, "I_max": 12.2},
 }
@@ -65,9 +65,9 @@ def _set_plot_style():
         "ps.fonttype": 42,
         "font.family": "Times New Roman",
         "mathtext.fontset": "stix",
-        "xtick.labelsize": 24,
-        "ytick.labelsize": 24,
-        "axes.labelsize": 28,
+        "xtick.labelsize": 32,
+        "ytick.labelsize": 32,
+        "axes.labelsize": 36,
     })
 
 
@@ -315,7 +315,7 @@ def save_mv_plot(model: str, dataset_key: str, c_value: int):
             label=f"LASER (c={c_value}, m={m})",
         )
 
-    ax.set_xlabel("Layer ID")
+    ax.set_xlabel("Layer")
     ax.set_ylabel("MV")
     ax.set_xticks(range(0, num_layers, max(1, num_layers // 8)))
 
@@ -350,7 +350,7 @@ def save_mv_legend_only(model: str, c_value: int):
         linestyle="-",
         color=BASELINE_COLOR,
         linewidth=2.5,
-        markersize=8.5,
+        markersize=10,
         markeredgewidth=0.8,
         markeredgecolor="gray",
         label="Top-k baseline",
@@ -371,7 +371,7 @@ def save_mv_legend_only(model: str, c_value: int):
             linestyle=next(linestyles),
             color=colors[i % len(colors)],
             linewidth=2.5,
-            markersize=8.5,
+            markersize=10,
             markeredgewidth=0.8,
             markeredgecolor="gray",
             label=f"LASER (c={c_value}, d={m})",
@@ -430,7 +430,7 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
             x_pos, van_p50,
             c=BASELINE_COLOR,
             marker="o",
-            markersize=8.5,
+            markersize=10,
             linewidth=2.5,
             markeredgewidth=0.8,
             markeredgecolor="gray",
@@ -441,7 +441,7 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
             x_pos, van_p95,
             c=BASELINE_COLOR,
             marker="D",
-            markersize=8.5,
+            markersize=10,
             linewidth=2.5,
             linestyle="--",
             markeredgewidth=0.8,
@@ -457,7 +457,7 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
         ax.plot(
             x_pos, las_p50,
             c=LASER_COLOR, marker="o",
-            markersize=8.5, linewidth=2.5,
+            markersize=10, linewidth=2.5,
             markeredgewidth=0.8, markeredgecolor="gray",
             label="LASER P50",
         )
@@ -465,7 +465,7 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
         ax.plot(
             x_pos, las_p95,
             c=LASER_COLOR, marker="D",
-            markersize=8.5, linewidth=2.5, linestyle="--",
+            markersize=10, linewidth=2.5, linestyle="--",
             markeredgewidth=0.8, markeredgecolor="gray",
             label="LASER P95",
         )
@@ -580,7 +580,7 @@ def save_global_legend_only():
     h_van_p50, = ax.plot(
         [], [],
         c=BASELINE_COLOR, marker="o",
-        markersize=8.5, linewidth=2.5,
+        markersize=10, linewidth=2.5,
         markeredgewidth=0.8, markeredgecolor="gray",
         label="Vanilla P50",
     )
@@ -590,7 +590,7 @@ def save_global_legend_only():
     h_van_p95, = ax.plot(
         [], [],
         c=BASELINE_COLOR, marker="D",
-        markersize=8.5, linewidth=2.5, linestyle="--",
+        markersize=10, linewidth=2.5, linestyle="--",
         markeredgewidth=0.8, markeredgecolor="gray",
         label="Vanilla P95",
     )
@@ -600,7 +600,7 @@ def save_global_legend_only():
     h_las_p50, = ax.plot(
         [], [],
         c=LASER_COLOR, marker="o",
-        markersize=8.5, linewidth=2.5,
+        markersize=10, linewidth=2.5,
         markeredgewidth=0.8, markeredgecolor="gray",
         label="LASER P50",
     )
@@ -610,7 +610,7 @@ def save_global_legend_only():
     h_las_p95, = ax.plot(
         [], [],
         c=LASER_COLOR, marker="D",
-        markersize=8.5, linewidth=2.5, linestyle="--",
+        markersize=10, linewidth=2.5, linestyle="--",
         markeredgewidth=0.8, markeredgecolor="gray",
         label="LASER P95",
     )

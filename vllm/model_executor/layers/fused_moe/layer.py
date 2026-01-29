@@ -2360,6 +2360,8 @@ class LaserRoutingMixin:
                 use_fallback = True
         
         if use_fallback:
+            gating_output = gating_output.float()
+            
             probs = F.softmax(gating_output, dim=-1)
 
             self.working_loads.zero_()

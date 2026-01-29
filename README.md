@@ -8,9 +8,9 @@
   <em>Comparison of Vanilla Top-k and LASER Routing</em>
 </p>
 
-This is the official repository for the paper **“From Score Distributions to Balance: Plug-and-Play Mixture-of-Experts Routing.”**
+This is the official repository for the **LASER** (Load- and Score-based Expert Routing).
 
-We build on top of **vLLM** and extend its fused MoE stack with **LASER** (Load- and Score-based Expert Routing), a plug-and-play, inference-time router that balances expert load while preserving accuracy. LASER adapts to the gate score distribution: when scores are sharp it behaves like standard Top‑K; when scores are flatter it broadens the candidate set and routes to the least‑loaded experts among them.
+We build on top of **vLLM** and extend its fused MoE stack with **LASER**, a plug-and-play, inference-time router that balances expert load while preserving accuracy. LASER adapts to the gate score distribution: when scores are sharp it behaves like standard Top‑K; when scores are flatter it broadens the candidate set and routes to the least‑loaded experts among them.
 
 ## Installation
 
