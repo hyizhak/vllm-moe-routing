@@ -38,15 +38,15 @@ Results are written to `lm-eval/mixtral-laser-6-3-gsm8k-results/results_all_task
 
 ```bash
 cd experiments
-python log_laser_balance.py --model mixtral --dataset gsm8k
-python plot_balance.py --model mixtral --dataset gsm8k --c 6
+python log_laser.py --model mixtral --dataset gsm8k
+python plot_balance_score.py --model mixtral --c 6 --dataset gsm8k 
 ```
 
 Logs are written to `experiments/balancing_log/`, and plots to `experiments/plots/`.
 
 **3) Candidate-pool diagnostics**
 
-When `enable_laser_logging` is on and the Python fallback router runs, logs include
+When `enable_laser_logging` is on and the Python router runs, logs include
 per‑expert candidate inclusion counts and pair co‑occurrence counts. Plot them with:
 
 ```bash
@@ -56,7 +56,7 @@ python plot_candidate_pool.py --model mixtral --dataset gsm8k --mode topk
 ```
 
 This writes inclusion histograms + pair co‑occurrence histograms under `experiments/plots/`
-and prints top 1% / 0.1% tail pairs.
+and prints relevant statistics.
 
 ## Server Usage (vLLM OpenAI-Compatible API)
 
@@ -117,7 +117,7 @@ python plot_throughput.py --model mixtral --p ep --dataset gsm8k --results-root 
 
 ## LASER Configuration
 
-LASER is enabled via `additional_config.laser_configs`. You can set stage-specific values for `early`, `middle`, `final`, and shared values at the top level.
+LASER is enabled via `additional_config.laser_configs`. You can set stage-specific values for `early`, `middle`, `final` layers, and shared values at the top level.
 
 | Parameter | Meaning |
 | --- | --- |
