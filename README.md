@@ -64,6 +64,7 @@ Start a vLLM server with LASER enabled by passing `--additional-config` as JSON.
 
 ```bash
 vllm serve neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8 \
+  --tensor-parallel-size 2 --enable-expert-parallel \
   --additional-config '{
     "laser_configs": {
       "early": {"epsilon_high": 0.6, "t_fix": 0.1},
@@ -93,7 +94,7 @@ Edit `experiments/combos.yaml`:
 
 ```bash
 cd experiments
-python run_sweep.py --result-dir results/mixtral-tp1-results
+python run_sweep.py --result-dir results/mixtral-ep-results
 ```
 
 This calls `experiments/utils/benchmark_serving.py` for each combo and saves JSON outputs under the result directory.
@@ -101,10 +102,10 @@ This calls `experiments/utils/benchmark_serving.py` for each combo and saves JSO
 **3) Aggregate + plot**
 
 ```bash
-python analyze_raw_result.py --model mixtral --p tp1 --results-root results
+python analyze_raw_result.py --model mixtral --p ep --results-root results
 ```
 
-This generates `all_results_combined.csv` plus subplot figures in `results/mixtral-tp1-analysis/`.
+This generates `all_results_combined.csv` plus subplot figures in `results/mixtral-ep-analysis/`.
 
 **4) Throughput plots (optional)**
 
