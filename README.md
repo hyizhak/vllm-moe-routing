@@ -123,7 +123,7 @@ LASER is enabled via `additional_config.laser_configs`. You can set stage-specif
 | `epsilon_high` | If the Top‑K probability mass is **>= this value**, routing falls back to standard Top‑K (distribution is considered sharp). |
 | `t_fix` | Candidate threshold factor. Experts with score `>= t_fix * max_score` are eligible candidates. |
 | `max_candidates` (`c`) | Max number of candidates per token. |
-| `d_choices` (`d`) | Number of candidates subsampled before selecting final Top‑K by load. |
+| `m_choices` (`d`) | Number of candidates subsampled before selecting final Top‑K by load. |
 | `chunk_size` | Tokens per routing chunk (affects how quickly load is updated within a batch). |
 | `mode` | `top` (default) or `random` for candidate selection. |
 
