@@ -22,7 +22,7 @@ MODEL_CONFIGS = {
             "laser_stage_params": {
                 "early":  {"epsilon_high": 0.6, "t_fix": 0.1},
                 "middle": {"epsilon_high": 0.55, "t_fix": 0.05},
-                "final":  {"epsilon_high": 0.55, "t_fix": 0.1},
+                "final":  {"epsilon_high": 0.55, "t_fix": 0.2},
             },
             "laser_common_params": {
                 "max_candidates": 6,
@@ -34,9 +34,23 @@ MODEL_CONFIGS = {
         "arc": {
             "model_path": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
             "laser_stage_params": {
-                "early":  {"epsilon_high": 0.6, "t_fix": 0.4},
-                "middle": {"epsilon_high": 0.55, "t_fix": 0.3},
+                "early":  {"epsilon_high": 0.6, "t_fix": 0.5},
+                "middle": {"epsilon_high": 0.6, "t_fix": 0.4},
                 "final":  {"epsilon_high": 0.55, "t_fix": 0.5},
+            },
+            "laser_common_params": {
+                "max_candidates": 6,
+                "noise_multiplier": 0.0,
+                "chunk_size": 32,
+            },
+            "candidate_m_values": [3, 4, 5],
+        },
+        "mmlu": {
+            "model_path": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
+            "laser_stage_params": {
+                "early":  {"epsilon_high": 0.6, "t_fix": 0.1},
+                "middle": {"epsilon_high": 0.55, "t_fix": 0.05},
+                "final":  {"epsilon_high": 0.55, "t_fix": 0.2},
             },
             "laser_common_params": {
                 "max_candidates": 6,
@@ -48,9 +62,9 @@ MODEL_CONFIGS = {
         "humaneval": {
             "model_path": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
             "laser_stage_params": {
-                "early":  {"epsilon_high": 0.7, "t_fix": 0.2},
-                "middle": {"epsilon_high": 0.75, "t_fix": 0.2},
-                "final":  {"epsilon_high": 0.8, "t_fix": 0.2},
+                "early":  {"epsilon_high": 0.6, "t_fix": 0.2},
+                "middle": {"epsilon_high": 0.55, "t_fix": 0.1},
+                "final":  {"epsilon_high": 0.55, "t_fix": 0.2},
             },
             "laser_common_params": {
                 "max_candidates": 6,
@@ -284,22 +298,15 @@ def build_laser_config(model_cfg: dict,
 def select_model_cfg(model_name: str, dataset_key: str) -> dict:
     """
     Resolve MODEL_CONFIGS entry.
-    - For mixtral/deepseek: single cfg.
-    - For qwen: dataset-dependent ("gsm8k", "arc", "mmlu").
-      Note: arc_easy / arc_challenge both map to "arc".
+    Note: arc_easy / arc_challenge both map to "arc".
     """
     cfg = MODEL_CONFIGS[model_name]
 
     if "model_path" in cfg:
         return cfg
 
-    # dataset-specific configs
-    if model_name == "qwen":
-        if dataset_key.startswith("arc_"):
-            return cfg["arc"]
-        return cfg[dataset_key]
-
-    # generic fallback: try direct key
+    if dataset_key.startswith("arc_"):
+        return cfg["arc"]
     return cfg[dataset_key]
 
 
@@ -390,7 +397,7 @@ def parse_args() -> argparse.Namespace:
         "--dataset",
         type=str,
         required=True,
-        choices=list(DATASET_SPECS.keys()),
+        choices=list(DATASET_SPECS.keys()) + ["all"],
         help="Which dataset to run: gsm8k, arc_easy, arc_challenge, mmlu, humaneval.",
     )
     return parser.parse_args()
@@ -399,43 +406,48 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     model_name = args.model
-    dataset_key = args.dataset
+    if args.dataset == "all":
+        target_datasets = list(DATASET_SPECS.keys())
+    else:
+        target_datasets = [args.dataset]
 
-    if model_name not in MODEL_CONFIGS:
-        raise ValueError(f"Unknown model '{model_name}'. Available: {list(MODEL_CONFIGS.keys())}")
-    if dataset_key not in DATASET_SPECS:
-        raise ValueError(f"Unknown dataset '{dataset_key}'. Available: {list(DATASET_SPECS.keys())}")
+    for dataset_key in target_datasets:
 
-    model_cfg = select_model_cfg(model_name, dataset_key)
-    m_candidates = model_cfg["candidate_m_values"]
+        if model_name not in MODEL_CONFIGS:
+            raise ValueError(f"Unknown model '{model_name}'. Available: {list(MODEL_CONFIGS.keys())}")
+        if dataset_key not in DATASET_SPECS:
+            raise ValueError(f"Unknown dataset '{dataset_key}'. Available: {list(DATASET_SPECS.keys())}")
 
-    # 1) Sweep LASER configurations
-    for m in m_candidates:
+        model_cfg = select_model_cfg(model_name, dataset_key)
+        m_candidates = model_cfg["candidate_m_values"]
+
+        # 1) Sweep LASER configurations
+        for m in m_candidates:
+            p = multiprocessing.Process(
+                target=run_single_experiment,
+                args=(model_name, dataset_key, model_cfg, m, False),
+            )
+            p.start()
+            p.join()
+
+            if p.exitcode != 0:
+                print(f"[WARN] Process exited non-zero: model='{model_name}', dataset='{dataset_key}', m_choices={m}, code={p.exitcode}")
+
+            time.sleep(2)
+
+        # 2) Baseline experiment: pure Top-K
+        base_m = m_candidates[0] if m_candidates else 1
         p = multiprocessing.Process(
             target=run_single_experiment,
-            args=(model_name, dataset_key, model_cfg, m, False),
+            args=(model_name, dataset_key, model_cfg, base_m, True),
         )
         p.start()
         p.join()
 
         if p.exitcode != 0:
-            print(f"[WARN] Process exited non-zero: model='{model_name}', dataset='{dataset_key}', m_choices={m}, code={p.exitcode}")
+            print(f"[WARN] Baseline process exited non-zero: model='{model_name}', dataset='{dataset_key}', code={p.exitcode}")
 
         time.sleep(2)
-
-    # 2) Baseline experiment: pure Top-K
-    base_m = m_candidates[0] if m_candidates else 1
-    p = multiprocessing.Process(
-        target=run_single_experiment,
-        args=(model_name, dataset_key, model_cfg, base_m, True),
-    )
-    p.start()
-    p.join()
-
-    if p.exitcode != 0:
-        print(f"[WARN] Baseline process exited non-zero: model='{model_name}', dataset='{dataset_key}', code={p.exitcode}")
-
-    time.sleep(2)
 
 
 if __name__ == "__main__":

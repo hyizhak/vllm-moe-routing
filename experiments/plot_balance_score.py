@@ -20,7 +20,7 @@ SCORE_DIR = "../lm-eval/"
 DATASET_CHOICES = ["gsm8k", "arc_easy", "arc_challenge", "mmlu", "humaneval"]
 
 MODEL_CONFIGS = {
-    "mixtral": {"values": [3, 4, 5], "num_layers": 32, "warmup_steps": 5, "I_max": 2},
+    "mixtral": {"values": [3, 4, 5], "num_layers": 32, "warmup_steps": 5, "I_max": 1.75},
     "deepseek": {"values": [9, 12, 15], "num_layers": 27, "warmup_steps": 5, "I_max": 12},
     "qwen": {"values": [9, 10, 11, 12, 13, 14], "num_layers": 48, "warmup_steps": 5, "I_max": 12.2},
 }
@@ -374,10 +374,10 @@ def save_mv_legend_only(model: str, c_value: int):
             markersize=8.5,
             markeredgewidth=0.8,
             markeredgecolor="gray",
-            label=f"LASER (c={c_value}, m={m})",
+            label=f"LASER (c={c_value}, d={m})",
         )
         handles.append(h)
-        labels.append(f"LASER (c={c_value}, m={m})")
+        labels.append(f"LASER (c={c_value}, d={m})")
 
     ax.axis("off")
 
@@ -472,7 +472,7 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
 
     # Italics for Iagg
     ax.set_ylabel(r"$I_{\mathrm{agg}}$")  
-    ax.set_xlabel(r"$m$")
+    ax.set_xlabel(r"$d$")
 
     ax.set_xticks(x_pos)
     ax.set_xticklabels(x_labels)
@@ -480,6 +480,17 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
     
     # Legend
     # ax.legend(frameon=False, ncol=1)
+
+    # print the Iagg
+    print("Iagg values:")
+    if van_p50 is not None:
+        print("Vanilla P50:", van_p50)
+    if van_p95 is not None:
+        print("Vanilla P95:", van_p95)
+    if las_p50 is not None:
+        print("LASER P50:", las_p50)
+    if las_p95 is not None:
+        print("LASER P95:", las_p95)
 
     plt.tight_layout()
     out_path = os.path.join(PLOT_DIR, f"{model}_{dataset_key}_iagg.pdf")
@@ -526,7 +537,7 @@ def save_score_plot(model: str, dataset_key: str, c_value: int):
         )
 
     ax.set_ylabel("Score")
-    ax.set_xlabel(r"$m$")  # Italic m
+    ax.set_xlabel(r"$d$")  # Italic d
     ax.set_ylim(0, 1)
 
     ax.set_xticks(x_pos)

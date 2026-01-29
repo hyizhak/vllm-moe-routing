@@ -74,7 +74,7 @@ def build_paths(model: str, p: str, results_root: str):
         for m in m_list
     ]
 
-    laser_legends = [f"LASER (c={c}, m={m})" for m in m_list]
+    laser_legends = [f"LASER (c={c}, d={m})" for m in m_list]
 
     return baseline_csv, laser_csvs, laser_legends
 

@@ -197,6 +197,36 @@ class MixtralMoE(nn.Module):
                     # "pid": os.getpid()
                 }
 
+                candidate_counts = getattr(self.experts, "laser_candidate_counts", None)
+                if candidate_counts is not None:
+                    pair_counts = getattr(self.experts, "laser_pair_counts", None)
+                    candidate_tokens = getattr(self.experts, "laser_candidate_tokens", None)
+                    if pair_counts is not None and candidate_tokens is not None:
+                        candidate_counts_cpu = candidate_counts.detach().float().cpu().tolist()
+                        pair_counts_cpu = pair_counts.detach().float().cpu()
+                        num_experts = pair_counts_cpu.shape[0]
+                        triu = torch.triu_indices(num_experts, num_experts, offset=1)
+                        pair_upper = pair_counts_cpu[triu[0], triu[1]].tolist()
+                        candidate_tokens_val = int(candidate_tokens.item())
+                        log_entry.update({
+                            "candidate_tokens": candidate_tokens_val,
+                            "candidate_counts": candidate_counts_cpu,
+                            "pair_counts_upper": pair_upper,
+                            "num_experts": num_experts,
+                            "pair_index_format": "triu_row_major",
+                            "candidate_pool_kind": getattr(
+                                self.experts, "laser_candidate_pool_kind", None
+                            ),
+                        })
+                        candidate_pool_size_sum = getattr(
+                            self.experts, "laser_candidate_pool_size_sum", None
+                        )
+                        if candidate_pool_size_sum is not None:
+                            pool_size_mean = float(candidate_pool_size_sum.item()) / max(
+                                candidate_tokens_val, 1
+                            )
+                            log_entry["candidate_pool_size_mean"] = pool_size_mean
+
                 # Append to JSONL file
                 with open(self.log_file, "a", encoding="utf-8") as f:
                     f.write(json.dumps(log_entry) + "\n")

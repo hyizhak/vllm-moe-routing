@@ -2178,6 +2178,14 @@ class LaserRoutingMixin:
         M, E = gating_output.shape
         gating_output = gating_output
 
+        if self.laser_config.log_metrics:
+            # Reset per-call candidate stats so we don't log stale data.
+            self.laser_candidate_counts = None
+            self.laser_pair_counts = None
+            self.laser_candidate_tokens = None
+            self.laser_candidate_pool_size_sum = None
+            self.laser_candidate_pool_kind = None
+
         c_param = max(topk, min(self.laser_config.max_candidates, E))
         m_param = max(topk, min(self.laser_config.m_choices, c_param))
 
@@ -2359,6 +2367,25 @@ class LaserRoutingMixin:
             # Initialize lists to collect results from chunks
             all_weights_list = []
             all_ids_list = []
+            log_candidates = self.laser_config.log_metrics
+            use_topk_pool = self.laser_config.epsilon_high <= 0.0
+            if log_candidates:
+                candidate_counts = torch.zeros(
+                    self.global_num_experts,
+                    device=gating_output.device,
+                    dtype=torch.float32,
+                )
+                pair_counts = torch.zeros(
+                    self.global_num_experts,
+                    self.global_num_experts,
+                    device=gating_output.device,
+                    dtype=torch.float32,
+                )
+                candidate_pool_size_sum = torch.tensor(
+                    0.0,
+                    device=gating_output.device,
+                    dtype=torch.float32,
+                )
 
             for start_idx in range(0, M, chunk_size):
                 end_idx = min(start_idx + chunk_size, M)
@@ -2388,6 +2415,40 @@ class LaserRoutingMixin:
                 c_scores = c_scores.masked_fill(~mask_T, -float('inf'))
                 
                 c_values, chunk_cand_indices = torch.topk(c_scores, k=c_param, dim=-1)
+
+                if log_candidates:
+                    if use_topk_pool:
+                        cand_indices = chunk_base_indices
+                        valid_mask = torch.ones_like(cand_indices, dtype=torch.bool)
+                    else:
+                        cand_indices = chunk_cand_indices
+                        valid_mask = c_values != -float("inf")
+
+                    if valid_mask.numel() > 0:
+                        if valid_mask.all():
+                            flat_indices = cand_indices.view(-1)
+                            ones = torch.ones_like(flat_indices, dtype=torch.float32)
+                            candidate_counts.scatter_add_(0, flat_indices, ones)
+                            candidate_pool_size_sum += float(flat_indices.numel())
+                        else:
+                            flat_indices = cand_indices[valid_mask]
+                            if flat_indices.numel() > 0:
+                                ones = torch.ones_like(flat_indices, dtype=torch.float32)
+                                candidate_counts.scatter_add_(0, flat_indices, ones)
+                            candidate_pool_size_sum += valid_mask.sum().to(dtype=torch.float32)
+
+                        indicator = torch.zeros(
+                            cand_indices.size(0),
+                            self.global_num_experts,
+                            device=cand_indices.device,
+                            dtype=torch.float32,
+                        )
+                        if valid_mask.all():
+                            indicator.scatter_(1, cand_indices, 1.0)
+                        else:
+                            indicator.scatter_add_(1, cand_indices, valid_mask.to(dtype=torch.float32))
+                            indicator = indicator.clamp(max=1.0)
+                        pair_counts.add_(indicator.transpose(0, 1) @ indicator)
 
                 # Power of m selections
                 rand_scores_local = torch.gather(chunk_sub_noise, 1, chunk_cand_indices)
@@ -2442,6 +2503,24 @@ class LaserRoutingMixin:
             # Concatenate all chunks to form the full batch result
             topk_weights = torch.cat(all_weights_list, dim=0)
             topk_ids = torch.cat(all_ids_list, dim=0)
+
+            if log_candidates:
+                candidate_tokens = torch.tensor(
+                    float(M),
+                    device=gating_output.device,
+                    dtype=torch.float32,
+                )
+                if self.tp_size > 1:
+                    candidate_counts = tensor_model_parallel_all_reduce(candidate_counts)
+                    pair_counts = tensor_model_parallel_all_reduce(pair_counts)
+                    candidate_tokens = tensor_model_parallel_all_reduce(candidate_tokens)
+                    candidate_pool_size_sum = tensor_model_parallel_all_reduce(candidate_pool_size_sum)
+
+                self.laser_candidate_counts = candidate_counts
+                self.laser_pair_counts = pair_counts
+                self.laser_candidate_tokens = candidate_tokens
+                self.laser_candidate_pool_size_sum = candidate_pool_size_sum
+                self.laser_candidate_pool_kind = "topk" if use_topk_pool else "laser"
         
         # =========================================================
         # 4. Common Final
