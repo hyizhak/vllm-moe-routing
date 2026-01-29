@@ -1,6 +1,6 @@
 <!-- markdownlint-disable MD001 MD041 -->
 
-# From Score Distributions to MoE Balance
+# LASER (Load- and Score-based Expert Routing)
 
 <p align="center">
   <img src="assets/comparison_overview.png" width="80%">
