@@ -119,13 +119,13 @@ template <int VPT, int NUM_EXPERTS, int WARPS_PER_CTA, int BYTES_PER_LDG, int WA
           typename IndType, typename InputType = float>
 __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
     void laserRoutingSoftmax(
-        const InputType* input,
-        const InputType* select_noise,
-        const InputType* subsample_noise,
-        const float* loads,
-        float* output,
-        IndType* indices,
-        float* counts,
+        const InputType* __restrict__ input,
+        const InputType* __restrict__ select_noise,
+        const InputType* __restrict__ subsample_noise,
+        const float* __restrict__ loads,
+        float* __restrict__ output,
+        IndType* __restrict__ indices,
+        float* __restrict__ counts,
         const int num_rows,
         const int top_k,
         const int max_candidates,
@@ -284,6 +284,16 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
             }
         }
         return;
+    }
+
+    float row_loads[VPT];
+#pragma unroll
+    for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
+         ++ldg, col += COLS_PER_GROUP_LDG) {
+#pragma unroll
+        for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+            row_loads[ldg * ELTS_PER_LDG + ii] = loads[col + ii];
+        }
     }
 
     uint32_t baseline_local_mask = 0u;
@@ -492,13 +502,13 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
 template <int TPB, typename IndType, typename InputType>
 __launch_bounds__(TPB) __global__
 void laserRoutingGeneric(
-    const InputType* input,
-    const InputType* select_noise,
-    const InputType* subsample_noise,
-    const float* loads,
-    float* output,
-    IndType* indices,
-    float* counts,
+    const InputType* __restrict__ input,
+    const InputType* __restrict__ select_noise,
+    const InputType* __restrict__ subsample_noise,
+    const float* __restrict__ loads,
+    float* __restrict__ output,
+    IndType* __restrict__ indices,
+    float* __restrict__ counts,
     const int num_rows,
     const int num_experts,
     const int top_k,
@@ -978,13 +988,30 @@ void laser_routing(
     const int num_experts = gating_output.size(-1);
     const int num_rows = gating_output.numel() / num_experts;
 
+    TORCH_CHECK(gating_output.is_cuda(), "gating_output must be a CUDA tensor");
+    TORCH_CHECK(topk_weights.is_cuda(), "topk_weights must be a CUDA tensor");
+    TORCH_CHECK(topk_indices.is_cuda(), "topk_indices must be a CUDA tensor");
+    TORCH_CHECK(counts.is_cuda(), "counts must be a CUDA tensor");
+    TORCH_CHECK(loads.is_cuda(), "loads must be a CUDA tensor");
+    TORCH_CHECK(select_noise.is_cuda(), "select_noise must be a CUDA tensor");
+    TORCH_CHECK(subsample_noise.is_cuda(),
+                "subsample_noise must be a CUDA tensor");
+    TORCH_CHECK(gating_output.dim() == 2,
+                "gating_output must have shape [num_rows, num_experts]");
+    TORCH_CHECK(loads.dim() == 1 && loads.size(0) == num_experts,
+                "loads must have shape [num_experts]");
+    TORCH_CHECK(select_noise.sizes() == gating_output.sizes(),
+                "select_noise must match gating_output shape");
+    TORCH_CHECK(subsample_noise.sizes() == gating_output.sizes(),
+                "subsample_noise must match gating_output shape");
+
     int safe_top_k = static_cast<int>(top_k);
     int safe_max_candidates = static_cast<int>(max_candidates);
     int safe_m_choices = static_cast<int>(m_choices);
 
-    if (safe_top_k < 1) {
-        safe_top_k = 1;
-    }
+    TORCH_CHECK(safe_top_k >= 1 && safe_top_k <= num_experts,
+                "top_k must be in [1, num_experts], got ", safe_top_k,
+                " for num_experts=", num_experts);
     safe_max_candidates = MAX(safe_max_candidates, safe_top_k);
     safe_max_candidates = MIN(safe_max_candidates, num_experts);
     safe_m_choices = MAX(safe_m_choices, safe_top_k);
@@ -997,9 +1024,19 @@ void laser_routing(
     TORCH_CHECK(loads.scalar_type() == at::ScalarType::Float,
                 "loads must be float32");
 
+    TORCH_CHECK(topk_weights.is_contiguous(), "topk_weights must be contiguous");
+    TORCH_CHECK(topk_indices.is_contiguous(), "topk_indices must be contiguous");
+    TORCH_CHECK(counts.is_contiguous(), "counts must be contiguous");
     TORCH_CHECK(gating_output.is_contiguous(), "gating_output must be contiguous");
+    TORCH_CHECK(loads.is_contiguous(), "loads must be contiguous");
     TORCH_CHECK(select_noise.is_contiguous(), "select_noise must be contiguous");
     TORCH_CHECK(subsample_noise.is_contiguous(), "subsample_noise must be contiguous");
+    TORCH_CHECK(topk_weights.size(0) == num_rows && topk_weights.size(1) == safe_top_k,
+                "topk_weights must have shape [num_rows, top_k]");
+    TORCH_CHECK(topk_indices.size(0) == num_rows && topk_indices.size(1) == safe_top_k,
+                "topk_indices must have shape [num_rows, top_k]");
+    TORCH_CHECK(counts.size(0) == num_experts,
+                "counts must have shape [num_experts]");
 
     const at::cuda::OptionalCUDAGuard device_guard(device_of(gating_output));
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
