@@ -286,6 +286,24 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
         return;
     }
 
+    uint32_t baseline_local_mask = 0u;
+#pragma unroll 1
+    for (int j = 0; j < top_k; ++j) {
+        const int idx = baseline_idx[j];
+        if (idx < 0) {
+            continue;
+        }
+        const int owner_thread = (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
+        if (thread_group_idx == owner_thread) {
+            const int ldg = idx / COLS_PER_GROUP_LDG;
+            const int offset = idx % ELTS_PER_LDG;
+            const int local_idx = ldg * ELTS_PER_LDG + offset;
+            baseline_local_mask |= (1u << local_idx);
+        }
+    }
+
+    const float threshold = baseline_max * t_fix;
+
     // Optional selection noise load (for random mode).
     float row_sel[VPT];
     if (is_random_mode) {
@@ -299,26 +317,17 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
         }
     }
 
-    const float threshold = baseline_max * t_fix;
-
 #pragma unroll
     for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD; ++ldg, col += COLS_PER_GROUP_LDG) {
 #pragma unroll
         for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
-            const int idx = col + ii;
-            float prob = row_probs[ldg * ELTS_PER_LDG + ii];
-            bool in_baseline = false;
-#pragma unroll
-            for (int j = 0; j < kMaxTopKSupported; ++j) {
-                if (j >= top_k) break;
-                if (idx == baseline_idx[j]) {
-                    in_baseline = true;
-                    break;
-                }
-            }
+            const int local_idx = ldg * ELTS_PER_LDG + ii;
+            float prob = row_probs[local_idx];
+            const bool in_baseline =
+                ((baseline_local_mask >> local_idx) & 1u) != 0u;
             const bool mask_T = (prob >= threshold) || in_baseline;
-            const float sel_val = row_sel[ldg * ELTS_PER_LDG + ii];
-            row_work[ldg * ELTS_PER_LDG + ii] = mask_T ? sel_val : kNegInf;
+            const float sel_val = row_sel[local_idx];
+            row_work[local_idx] = mask_T ? sel_val : kNegInf;
         }
     }
 
