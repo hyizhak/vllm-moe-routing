@@ -422,6 +422,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
     for (int k_idx = 0; k_idx < top_k; ++k_idx) {
         float max_val = kNegInf;
         int expert = -1;
+        float picked_prob = 0.0f;
 #pragma unroll
         for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD; ++ldg, col += COLS_PER_GROUP_LDG) {
 #pragma unroll
@@ -431,6 +432,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
                 if (val > max_val || (val == max_val && idx < expert)) {
                     max_val = val;
                     expert = idx;
+                    picked_prob = row_probs[ldg * ELTS_PER_LDG + ii];
                 }
             }
         }
@@ -438,26 +440,12 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
         for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
             float other_max = VLLM_SHFL_XOR_SYNC_WIDTH(max_val, mask, THREADS_PER_ROW);
             int other_expert = VLLM_SHFL_XOR_SYNC_WIDTH(expert, mask, THREADS_PER_ROW);
+            float other_prob = VLLM_SHFL_XOR_SYNC_WIDTH(picked_prob, mask, THREADS_PER_ROW);
             if (other_max > max_val || (other_max == max_val && other_expert < expert)) {
                 max_val = other_max;
                 expert = other_expert;
+                picked_prob = other_prob;
             }
-        }
-
-        float picked_prob = 0.0f;
-#pragma unroll
-        for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD; ++ldg, col += COLS_PER_GROUP_LDG) {
-#pragma unroll
-            for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
-                int idx = col + ii;
-                if (idx == expert) {
-                    picked_prob = row_probs[ldg * ELTS_PER_LDG + ii];
-                }
-            }
-        }
-#pragma unroll
-        for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
-            picked_prob += VLLM_SHFL_XOR_SYNC_WIDTH(picked_prob, mask, THREADS_PER_ROW);
         }
 
         if (thread_group_idx == 0) {
