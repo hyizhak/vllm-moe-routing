@@ -269,13 +269,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--heatmap-vmin",
         type=float,
-        default=11.5,
+        default=None,
         help="Minimum value for heatmap color scale (on log1p counts).",
     )
     parser.add_argument(
         "--heatmap-vmax",
         type=float,
-        default=12.8,
+        default=None,
         help="Maximum value for heatmap color scale (on log1p counts).",
     )
     parser.add_argument(
@@ -336,7 +336,7 @@ def main() -> None:
             inclusion_title += " (normalized)"
 
     inclusion_path = os.path.join(PLOT_DIR, f"{prefix}_candidate_inclusion_hist.pdf")
-    _plot_inclusion_hist(inclusion_freq, inclusion_path, None)
+    _plot_inclusion_hist(inclusion_freq, inclusion_path, inclusion_title)
 
     pair_counts = pair_counts_upper
     pair_norm_denom = None
@@ -361,7 +361,7 @@ def main() -> None:
         pair_counts,
         num_experts,
         pair_path,
-        None,
+        pair_title,
         heatmap_tick_step,
         args.heatmap_vmin,
         args.heatmap_vmax,

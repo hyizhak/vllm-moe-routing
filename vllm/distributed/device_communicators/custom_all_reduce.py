@@ -19,14 +19,14 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import cuda_device_count_stateless
 
+logger = init_logger(__name__)
+
 try:
     ops.meta_size()
     custom_ar = True
 except Exception:
     # For CPUs
     custom_ar = False
-
-logger = init_logger(__name__)
 
 
 def _can_p2p(rank: int, world_size: int) -> bool:
@@ -70,6 +70,7 @@ class CustomAllreduce:
         are in the same node.
         """
         self._IS_CAPTURING = False
+        self._graph_input_refs: list[torch.Tensor] = []
         self.disabled = True
 
         if not custom_ar:
@@ -205,11 +206,15 @@ class CustomAllreduce:
         """
         try:
             self._IS_CAPTURING = True
+            self._graph_input_refs.clear()
             yield
         finally:
             self._IS_CAPTURING = False
-            if not self.disabled:
-                self.register_graph_buffers()
+            try:
+                if not self.disabled:
+                    self.register_graph_buffers()
+            finally:
+                self._graph_input_refs.clear()
 
     def register_graph_buffers(self):
         handle, offset = ops.get_graph_buffer_ipc_meta(self._ptr)
@@ -271,16 +276,20 @@ class CustomAllreduce:
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
-                return self.all_reduce(input, registered=True)
-            else:
-                # If warm up, mimic the allocation pattern since custom
-                # allreduce is out-of-place.
-                return torch.empty_like(input)
-        else:
-            # Note: outside of cuda graph context, custom allreduce incurs a
-            # cost of cudaMemcpy, which should be small (<=1% of overall
-            # latency) compared to the performance gain of using custom kernels
+                # Keep the source tensor alive until graph registration has
+                # finished. The captured graph still records the D2D copy from
+                # this address into the communicator-owned staging buffer.
+                self._graph_input_refs.append(input)
+            # Warmup runs inside the capture context must execute the real
+            # all-reduce. Returning an uninitialized tensor here can poison
+            # later layers and crash graph capture before the actual captured
+            # run begins.
             return self.all_reduce(input, registered=False)
+
+        # Note: outside of cuda graph context, custom allreduce incurs a
+        # cost of cudaMemcpy, which should be small (<=1% of overall
+        # latency) compared to the performance gain of using custom kernels
+        return self.all_reduce(input, registered=False)
 
     def close(self):
         if not self.disabled and self._ptr:

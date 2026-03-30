@@ -835,7 +835,12 @@ void laserRoutingKernelLauncher(
         (std::is_same_v<InputType, __nv_bfloat16> || std::is_same_v<InputType, __half>) ? 4 : 8;
 #endif
 
+    // The warp-specialized path is tuned for the larger-expert regime used in
+    // benchmarking. Small-expert cases such as Mixtral (8 experts) collapse to
+    // a degenerate one-thread-per-row geometry; prefer the generic CUDA kernel
+    // there to avoid brittle vectorized access patterns.
     const bool use_warp_kernel =
+        (num_experts >= 64) &&
         (top_k <= kMaxTopKSupported) &&
         (max_candidates <= kMaxCandidatesSupported) &&
         (m_choices <= kMaxMChoicesSupported);

@@ -19,6 +19,7 @@ from vllm.distributed import (
     get_dp_group,
     get_ep_group,
     get_pcp_group,
+    get_tp_group,
     get_tensor_model_parallel_world_size,
     get_tensor_model_parallel_rank,
     tensor_model_parallel_all_reduce,
@@ -2124,15 +2125,21 @@ class LaserRoutingMixin:
         """
         # 1. Load CUDA kernel
         self.cuda_kernel = None
-        # if current_platform.is_cuda_alike():
-        #     try:
-        #         from vllm import _custom_ops as ops
-        #         if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "laser_routing"):
-        #             self.cuda_kernel = ops.laser_routing
-        #             logger.info_once(f"[{self.__class__.__name__}] CUDA LASER kernel loaded successfully.")
-        #     except Exception as e:
-        #         self.cuda_kernel = None
-        #         logger.warning(f"[{self.__class__.__name__}] CUDA LASER kernel failed: {e}")
+        if current_platform.is_cuda_alike():
+            try:
+                from vllm import _custom_ops as ops
+
+                if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C,
+                                                             "laser_routing"):
+                    self.cuda_kernel = ops.laser_routing
+                    logger.info_once(
+                        f"[{self.__class__.__name__}] CUDA LASER kernel loaded successfully."
+                    )
+            except Exception as e:
+                self.cuda_kernel = None
+                logger.warning(
+                    f"[{self.__class__.__name__}] CUDA LASER kernel failed: {e}"
+                )
 
         # 2. Load Triton Kernel (fallback)
         self.triton_kernel = None
@@ -2149,8 +2156,12 @@ class LaserRoutingMixin:
         self.register_buffer("laser_I_L", torch.tensor(1.0))
         self.register_buffer("laser_MV", torch.tensor(0.0))
 
-        self.working_loads = torch.zeros(
-            self.global_num_experts, dtype=torch.float32
+        # Runtime routing state must track the module device during model
+        # placement; keep it out of checkpoints.
+        self.register_buffer(
+            "working_loads",
+            torch.zeros(self.global_num_experts, dtype=torch.float32),
+            persistent=False,
         )
 
         is_local_expert = (self.expert_map != -1) if self.expert_map is not None else torch.ones(
@@ -2161,6 +2172,34 @@ class LaserRoutingMixin:
             "locality_bias_mask", 
             torch.where(is_local_expert, torch.tensor(bias_value), torch.tensor(0.0))
         )
+        self._laser_subsample_noise_cache: torch.Tensor | None = None
+        self._laser_select_noise_cache: torch.Tensor | None = None
+        self._laser_chunk_counts_cache: torch.Tensor | None = None
+
+    def _get_laser_scratch(
+        self,
+        cache_name: str,
+        shape: tuple[int, ...],
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        cache = getattr(self, cache_name)
+        needs_alloc = (
+            cache is None
+            or cache.device != device
+            or cache.dtype != dtype
+            or cache.dim() != len(shape)
+            or any(cache.size(i) < shape[i] for i in range(len(shape)))
+        )
+        if needs_alloc:
+            cache = torch.empty(shape, dtype=dtype, device=device)
+            setattr(self, cache_name, cache)
+
+        view = cache
+        for dim, size in enumerate(shape):
+            view = view.narrow(dim, 0, size)
+        return view
 
     def laser_routing(
         self,
@@ -2201,13 +2240,23 @@ class LaserRoutingMixin:
         topk_weights = torch.zeros(M, topk, dtype=torch.float32, device=gating_output.device)
         topk_ids = torch.zeros(M, topk, dtype=torch.int32, device=gating_output.device)
 
-        chunk_counts = torch.zeros(
-            self.global_num_experts, 
-            device=gating_output.device, 
-            dtype=torch.float32
+        chunk_counts = self._get_laser_scratch(
+            "_laser_chunk_counts_cache",
+            (self.global_num_experts,),
+            dtype=torch.float32,
+            device=gating_output.device,
         )
+        chunk_counts.zero_()
 
         expected_load_per_expert = (M * topk) / self.global_num_experts
+        # Router logits are replicated across TP ranks in the common Mixtral
+        # path (no SP/DP/PCP sharding), so the per-chunk expert counts are
+        # already identical and do not need a TP all-reduce.
+        needs_cross_rank_load_sync = (
+            self.is_sequence_parallel
+            or self.dp_size > 1
+            or self.pcp_size > 1
+        )
 
         # Noise Generation & TP Sync
         # token_impact = 1.0 / max(M, 1)
@@ -2216,25 +2265,38 @@ class LaserRoutingMixin:
 
         is_random_mode = self.laser_config.mode == LaserMode.RANDOM
 
+        subsample_noise = self._get_laser_scratch(
+            "_laser_subsample_noise_cache",
+            (M, E),
+            dtype=gating_output.dtype,
+            device=gating_output.device,
+        )
+        select_noise = self._get_laser_scratch(
+            "_laser_select_noise_cache",
+            (M, E),
+            dtype=gating_output.dtype,
+            device=gating_output.device,
+        )
+
         if get_tensor_model_parallel_rank() == 0:
             # noise_sort = torch.randn_like(gating_output) * noise_std
-            subsample_noise = torch.rand_like(gating_output)
+            subsample_noise.uniform_(0, 1)
             if is_random_mode:
-                select_noise = torch.rand_like(gating_output)
+                select_noise.uniform_(0, 1)
             else:
-                select_noise = torch.zeros_like(gating_output)
+                select_noise.zero_()
         else:
             # waiting for broadcast
             # noise_sort = torch.zeros_like(gating_output)
-            subsample_noise = torch.zeros_like(gating_output)
-            select_noise = torch.zeros_like(gating_output)
+            subsample_noise.zero_()
+            select_noise.zero_()
 
         # TP Sync
         if self.tp_size > 1:
-            subsample_noise = tensor_model_parallel_all_reduce(subsample_noise)
+            get_tp_group().broadcast(subsample_noise, src=0)
             # noise_sort = tensor_model_parallel_all_reduce(noise_sort)
             if is_random_mode:
-                select_noise = tensor_model_parallel_all_reduce(select_noise)
+                get_tp_group().broadcast(select_noise, src=0)
 
         # =========================================================
         # 2. Routing (Try CUDA -> Triton -> Python fallback)
@@ -2283,8 +2345,10 @@ class LaserRoutingMixin:
                     )
 
                     if end_idx < M:
-                        if self.tp_size > 1:
-                            chunk_counts = tensor_model_parallel_all_reduce(chunk_counts)
+                        if self.tp_size > 1 and needs_cross_rank_load_sync:
+                            chunk_counts.copy_(
+                                tensor_model_parallel_all_reduce(chunk_counts)
+                            )
 
                         self.working_loads.add_(chunk_counts)
 
@@ -2347,8 +2411,10 @@ class LaserRoutingMixin:
 
                     if end_idx < M:                        
                         # TP Sync 
-                        if self.tp_size > 1:
-                            chunk_counts = tensor_model_parallel_all_reduce(chunk_counts)
+                        if self.tp_size > 1 and needs_cross_rank_load_sync:
+                            chunk_counts.copy_(
+                                tensor_model_parallel_all_reduce(chunk_counts)
+                            )
                         
                         # Update Working Loads
                         self.working_loads.add_(chunk_counts)
@@ -2498,7 +2564,10 @@ class LaserRoutingMixin:
                         chunk_counts.scatter_add_(0, flat_indices, ones)
 
                         if self.tp_size > 1:
-                            chunk_counts = tensor_model_parallel_all_reduce(chunk_counts)
+                            if needs_cross_rank_load_sync:
+                                chunk_counts.copy_(
+                                    tensor_model_parallel_all_reduce(chunk_counts)
+                                )
 
                         self.working_loads.add_(chunk_counts)
 
@@ -2535,7 +2604,7 @@ class LaserRoutingMixin:
         # Logging
         if self.laser_config.log_metrics:
             with torch.no_grad():    
-                flat_indices = topk_ids.view(-1)
+                flat_indices = topk_ids.view(-1).to(dtype=torch.int64)
                 # Count occurrences of each expert in this batch
                 counts = torch.zeros(
                     self.global_num_experts, 
