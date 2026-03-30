@@ -404,24 +404,34 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
         }
     }
 
+    uint32_t subset_local_mask = 0u;
+#pragma unroll 1
+    for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
+        const int idx = baseline_idx[s_idx];
+        if (idx < 0) {
+            continue;
+        }
+        const int owner_thread = (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
+        if (thread_group_idx == owner_thread) {
+            const int ldg = idx / COLS_PER_GROUP_LDG;
+            const int offset = idx % ELTS_PER_LDG;
+            const int local_idx = ldg * ELTS_PER_LDG + offset;
+            subset_local_mask |= (1u << local_idx);
+        }
+    }
+
     // Build final scores for subset.
 #pragma unroll
     for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD; ++ldg, col += COLS_PER_GROUP_LDG) {
 #pragma unroll
         for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
-            const int idx = col + ii;
-            bool in_subset = false;
-#pragma unroll
-            for (int s_idx = 0; s_idx < kMaxMChoicesSupported; ++s_idx) {
-                if (s_idx >= m_choices) break;
-                if (idx == baseline_idx[s_idx]) {
-                    in_subset = true;
-                    break;
-                }
-            }
+            const int local_idx = ldg * ELTS_PER_LDG + ii;
+            const bool in_subset =
+                ((subset_local_mask >> local_idx) & 1u) != 0u;
             float val = kNegInf;
             if (in_subset) {
-                val = row_probs[ldg * ELTS_PER_LDG + ii] - loads[idx] * load_scale_factor;
+                val = row_probs[local_idx]
+                    - row_loads[local_idx] * load_scale_factor;
             }
             row_work[ldg * ELTS_PER_LDG + ii] = val;
         }
