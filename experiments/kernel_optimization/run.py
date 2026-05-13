@@ -62,6 +62,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epsilon-high", type=float, default=0.7)
     parser.add_argument("--t-fix", type=float, default=0.15)
     parser.add_argument("--load-scale-factor", type=float, default=1.0)
+    parser.add_argument("--locality-penalty-scale", type=float, default=0.0)
+    parser.add_argument("--locality-remote-fraction", type=float, default=0.0)
     parser.add_argument("--dtype", choices=["float32", "float16", "bfloat16"],
                         default="bfloat16")
     parser.add_argument("--random-mode", action="store_true")
@@ -101,10 +103,11 @@ def make_binding_source() -> str:
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {{
   m.def(
       "laser_routing(Tensor! topk_weights, Tensor! topk_indices, Tensor! "
-      "counts, Tensor gating_output, Tensor loads, Tensor select_noise, "
-      "Tensor subsample_noise, int top_k, int max_candidates, int m_choices, "
-      "float epsilon_high, float t_fix, float load_scale_factor, "
-      "bool is_random_mode) -> ()");
+      "counts, Tensor gating_output, Tensor loads, Tensor locality_costs, "
+      "Tensor select_noise, Tensor subsample_noise, int top_k, int "
+      "max_candidates, int m_choices, float epsilon_high, float t_fix, "
+      "float load_scale_factor, float locality_penalty_scale, bool "
+      "is_random_mode) -> ()");
   m.impl("laser_routing", torch::kCUDA, &laser_routing);
 }}
 
@@ -266,12 +269,18 @@ def main() -> None:
         (num_tokens, num_experts), device="cuda", dtype=dtype
     )
     loads = torch.rand((num_experts,), device="cuda", dtype=torch.float32)
+    locality_costs = torch.zeros((num_experts,), device="cuda", dtype=torch.float32)
+    remote_fraction = min(max(args.locality_remote_fraction, 0.0), 1.0)
+    num_remote = int(num_experts * remote_fraction)
+    if num_remote > 0:
+        locality_costs[-num_remote:] = 1.0
     select_noise = torch.rand_like(gating_output)
     subsample_noise = torch.rand_like(gating_output)
 
     ref_weights, ref_ids, ref_counts = helper_module.laser_routing_reference(  # type: ignore[attr-defined]
         gating_output=gating_output,
         loads=loads,
+        locality_costs=locality_costs,
         select_noise=select_noise,
         subsample_noise=subsample_noise,
         top_k=top_k,
@@ -280,6 +289,7 @@ def main() -> None:
         epsilon_high=args.epsilon_high,
         t_fix=args.t_fix,
         load_scale_factor=args.load_scale_factor,
+        locality_penalty_scale=args.locality_penalty_scale,
         is_random_mode=args.random_mode,
     )
 
@@ -295,6 +305,7 @@ def main() -> None:
             counts,
             gating_output.contiguous(),
             loads.contiguous(),
+            locality_costs.contiguous(),
             select_noise.contiguous(),
             subsample_noise.contiguous(),
             top_k,
@@ -303,6 +314,7 @@ def main() -> None:
             args.epsilon_high,
             args.t_fix,
             args.load_scale_factor,
+            args.locality_penalty_scale,
             args.random_mode,
         )
 
@@ -321,6 +333,7 @@ def main() -> None:
                 counts,
                 gating_output.contiguous(),
                 loads.contiguous(),
+                locality_costs.contiguous(),
                 select_noise.contiguous(),
                 subsample_noise.contiguous(),
                 top_k,
@@ -329,6 +342,7 @@ def main() -> None:
                 args.epsilon_high,
                 args.t_fix,
                 args.load_scale_factor,
+                args.locality_penalty_scale,
                 args.random_mode,
             )
 
@@ -343,6 +357,7 @@ def main() -> None:
             triton_kernel[(num_tokens,)](
                 logits_ptr=gating_output,
                 loads_ptr=loads,
+                locality_costs_ptr=locality_costs,
                 select_noise_ptr=select_noise,
                 subsample_noise_ptr=subsample_noise,
                 out_weights_ptr=topk_weights,
@@ -363,6 +378,7 @@ def main() -> None:
                 epsilon_high=args.epsilon_high,
                 t_fix=args.t_fix,
                 load_scale_factor=args.load_scale_factor,
+                locality_penalty_scale=args.locality_penalty_scale,
                 is_random_mode=int(args.random_mode),
                 BLOCK_SIZE=block_size,
             )
@@ -375,6 +391,7 @@ def main() -> None:
             weights, ids, local_counts = helper_module.laser_routing_reference(  # type: ignore[attr-defined]
                 gating_output=gating_output,
                 loads=loads,
+                locality_costs=locality_costs,
                 select_noise=select_noise,
                 subsample_noise=subsample_noise,
                 top_k=top_k,
@@ -383,6 +400,7 @@ def main() -> None:
                 epsilon_high=args.epsilon_high,
                 t_fix=args.t_fix,
                 load_scale_factor=args.load_scale_factor,
+                locality_penalty_scale=args.locality_penalty_scale,
                 is_random_mode=args.random_mode,
             )
             topk_weights.copy_(weights)
@@ -421,6 +439,8 @@ def main() -> None:
             "m_choices": m_choices,
             "dtype": args.dtype,
             "random_mode": args.random_mode,
+            "locality_penalty_scale": args.locality_penalty_scale,
+            "locality_remote_fraction": remote_fraction,
             "cuda_device": torch.cuda.get_device_name(0),
             "profile_dir": args.profile_dir,
             "paths": {k: str(v) for k, v in PATHS.items()},

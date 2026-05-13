@@ -254,6 +254,26 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
                     # "pid": os.getpid()
                 }
 
+                remote_assignments = getattr(
+                    self.experts, "laser_remote_assignments", None
+                )
+                total_assignments = getattr(
+                    self.experts, "laser_total_assignments", None
+                )
+                remote_fraction = getattr(
+                    self.experts, "laser_remote_fraction", None
+                )
+                if (
+                    remote_assignments is not None
+                    and total_assignments is not None
+                    and remote_fraction is not None
+                ):
+                    log_entry.update({
+                        "laser_remote_assignments": float(remote_assignments.item()),
+                        "laser_total_assignments": float(total_assignments.item()),
+                        "laser_remote_fraction": float(remote_fraction.item()),
+                    })
+
                 candidate_counts = getattr(self.experts, "laser_candidate_counts", None)
                 if candidate_counts is not None:
                     pair_counts = getattr(self.experts, "laser_pair_counts", None)

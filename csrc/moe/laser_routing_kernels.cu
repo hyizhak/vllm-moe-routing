@@ -123,6 +123,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
         const InputType* __restrict__ select_noise,
         const InputType* __restrict__ subsample_noise,
         const float* __restrict__ loads,
+        const float* __restrict__ locality_costs,
         float* __restrict__ output,
         IndType* __restrict__ indices,
         float* __restrict__ counts,
@@ -133,6 +134,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
         const float epsilon_high,
         const float t_fix,
         const float load_scale_factor,
+        const float locality_penalty_scale,
         const bool is_random_mode)
 {
     static_assert(std::is_same_v<InputType, float> || std::is_same_v<InputType, __nv_bfloat16> ||
@@ -287,12 +289,14 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
     }
 
     float row_loads[VPT];
+    float row_locality_costs[VPT];
 #pragma unroll
     for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
          ++ldg, col += COLS_PER_GROUP_LDG) {
 #pragma unroll
         for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
             row_loads[ldg * ELTS_PER_LDG + ii] = loads[col + ii];
+            row_locality_costs[ldg * ELTS_PER_LDG + ii] = locality_costs[col + ii];
         }
     }
 
@@ -441,7 +445,8 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
             float val = kNegInf;
             if (in_subset) {
                 val = row_probs[local_idx]
-                    - row_loads[local_idx] * load_scale_factor;
+                    - row_loads[local_idx] * load_scale_factor
+                    - row_locality_costs[local_idx] * locality_penalty_scale;
             }
             row_work[ldg * ELTS_PER_LDG + ii] = val;
         }
@@ -506,6 +511,7 @@ void laserRoutingGeneric(
     const InputType* __restrict__ select_noise,
     const InputType* __restrict__ subsample_noise,
     const float* __restrict__ loads,
+    const float* __restrict__ locality_costs,
     float* __restrict__ output,
     IndType* __restrict__ indices,
     float* __restrict__ counts,
@@ -517,6 +523,7 @@ void laserRoutingGeneric(
     const float epsilon_high,
     const float t_fix,
     const float load_scale_factor,
+    const float locality_penalty_scale,
     const bool is_random_mode)
 {
     const int row = blockIdx.x;
@@ -713,7 +720,8 @@ void laserRoutingGeneric(
                 if (idx < 0) {
                     continue;
                 }
-                const float val = probs[idx] - loads[idx] * load_scale_factor;
+                const float val = probs[idx] - loads[idx] * load_scale_factor
+                    - locality_costs[idx] * locality_penalty_scale;
                 if (val > best_val || (val == best_val && (best_pos < 0 || idx < subset_idx[best_pos]))) {
                     best_val = val;
                     best_pos = s_idx;
@@ -755,6 +763,7 @@ void laserRoutingLauncherHelper(
     const InputType* select_noise,
     const InputType* subsample_noise,
     const float* loads,
+    const float* locality_costs,
     float* output,
     IndType* indices,
     float* counts,
@@ -765,6 +774,7 @@ void laserRoutingLauncherHelper(
     const float epsilon_high,
     const float t_fix,
     const float load_scale_factor,
+    const float locality_penalty_scale,
     const bool is_random_mode,
     cudaStream_t stream)
 {
@@ -779,8 +789,10 @@ void laserRoutingLauncherHelper(
     dim3 block_dim(WARP_SIZE_PARAM, WARPS_PER_TB);
     laserRoutingSoftmax<VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG, WARP_SIZE_PARAM, IndType, InputType>
         <<<num_blocks, block_dim, 0, stream>>>(
-            input, select_noise, subsample_noise, loads, output, indices, counts, num_rows,
-            top_k, max_candidates, m_choices, epsilon_high, t_fix, load_scale_factor, is_random_mode);
+            input, select_noise, subsample_noise, loads, locality_costs,
+            output, indices, counts, num_rows, top_k, max_candidates,
+            m_choices, epsilon_high, t_fix, load_scale_factor,
+            locality_penalty_scale, is_random_mode);
 }
 
 #ifndef USE_ROCM
@@ -788,21 +800,23 @@ void laserRoutingLauncherHelper(
     static_assert(WARP_SIZE == 32,                                                  \
                   "Unsupported warp size. Only 32 is supported for CUDA");          \
     laserRoutingLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, WARP_SIZE, MAX_BYTES>(   \
-        input, select_noise, subsample_noise, loads, output, indices, counts,       \
-        num_rows, top_k, max_candidates, m_choices, epsilon_high, t_fix,            \
-        load_scale_factor, is_random_mode, stream);
+        input, select_noise, subsample_noise, loads, locality_costs, output,        \
+        indices, counts, num_rows, top_k, max_candidates, m_choices, epsilon_high,  \
+        t_fix, load_scale_factor, locality_penalty_scale, is_random_mode, stream);
 #else
 #define LAUNCH_LASER(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)                             \
     if (WARP_SIZE == 64) {                                                             \
         laserRoutingLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, 64, MAX_BYTES>(          \
-            input, select_noise, subsample_noise, loads, output, indices, counts,     \
-            num_rows, top_k, max_candidates, m_choices, epsilon_high, t_fix,          \
-            load_scale_factor, is_random_mode, stream);                               \
+            input, select_noise, subsample_noise, loads, locality_costs, output,      \
+            indices, counts, num_rows, top_k, max_candidates, m_choices,              \
+            epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,           \
+            is_random_mode, stream);                                                  \
     } else if (WARP_SIZE == 32) {                                                      \
         laserRoutingLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, 32, MAX_BYTES>(          \
-            input, select_noise, subsample_noise, loads, output, indices, counts,     \
-            num_rows, top_k, max_candidates, m_choices, epsilon_high, t_fix,          \
-            load_scale_factor, is_random_mode, stream);                               \
+            input, select_noise, subsample_noise, loads, locality_costs, output,      \
+            indices, counts, num_rows, top_k, max_candidates, m_choices,              \
+            epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,           \
+            is_random_mode, stream);                                                  \
     } else {                                                                           \
         assert(false && "Unsupported warp size. Only 32 and 64 are supported");       \
     }
@@ -814,6 +828,7 @@ void laserRoutingKernelLauncher(
     const InputType* select_noise,
     const InputType* subsample_noise,
     const float* loads,
+    const float* locality_costs,
     float* output,
     IndType* indices,
     float* counts,
@@ -825,6 +840,7 @@ void laserRoutingKernelLauncher(
     const float epsilon_high,
     const float t_fix,
     const float load_scale_factor,
+    const float locality_penalty_scale,
     const bool is_random_mode,
     cudaStream_t stream)
 {
@@ -907,9 +923,10 @@ void laserRoutingKernelLauncher(
     }
     shared_mem += sizeof(int) * (top_k + max_candidates + m_choices);
     laserRoutingGeneric<TPB, IndType, InputType><<<num_rows, TPB, shared_mem, stream>>>(
-        input, select_noise, subsample_noise, loads, output, indices, counts, num_rows,
+        input, select_noise, subsample_noise, loads, locality_costs,
+        output, indices, counts, num_rows,
         num_experts, top_k, max_candidates, m_choices, epsilon_high, t_fix, load_scale_factor,
-        is_random_mode);
+        locality_penalty_scale, is_random_mode);
 }
 
 } // namespace moe
@@ -924,6 +941,7 @@ void dispatch_laser_routing_launch(
     torch::Tensor& counts,
     torch::Tensor& gating_output,
     torch::Tensor& loads,
+    torch::Tensor& locality_costs,
     torch::Tensor& select_noise,
     torch::Tensor& subsample_noise,
     int num_rows,
@@ -934,6 +952,7 @@ void dispatch_laser_routing_launch(
     float epsilon_high,
     float t_fix,
     float load_scale_factor,
+    float locality_penalty_scale,
     bool is_random_mode,
     cudaStream_t stream)
 {
@@ -943,22 +962,26 @@ void dispatch_laser_routing_launch(
             reinterpret_cast<const ComputeType*>(select_noise.data_ptr()),
             reinterpret_cast<const ComputeType*>(subsample_noise.data_ptr()),
             loads.data_ptr<float>(),
+            locality_costs.data_ptr<float>(),
             topk_weights.data_ptr<float>(),
             topk_indices.data_ptr<int>(),
             counts.data_ptr<float>(),
             num_rows, num_experts, top_k, max_candidates, m_choices,
-            epsilon_high, t_fix, load_scale_factor, is_random_mode, stream);
+            epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
+            is_random_mode, stream);
     } else if (topk_indices.scalar_type() == at::ScalarType::UInt32) {
         vllm::moe::laserRoutingKernelLauncher<uint32_t, ComputeType>(
             reinterpret_cast<const ComputeType*>(gating_output.data_ptr()),
             reinterpret_cast<const ComputeType*>(select_noise.data_ptr()),
             reinterpret_cast<const ComputeType*>(subsample_noise.data_ptr()),
             loads.data_ptr<float>(),
+            locality_costs.data_ptr<float>(),
             topk_weights.data_ptr<float>(),
             topk_indices.data_ptr<uint32_t>(),
             counts.data_ptr<float>(),
             num_rows, num_experts, top_k, max_candidates, m_choices,
-            epsilon_high, t_fix, load_scale_factor, is_random_mode, stream);
+            epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
+            is_random_mode, stream);
     } else {
         TORCH_CHECK(topk_indices.scalar_type() == at::ScalarType::Long);
         vllm::moe::laserRoutingKernelLauncher<int64_t, ComputeType>(
@@ -966,11 +989,13 @@ void dispatch_laser_routing_launch(
             reinterpret_cast<const ComputeType*>(select_noise.data_ptr()),
             reinterpret_cast<const ComputeType*>(subsample_noise.data_ptr()),
             loads.data_ptr<float>(),
+            locality_costs.data_ptr<float>(),
             topk_weights.data_ptr<float>(),
             topk_indices.data_ptr<int64_t>(),
             counts.data_ptr<float>(),
             num_rows, num_experts, top_k, max_candidates, m_choices,
-            epsilon_high, t_fix, load_scale_factor, is_random_mode, stream);
+            epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
+            is_random_mode, stream);
     }
 }
 
@@ -980,6 +1005,7 @@ void laser_routing(
     torch::Tensor& counts,                  // [num_experts]
     torch::Tensor& gating_output,           // [num_rows, num_experts]
     torch::Tensor& loads,                   // [num_experts]
+    torch::Tensor& locality_costs,          // [num_experts]
     torch::Tensor& select_noise,            // [num_rows, num_experts]
     torch::Tensor& subsample_noise,         // [num_rows, num_experts]
     int64_t top_k,
@@ -988,6 +1014,7 @@ void laser_routing(
     double epsilon_high,
     double t_fix,
     double load_scale_factor,
+    double locality_penalty_scale,
     bool is_random_mode)
 {
     const int num_experts = gating_output.size(-1);
@@ -998,6 +1025,8 @@ void laser_routing(
     TORCH_CHECK(topk_indices.is_cuda(), "topk_indices must be a CUDA tensor");
     TORCH_CHECK(counts.is_cuda(), "counts must be a CUDA tensor");
     TORCH_CHECK(loads.is_cuda(), "loads must be a CUDA tensor");
+    TORCH_CHECK(locality_costs.is_cuda(),
+                "locality_costs must be a CUDA tensor");
     TORCH_CHECK(select_noise.is_cuda(), "select_noise must be a CUDA tensor");
     TORCH_CHECK(subsample_noise.is_cuda(),
                 "subsample_noise must be a CUDA tensor");
@@ -1005,6 +1034,8 @@ void laser_routing(
                 "gating_output must have shape [num_rows, num_experts]");
     TORCH_CHECK(loads.dim() == 1 && loads.size(0) == num_experts,
                 "loads must have shape [num_experts]");
+    TORCH_CHECK(locality_costs.dim() == 1 && locality_costs.size(0) == num_experts,
+                "locality_costs must have shape [num_experts]");
     TORCH_CHECK(select_noise.sizes() == gating_output.sizes(),
                 "select_noise must match gating_output shape");
     TORCH_CHECK(subsample_noise.sizes() == gating_output.sizes(),
@@ -1028,12 +1059,16 @@ void laser_routing(
                 "counts must be float32");
     TORCH_CHECK(loads.scalar_type() == at::ScalarType::Float,
                 "loads must be float32");
+    TORCH_CHECK(locality_costs.scalar_type() == at::ScalarType::Float,
+                "locality_costs must be float32");
 
     TORCH_CHECK(topk_weights.is_contiguous(), "topk_weights must be contiguous");
     TORCH_CHECK(topk_indices.is_contiguous(), "topk_indices must be contiguous");
     TORCH_CHECK(counts.is_contiguous(), "counts must be contiguous");
     TORCH_CHECK(gating_output.is_contiguous(), "gating_output must be contiguous");
     TORCH_CHECK(loads.is_contiguous(), "loads must be contiguous");
+    TORCH_CHECK(locality_costs.is_contiguous(),
+                "locality_costs must be contiguous");
     TORCH_CHECK(select_noise.is_contiguous(), "select_noise must be contiguous");
     TORCH_CHECK(subsample_noise.is_contiguous(), "subsample_noise must be contiguous");
     TORCH_CHECK(topk_weights.size(0) == num_rows && topk_weights.size(1) == safe_top_k,
@@ -1048,25 +1083,31 @@ void laser_routing(
 
     if (gating_output.scalar_type() == at::ScalarType::Float) {
         dispatch_laser_routing_launch<float>(
-            topk_weights, topk_indices, counts, gating_output, loads, select_noise,
+            topk_weights, topk_indices, counts, gating_output, loads,
+            locality_costs, select_noise,
             subsample_noise, num_rows, num_experts, safe_top_k,
             safe_max_candidates, safe_m_choices,
             static_cast<float>(epsilon_high), static_cast<float>(t_fix),
-            static_cast<float>(load_scale_factor), is_random_mode, stream);
+            static_cast<float>(load_scale_factor),
+            static_cast<float>(locality_penalty_scale), is_random_mode, stream);
     } else if (gating_output.scalar_type() == at::ScalarType::Half) {
         dispatch_laser_routing_launch<__half>(
-            topk_weights, topk_indices, counts, gating_output, loads, select_noise,
+            topk_weights, topk_indices, counts, gating_output, loads,
+            locality_costs, select_noise,
             subsample_noise, num_rows, num_experts, safe_top_k,
             safe_max_candidates, safe_m_choices,
             static_cast<float>(epsilon_high), static_cast<float>(t_fix),
-            static_cast<float>(load_scale_factor), is_random_mode, stream);
+            static_cast<float>(load_scale_factor),
+            static_cast<float>(locality_penalty_scale), is_random_mode, stream);
     } else if (gating_output.scalar_type() == at::ScalarType::BFloat16) {
         dispatch_laser_routing_launch<__nv_bfloat16>(
-            topk_weights, topk_indices, counts, gating_output, loads, select_noise,
+            topk_weights, topk_indices, counts, gating_output, loads,
+            locality_costs, select_noise,
             subsample_noise, num_rows, num_experts, safe_top_k,
             safe_max_candidates, safe_m_choices,
             static_cast<float>(epsilon_high), static_cast<float>(t_fix),
-            static_cast<float>(load_scale_factor), is_random_mode, stream);
+            static_cast<float>(load_scale_factor),
+            static_cast<float>(locality_penalty_scale), is_random_mode, stream);
     } else {
         TORCH_CHECK(false, "Unsupported gating_output data type: ", gating_output.scalar_type());
     }

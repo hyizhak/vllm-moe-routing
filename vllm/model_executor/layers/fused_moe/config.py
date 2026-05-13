@@ -958,6 +958,10 @@ class LaserConfig:
         mode (LaserMode): The LASER mode to use, either TOP or RANDOM.
         log_metrics (bool): Whether to compute and log LASER metrics.
         load_scale_factor (float): A large constant used to construct the sort key to ensure load balancing takes precedence over score.
+        enable_locality (bool): Whether to add a rank-locality penalty when
+            all-to-all expert parallel kernels are active.
+        locality_bias (float): Remote-expert penalty in units of one expected
+            routed-token load step when locality is enabled.
     """
     epsilon_high: float = 0.7
     t_fix: float = 0.
@@ -969,5 +973,5 @@ class LaserConfig:
     log_metrics: bool = False
     load_scale_factor: float = 1e6
     noise_multiplier: float = 0.0
+    enable_locality: bool = False
     locality_bias: float = 1.0
-

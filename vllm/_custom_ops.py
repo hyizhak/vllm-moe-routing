@@ -1965,6 +1965,7 @@ def laser_routing(
     counts: torch.Tensor,
     gating_output: torch.Tensor,
     loads: torch.Tensor,
+    locality_costs: torch.Tensor,
     select_noise: torch.Tensor,
     subsample_noise: torch.Tensor,
     top_k: int,
@@ -1973,6 +1974,7 @@ def laser_routing(
     epsilon_high: float,
     t_fix: float,
     load_scale_factor: float,
+    locality_penalty_scale: float,
     is_random_mode: bool,
 ) -> None:
     torch.ops._moe_C.laser_routing(
@@ -1981,6 +1983,7 @@ def laser_routing(
         counts,
         gating_output,
         loads,
+        locality_costs,
         select_noise,
         subsample_noise,
         top_k,
@@ -1989,6 +1992,7 @@ def laser_routing(
         epsilon_high,
         t_fix,
         load_scale_factor,
+        locality_penalty_scale,
         is_random_mode,
     )
 

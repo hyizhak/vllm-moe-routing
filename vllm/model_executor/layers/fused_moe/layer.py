@@ -2164,17 +2164,70 @@ class LaserRoutingMixin:
             persistent=False,
         )
 
-        is_local_expert = (self.expert_map != -1) if self.expert_map is not None else torch.ones(
-            self.global_num_experts, dtype=torch.bool
-        )
-        bias_value = getattr(self.laser_config, "locality_bias", 1.0)
         self.register_buffer(
-            "locality_bias_mask", 
-            torch.where(is_local_expert, torch.tensor(bias_value), torch.tensor(0.0))
+            "laser_locality_costs",
+            torch.zeros(self.global_num_experts, dtype=torch.float32),
+            persistent=False,
         )
+        self.register_buffer(
+            "laser_remote_assignments",
+            torch.tensor(0.0, dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_total_assignments",
+            torch.tensor(0.0, dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_remote_fraction",
+            torch.tensor(0.0, dtype=torch.float32),
+            persistent=False,
+        )
+        self.laser_locality_enabled = False
+        self._refresh_laser_locality_state()
+
         self._laser_subsample_noise_cache: torch.Tensor | None = None
         self._laser_select_noise_cache: torch.Tensor | None = None
         self._laser_chunk_counts_cache: torch.Tensor | None = None
+
+    def _laser_use_all2all_kernels(self) -> bool:
+        moe_config = getattr(self, "moe_config", None)
+        parallel_config = getattr(moe_config, "moe_parallel_config", None)
+        return bool(getattr(parallel_config, "use_all2all_kernels", False))
+
+    def _refresh_laser_locality_state(self):
+        if not hasattr(self, "laser_locality_costs"):
+            return
+
+        self.laser_locality_costs.zero_()
+        self.laser_locality_enabled = False
+
+        enable_locality = bool(getattr(self.laser_config, "enable_locality", False))
+        use_all2all_kernels = self._laser_use_all2all_kernels()
+        if enable_locality and not use_all2all_kernels:
+            logger.warning_once(
+                "[%s] LASER locality is enabled but inactive because the "
+                "current MoE parallel mode does not use DP+EP all-to-all "
+                "kernels. Routing remains rank-consistent.",
+                self.__class__.__name__,
+            )
+
+        expert_map = getattr(self, "expert_map", None)
+        if not enable_locality or not use_all2all_kernels or expert_map is None:
+            return
+
+        expert_map = expert_map[:self.global_num_experts].to(
+            device=self.laser_locality_costs.device,
+        )
+        local_experts = expert_map != -1
+        self.laser_locality_costs.fill_(1.0)
+        self.laser_locality_costs.masked_fill_(local_experts, 0.0)
+        self.laser_locality_enabled = True
+
+    def update_expert_map(self):
+        super().update_expert_map()
+        self._refresh_laser_locality_state()
 
     def _get_laser_scratch(
         self,
@@ -2249,6 +2302,16 @@ class LaserRoutingMixin:
         chunk_counts.zero_()
 
         expected_load_per_expert = (M * topk) / self.global_num_experts
+        locality_costs = self.laser_locality_costs
+        if locality_costs.device != gating_output.device:
+            locality_costs = locality_costs.to(device=gating_output.device)
+        if not locality_costs.is_contiguous():
+            locality_costs = locality_costs.contiguous()
+        locality_penalty_scale = (
+            getattr(self.laser_config, "locality_bias", 1.0)
+            * self.laser_config.load_scale_factor
+            / max(expected_load_per_expert, 1.0)
+        )
         # Router logits are replicated across TP ranks in the common Mixtral
         # path (no SP/DP/PCP sharding), so the per-chunk expert counts are
         # already identical and do not need a TP all-reduce.
@@ -2333,6 +2396,7 @@ class LaserRoutingMixin:
                         chunk_counts,
                         s_logits,
                         working_loads_fraction,
+                        locality_costs,
                         s_sel_noise,
                         s_sub_noise,
                         topk,
@@ -2341,6 +2405,7 @@ class LaserRoutingMixin:
                         self.laser_config.epsilon_high,
                         self.laser_config.t_fix,
                         self.laser_config.load_scale_factor,
+                        locality_penalty_scale,
                         bool(is_random_mode),
                     )
 
@@ -2385,6 +2450,7 @@ class LaserRoutingMixin:
                     self.triton_kernel[grid](
                         logits_ptr=s_logits,
                         loads_ptr=working_loads_fraction,
+                        locality_costs_ptr=locality_costs,
                         select_noise_ptr=s_sel_noise,
                         subsample_noise_ptr=s_sub_noise,
                         # sort_noise_ptr=s_sort_noise,
@@ -2405,6 +2471,7 @@ class LaserRoutingMixin:
                         epsilon_high=self.laser_config.epsilon_high,
                         t_fix=self.laser_config.t_fix,
                         load_scale_factor=self.laser_config.load_scale_factor,
+                        locality_penalty_scale=locality_penalty_scale,
                         is_random_mode=int(is_random_mode),
                         BLOCK_SIZE=BLOCK_SIZE,
                     )
@@ -2532,9 +2599,10 @@ class LaserRoutingMixin:
                 # --- Step C: Scoring with DYNAMIC LOAD ---
                 working_loads_fraction = self.working_loads / expected_load_per_expert
                 current_loads_term = working_loads_fraction.unsqueeze(0) * self.laser_config.load_scale_factor
+                locality_term = locality_costs.unsqueeze(0) * locality_penalty_scale
                 
                 # sort_keys = current_loads_term - chunk_probs + chunk_noise_sort
-                sort_keys = current_loads_term - chunk_probs
+                sort_keys = current_loads_term + locality_term - chunk_probs
                 
                 # Mask non-candidates
                 sort_keys = sort_keys.masked_fill(~is_candidate, float('inf'))
@@ -2605,6 +2673,40 @@ class LaserRoutingMixin:
         if self.laser_config.log_metrics:
             with torch.no_grad():    
                 flat_indices = topk_ids.view(-1).to(dtype=torch.int64)
+                total_assignments = torch.tensor(
+                    float(flat_indices.numel()),
+                    device=flat_indices.device,
+                    dtype=torch.float32,
+                )
+                remote_assignments = torch.zeros(
+                    (),
+                    device=flat_indices.device,
+                    dtype=torch.float32,
+                )
+                expert_map = getattr(self, "expert_map", None)
+                if self._laser_use_all2all_kernels() and expert_map is not None:
+                    remote_experts = expert_map[:self.global_num_experts].to(
+                        device=flat_indices.device,
+                    ) == -1
+                    valid_indices = (
+                        (flat_indices >= 0)
+                        & (flat_indices < self.global_num_experts)
+                    )
+                    safe_indices = flat_indices.clamp(
+                        min=0,
+                        max=self.global_num_experts - 1,
+                    )
+                    selected_remote = remote_experts.gather(0, safe_indices)
+                    remote_assignments = (
+                        selected_remote & valid_indices
+                    ).to(dtype=torch.float32).sum()
+
+                self.laser_remote_assignments.copy_(remote_assignments)
+                self.laser_total_assignments.copy_(total_assignments)
+                self.laser_remote_fraction.copy_(
+                    remote_assignments / total_assignments.clamp_min(1.0)
+                )
+
                 # Count occurrences of each expert in this batch
                 counts = torch.zeros(
                     self.global_num_experts, 

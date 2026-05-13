@@ -127,6 +127,8 @@ LASER is enabled via `additional_config.laser_configs`. You can set stage-specif
 | `m_choices` (`d`) | Number of candidates subsampled before selecting final Top‑K by load. |
 | `chunk_size` | Tokens per routing chunk (affects how quickly load is updated within a batch). |
 | `mode` | `top` (default) or `random` for candidate selection. |
+| `enable_locality` | Opt-in locality-aware LASER scoring. Only active for DP+EP all-to-all MoE kernels; TP-only EP keeps standard rank-consistent routing. |
+| `locality_bias` | Remote-expert penalty scale when locality is enabled. `1.0` treats a remote expert as roughly one routed token of load pressure. |
 
 **Example (Mixtral + GSM8K)**  
 This is the exact structure used in `lm-eval/configs/mixtral-gsm8k/mixtral_laser-6-3_eval_config.yaml`:

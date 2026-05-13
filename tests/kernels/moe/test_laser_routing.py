@@ -16,6 +16,7 @@ from vllm.platforms import current_platform
 def laser_routing_reference(
     gating_output: torch.Tensor,
     loads: torch.Tensor,
+    locality_costs: torch.Tensor,
     select_noise: torch.Tensor,
     subsample_noise: torch.Tensor,
     top_k: int,
@@ -24,6 +25,7 @@ def laser_routing_reference(
     epsilon_high: float,
     t_fix: float,
     load_scale_factor: float,
+    locality_penalty_scale: float,
     is_random_mode: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     probs = F.softmax(gating_output.float(), dim=-1)
@@ -57,7 +59,11 @@ def laser_routing_reference(
     subset_mask.scatter_(1, subset_indices, True)
     subset_mask &= mask_t
 
-    sort_keys = loads.float().unsqueeze(0) * load_scale_factor - probs
+    sort_keys = (
+        loads.float().unsqueeze(0) * load_scale_factor
+        + locality_costs.float().unsqueeze(0) * locality_penalty_scale
+        - probs
+    )
     sort_keys = sort_keys.masked_fill(~subset_mask, float("inf"))
     _, laser_ids = torch.topk(sort_keys, top_k, dim=-1, largest=False)
     laser_weights = torch.gather(probs, 1, laser_ids)
@@ -106,12 +112,17 @@ def test_laser_routing_matches_reference(
         (num_tokens, num_experts), device=device, dtype=dtype
     )
     loads = torch.rand((num_experts,), device=device, dtype=torch.float32)
+    locality_costs = torch.randint(
+        0, 2, (num_experts,), device=device, dtype=torch.int32
+    ).to(dtype=torch.float32)
     select_noise = torch.rand_like(gating_output)
     subsample_noise = torch.rand_like(gating_output)
+    locality_penalty_scale = 0.2
 
     ref_weights, ref_ids, ref_counts = laser_routing_reference(
         gating_output=gating_output,
         loads=loads,
+        locality_costs=locality_costs,
         select_noise=select_noise,
         subsample_noise=subsample_noise,
         top_k=top_k,
@@ -120,6 +131,7 @@ def test_laser_routing_matches_reference(
         epsilon_high=epsilon_high,
         t_fix=t_fix,
         load_scale_factor=load_scale_factor,
+        locality_penalty_scale=locality_penalty_scale,
         is_random_mode=is_random_mode,
     )
 
@@ -135,6 +147,7 @@ def test_laser_routing_matches_reference(
         counts=counts,
         gating_output=gating_output.contiguous(),
         loads=loads.contiguous(),
+        locality_costs=locality_costs.contiguous(),
         select_noise=select_noise.contiguous(),
         subsample_noise=subsample_noise.contiguous(),
         top_k=top_k,
@@ -143,6 +156,7 @@ def test_laser_routing_matches_reference(
         epsilon_high=epsilon_high,
         t_fix=t_fix,
         load_scale_factor=load_scale_factor,
+        locality_penalty_scale=locality_penalty_scale,
         is_random_mode=is_random_mode,
     )
 
