@@ -117,7 +117,7 @@ __device__ __forceinline__ void load_row_chunk(const InputType* thread_read_ptr,
 // Warp-level optimized LASER routing kernel.
 template <int VPT, int NUM_EXPERTS, int WARPS_PER_CTA, int BYTES_PER_LDG, int WARP_SIZE_PARAM,
           typename IndType, typename InputType = float>
-__launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM) __global__
+__launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     void laserRoutingSoftmax(
         const InputType* __restrict__ input,
         const InputType* __restrict__ select_noise,

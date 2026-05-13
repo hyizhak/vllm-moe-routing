@@ -124,12 +124,60 @@ Use this file to append one entry per optimization round.
 - Commit: None
 - Notes: This removed integer arithmetic from candidate clearing, but the extra reduction state did not pay for itself.
 
+### Round 10
+- Date: 2026-05-13
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Single change made: Added a compile-time `USE_LOCALITY` specialization and dispatch so `locality_penalty_scale == 0.0f` skips the `locality_costs` preload/register array and final locality subtraction in the warp-specialized and generic kernels.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit,installed --warmup 0 --iters 1` and `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit,installed --warmup 0 --iters 1 --random-mode` both reported `ids_match=true`, `counts_match=true`, `weights_match=true` for both backends on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`, comparing pre-change and modified JIT builds on the same RTX PRO 6000 Blackwell GPU because prior logged results were measured on different hardware.
+- Benchmark result: Modified long run `avg_ms=0.04880`, `p50_ms=0.04522`, `p90_ms=0.04797`; pre-change long run `avg_ms=0.04659`, `p50_ms=0.04614`, `p90_ms=0.04794`. Shorter `--warmup 20 --iters 100` runs were noisy: modified `avg_ms=0.04633` in the first run and `0.05599` in confirmation.
+- Delta vs previous round: `+0.00222 ms` vs same-GPU pre-change JIT baseline on the long run (`+4.8%`, slower).
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: Static resource usage improved for the zero-locality specialization, but the runtime did not. The extra template split and dispatch did not produce a reliable throughput win on Blackwell under the current shared-GPU conditions.
+
+### Round 11
+- Date: 2026-05-13
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Single change made: Increased the warp-specialized launch geometry from `WARPS_PER_TB=4` to `WARPS_PER_TB=8`.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1` and `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1 --random-mode` both reported `ids_match=true`, `counts_match=true`, `weights_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: `avg_ms=0.04719`, `p50_ms=0.04720`, `p90_ms=0.04813` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs previous round: `+0.00060 ms` vs same-GPU pre-change baseline `0.04659 ms` (`+1.3%`, slower).
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: Larger CTAs reduced block count but did not improve throughput for this small routing kernel on the shared Blackwell GPU.
+
+### Round 12
+- Date: 2026-05-13
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Single change made: Decreased the warp-specialized launch geometry from `WARPS_PER_TB=4` to `WARPS_PER_TB=2`.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1` and `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1 --random-mode` both reported `ids_match=true`, `counts_match=true`, `weights_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: `avg_ms=0.04668`, `p50_ms=0.04611`, `p90_ms=0.04784` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs previous round: `+0.00009 ms` vs same-GPU pre-change baseline `0.04659 ms` (`+0.2%`, slower).
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: The smaller CTA geometry was effectively flat, but it did not produce a confirmed improvement.
+
+### Round 13
+- Date: 2026-05-13
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Single change made: Added the second `__launch_bounds__` argument for the warp-specialized kernel: `__launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12)`.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1` and `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1 --random-mode` both reported `ids_match=true`, `counts_match=true`, `weights_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: First run `avg_ms=0.04397`, `p50_ms=0.04371`, `p90_ms=0.04483`; confirmation run `avg_ms=0.04421`, `p50_ms=0.04435`, `p90_ms=0.04467` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs previous round: `-0.00238 ms` vs same-GPU pre-change baseline `0.04659 ms` on the confirmation run (`-5.1%`, faster); first run was `-5.6%`.
+- Decision: Accepted.
+- Commit: Pending
+- Notes: This followed the required research step after three rejected rounds. NVIDIA's Blackwell tuning guide reports a 64K-register SM file and 48 max concurrent warps per SM for compute capability 12.0, and the CUDA guide documents that the second launch-bounds argument constrains registers to fit a target number of blocks per SM. On this build, the default bf16 `128`-expert specialization dropped from `REG:56` to `REG:40`, enough for the intended 12 resident 128-thread CTAs on Blackwell.
+
 ## Current Accepted State
 
-- Date: 2026-03-30
+- Date: 2026-05-13
 - Kernel file: `csrc/moe/laser_routing_kernels.cu`
-- Active accepted rounds: Round 2 (`c4817a956`), Round 4 (`e97f7c4a7`), Round 5 (`9025e844d`)
-- Recheck command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 20 --iters 100`
-- Recheck result: First run `avg_ms=0.06643`, confirmation run `avg_ms=0.06556`, `4096x128, top_k=8, bf16`
-- Delta vs original baseline: `-0.00488 ms` vs `0.07044 ms` (`-6.9%`)
-- Stop condition: Rounds 7 through 9 all regressed or stayed flat after confirmation, so no post-Round-5 kernel change was kept.
+- Active accepted rounds: Round 2 (`c4817a956`), Round 4 (`e97f7c4a7`), Round 5 (`9025e844d`), Round 13
+- Recheck command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Recheck result: First run `avg_ms=0.04397`, confirmation run `avg_ms=0.04421`, `4096x128, top_k=8, bf16` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`
+- Delta vs same-GPU pre-Round-13 baseline: `-0.00238 ms` vs `0.04659 ms` (`-5.1%`)
+- Stop condition: Round 13 produced a significant same-GPU improvement and is the current accepted state.
