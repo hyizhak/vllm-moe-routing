@@ -169,7 +169,7 @@ Use this file to append one entry per optimization round.
 - Benchmark result: First run `avg_ms=0.04397`, `p50_ms=0.04371`, `p90_ms=0.04483`; confirmation run `avg_ms=0.04421`, `p50_ms=0.04435`, `p90_ms=0.04467` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
 - Delta vs previous round: `-0.00238 ms` vs same-GPU pre-change baseline `0.04659 ms` on the confirmation run (`-5.1%`, faster); first run was `-5.6%`.
 - Decision: Accepted.
-- Commit: Pending
+- Commit: `9fac6a70d`
 - Notes: This followed the required research step after three rejected rounds. NVIDIA's Blackwell tuning guide reports a 64K-register SM file and 48 max concurrent warps per SM for compute capability 12.0, and the CUDA guide documents that the second launch-bounds argument constrains registers to fit a target number of blocks per SM. On this build, the default bf16 `128`-expert specialization dropped from `REG:56` to `REG:40`, enough for the intended 12 resident 128-thread CTAs on Blackwell.
 
 ## Current Accepted State
