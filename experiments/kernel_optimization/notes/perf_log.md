@@ -172,6 +172,78 @@ Use this file to append one entry per optimization round.
 - Commit: `9fac6a70d`
 - Notes: This followed the required research step after three rejected rounds. NVIDIA's Blackwell tuning guide reports a 64K-register SM file and 48 max concurrent warps per SM for compute capability 12.0, and the CUDA guide documents that the second launch-bounds argument constrains registers to fit a target number of blocks per SM. On this build, the default bf16 `128`-expert specialization dropped from `REG:56` to `REG:40`, enough for the intended 12 resident 128-thread CTAs on Blackwell.
 
+### Round 14
+- Date: 2026-05-13
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Single change made: Relaxed the warp-specialized launch bound from `minBlocksPerMultiprocessor=12` to `11`.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1` and `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1 --random-mode` both reported `ids_match=true`, `counts_match=true`, `weights_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: `avg_ms=0.04704`, `p50_ms=0.04707`, `p90_ms=0.04762` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs previous round: `+0.00125 ms` vs current accepted same-GPU recheck `0.04579 ms` (`+2.7%`, slower).
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: Loosening the launch bound gave back too much occupancy benefit; the prior `12` setting remains the best measured point.
+
+### Round 15
+- Date: 2026-05-13
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Single change made: Added a uniform runtime `locality_penalty_scale != 0.0f` guard around the warp-specialized `locality_costs` preload and final locality subtraction.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1`, `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1 --random-mode`, and `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5` all reported `ids_match=true`, `counts_match=true`, `weights_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: `avg_ms=0.04584`, `p50_ms=0.04595`, `p90_ms=0.04688` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs previous round: `+0.00004 ms` vs current accepted same-GPU recheck `0.04579 ms` (`+0.1%`, effectively flat but slower).
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: Avoiding the zero-locality global loads did not compensate for the added branch and scheduling effects under the current launch-bound regime.
+
+### Round 16
+- Date: 2026-05-13
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Single change made: Changed only the `num_experts=128` warp-specialized launch from 16-byte loads to 8-byte loads.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1` and `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1 --random-mode` both reported `ids_match=true`, `counts_match=true`, `weights_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: `avg_ms=0.05066`, `p50_ms=0.04992`, `p90_ms=0.05107` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs previous round: `+0.00487 ms` vs current accepted same-GPU recheck `0.04579 ms` (`+10.6%`, slower).
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: The lower per-thread row state did not offset the worse one-row-per-warp geometry and additional reduction width.
+
+### Round 17
+- Date: 2026-05-13
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Single change made: Changed the final LASER output top-k loop from `#pragma unroll 1` to `#pragma unroll 8`.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1` and `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1 --random-mode` both reported `ids_match=true`, `counts_match=true`, `weights_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: `avg_ms=0.04690`, `p50_ms=0.04598`, `p90_ms=0.04794` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs previous round: `+0.00111 ms` vs current accepted same-GPU recheck `0.04579 ms` (`+2.4%`, slower).
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: The explicit unroll increased code pressure enough to lose against the existing rolled loop under the 40-register launch-bound cap.
+
+### Round 18
+- Date: 2026-05-13
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Single change made: Removed the `idx >= 0` / `expert >= 0` guards around the warp-specialized output-path count atomics, relying on the top-k and LASER candidate invariants.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1` and `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1 --random-mode` both reported `ids_match=true`, `counts_match=true`, `weights_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: `avg_ms=0.04618`, `p50_ms=0.04614`, `p90_ms=0.04707` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs previous round: `+0.00039 ms` vs current accepted same-GPU recheck `0.04579 ms` (`+0.9%`, slower).
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: The compiler likely already handled these guards cheaply; removing them did not improve the hot path.
+
+### Round 19
+- Date: 2026-05-13
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Single change made: Changed `WARPS_PER_TB` from 4 to 3 in the warp-specialized launcher.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1` and `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 0 --iters 1 --random-mode` both reported `ids_match=true`, `counts_match=true`, `weights_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: First run `avg_ms=0.04553`, `p50_ms=0.04550`, `p90_ms=0.04637`; confirmation run `avg_ms=0.04473`, `p50_ms=0.04448`, `p90_ms=0.04554` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`. A back-to-back accepted 4-warp baseline run then measured `avg_ms=0.04463`, `p50_ms=0.04445`, `p90_ms=0.04496`.
+- Delta vs previous round: `+0.00011 ms` vs the back-to-back accepted baseline on confirmation (`+0.2%`, slower).
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: The 3-warp geometry was competitive but did not beat a same-session accepted-baseline recheck.
+
 ## Current Accepted State
 
 - Date: 2026-05-13
