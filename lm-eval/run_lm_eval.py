@@ -4,6 +4,12 @@ import os
 import logging
 import json
 import traceback
+import shlex
+import signal
+import subprocess
+import time
+import urllib.error
+import urllib.request
 
 from lm_eval import simple_evaluate
 from lm_eval.utils import make_table
@@ -11,11 +17,219 @@ from lm_eval.api.registry import get_model
 
 eval_logger = logging.getLogger("lm-eval")
 
+DEFAULT_SERVER_HOST = "0.0.0.0"
+DEFAULT_CLIENT_HOST = "127.0.0.1"
+DEFAULT_SERVER_PORT = 8000
+DEFAULT_NUM_CONCURRENT = 128
+DEFAULT_SERVER_WAIT_SECONDS = 1800
+
+VLLM_MODEL_KEYS = {"pretrained", "model"}
+
+
+def _dash_arg(name):
+    return f"--{name.replace('_', '-')}"
+
 
 def load_config(config_path):
     """Load the YAML configuration file."""
     with open(config_path, 'r', encoding='utf-8') as f:
         return yaml.safe_load(f)
+
+
+def _served_model_name(model_tag, vllm_args):
+    served_model_name = vllm_args.get("served_model_name")
+    if isinstance(served_model_name, list):
+        return served_model_name[0]
+    return served_model_name or model_tag
+
+
+def _vllm_value_to_cli_args(name, value):
+    if value is None:
+        return []
+
+    flag = _dash_arg(name)
+    if isinstance(value, bool):
+        return [flag] if value else [f"--no-{name.replace('_', '-')}"]
+
+    if isinstance(value, dict):
+        return [flag, json.dumps(value)]
+
+    if isinstance(value, (list, tuple)):
+        return [flag, *[str(v) for v in value]]
+
+    return [flag, str(value)]
+
+
+def _build_vllm_serve_command(vllm_args, server_cfg):
+    model_tag = vllm_args.get("pretrained") or vllm_args.get("model")
+    if not model_tag:
+        raise ValueError("vllm_args must include `pretrained` or `model`.")
+
+    serve_args = vllm_args.copy()
+
+    # Single-node DP2 + EP2 defaults for the server path. Explicit YAML values win.
+    serve_args.setdefault("data_parallel_size", 2)
+    serve_args.setdefault("data_parallel_size_local", serve_args["data_parallel_size"])
+    serve_args.setdefault("enable_expert_parallel", True)
+    serve_args.setdefault("enable_tokenizer_info_endpoint", True)
+
+    cmd = ["vllm", "serve", str(model_tag)]
+    cmd.extend(
+        [
+            "--host",
+            str(server_cfg.get("host", DEFAULT_SERVER_HOST)),
+            "--port",
+            str(server_cfg.get("port", DEFAULT_SERVER_PORT)),
+        ]
+    )
+
+    for name, value in serve_args.items():
+        if name in VLLM_MODEL_KEYS:
+            continue
+        cmd.extend(_vllm_value_to_cli_args(name, value))
+
+    extra_args = server_cfg.get("extra_args", [])
+    if isinstance(extra_args, str):
+        cmd.extend(shlex.split(extra_args))
+    else:
+        cmd.extend([str(arg) for arg in extra_args])
+
+    return cmd, str(model_tag), serve_args
+
+
+def _server_base_url(server_cfg):
+    host = server_cfg.get("client_host") or server_cfg.get("host", DEFAULT_CLIENT_HOST)
+    if host in ("0.0.0.0", "::", None):
+        host = DEFAULT_CLIENT_HOST
+    return server_cfg.get(
+        "base_url",
+        f"http://{host}:{server_cfg.get('port', DEFAULT_SERVER_PORT)}",
+    ).rstrip("/")
+
+
+def _join_api_url(base_url, endpoint):
+    if endpoint.startswith(("http://", "https://")):
+        return endpoint
+    if base_url.endswith("/v1") and endpoint.startswith("/v1/"):
+        endpoint = endpoint[3:]
+    return f"{base_url}{endpoint}"
+
+
+def _wait_for_server(base_url, proc, timeout_s, poll_interval_s):
+    deadline = time.time() + timeout_s
+    health_url = f"{base_url}/health"
+
+    while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"vLLM server exited with status {proc.returncode}.")
+
+        try:
+            with urllib.request.urlopen(health_url, timeout=5) as response:
+                if 200 <= response.status < 300:
+                    return
+        except (OSError, urllib.error.URLError, TimeoutError):
+            pass
+
+        time.sleep(poll_interval_s)
+
+    raise TimeoutError(f"Timed out waiting for vLLM server at {health_url}.")
+
+
+def _server_healthy(base_url, proc=None):
+    if not base_url:
+        return False
+    if proc is not None and proc.poll() is not None:
+        return False
+
+    try:
+        with urllib.request.urlopen(f"{base_url}/health", timeout=5) as response:
+            return 200 <= response.status < 300
+    except (OSError, urllib.error.URLError, TimeoutError):
+        return False
+
+
+def _terminate_process(proc):
+    if proc is None or proc.poll() is not None:
+        return
+
+    proc.send_signal(signal.SIGTERM)
+    try:
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=30)
+
+
+def _start_vllm_server(vllm_args, server_cfg):
+    cmd, model_tag, serve_args = _build_vllm_serve_command(vllm_args, server_cfg)
+    base_url = _server_base_url(server_cfg)
+    log_file = server_cfg.get(
+        "log_file", f"/tmp/run_lm_eval_vllm_{server_cfg.get('port', DEFAULT_SERVER_PORT)}.log"
+    )
+    log_dir = os.path.dirname(log_file)
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
+
+    env = os.environ.copy()
+    for key, value in server_cfg.get("env", {}).items():
+        env[str(key)] = str(value)
+
+    log_handle = open(log_file, "a", encoding="utf-8")
+    print("Launching vLLM server:")
+    print(" ".join(shlex.quote(part) for part in cmd))
+    print(f"vLLM server log: {log_file}")
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=server_cfg.get("cwd"),
+        env=env,
+        stdout=log_handle,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    try:
+        _wait_for_server(
+            base_url,
+            proc,
+            timeout_s=int(server_cfg.get("wait_timeout", DEFAULT_SERVER_WAIT_SECONDS)),
+            poll_interval_s=float(server_cfg.get("poll_interval", 5)),
+        )
+    except Exception:
+        _terminate_process(proc)
+        log_handle.close()
+        raise
+
+    print(f"vLLM server is ready at {base_url}")
+    return proc, log_handle, base_url, model_tag, serve_args
+
+
+def _create_lm_instance(eval_cfg, vllm_args, server_cfg, base_url, model_tag):
+    endpoint = server_cfg.get("endpoint", "/v1/completions")
+    api_model = server_cfg.get("lm_eval_model") or eval_cfg.get(
+        "server_model", "local-completions"
+    )
+
+    model_args = {
+        "model": _served_model_name(model_tag, vllm_args),
+        "base_url": _join_api_url(base_url, endpoint),
+        "num_concurrent": server_cfg.get(
+            "num_concurrent", eval_cfg.get("num_concurrent", DEFAULT_NUM_CONCURRENT)
+        ),
+        "tokenizer_backend": "huggingface",
+        "tokenizer": vllm_args.get("tokenizer") or model_tag,
+        "tokenized_requests": True,
+        "trust_remote_code": bool(vllm_args.get("trust_remote_code", False)),
+        "max_length": vllm_args.get("max_model_len", 4096),
+        "timeout": server_cfg.get("request_timeout", 300),
+    }
+    model_args.update(server_cfg.get("model_args", {}))
+
+    print(f"Initializing lm-eval API model `{api_model}`...")
+    print(f"Model Args: {model_args}")
+
+    ModelClass = get_model(api_model)
+    return ModelClass.create_from_arg_obj(model_args, {})
 
 
 def run_evaluation(config_path="eval_config.yaml"):
@@ -29,15 +243,13 @@ def run_evaluation(config_path="eval_config.yaml"):
     # Extract configuration blocks
     eval_cfg = config.get("evaluation", {})
     vllm_args = config.get("vllm_args", {})
+    server_cfg = config.get("vllm_server", {})
 
     output_path = eval_cfg.get("output_path")
     # skip if output_path already exists
     if output_path and os.path.exists(output_path):
         print(f"[skip] output already exists: {output_path}")
         return
-
-    # Build model_args dictionary for vLLM
-    model_args_dict = vllm_args.copy()
 
     # Resolve batch size (default: "auto" for maximum vLLM throughput)
     batch_size = eval_cfg.get("batch_size", "auto")
@@ -56,77 +268,104 @@ def run_evaluation(config_path="eval_config.yaml"):
     # Store results for all tasks
     all_results = {}
 
-    print("Starting per-task evaluation via Python API...")
-    print(f"Model Args: {model_args_dict}")
+    print("Starting per-task evaluation...")
 
-    print("Initializing vLLM model globally...")
+    server_proc = None
+    server_log_handle = None
+    base_url = None
+
     try:
-        model_name = eval_cfg.get("model", "vllm")
-        ModelClass = get_model(model_name)
-        
-        lm_instance = ModelClass.create_from_arg_obj(vllm_args, {})
-        
-        print("Model initialized successfully. GPU memory is allocated.")
+        if server_cfg.get("enabled", True):
+            server_proc, server_log_handle, base_url, model_tag, serve_args = (
+                _start_vllm_server(vllm_args, server_cfg)
+            )
+            lm_instance = _create_lm_instance(
+                eval_cfg, serve_args, server_cfg, base_url, model_tag
+            )
+        else:
+            print("Initializing in-process vLLM model globally...")
+            print(f"Model Args: {vllm_args}")
+            model_name = eval_cfg.get("model", "vllm")
+            ModelClass = get_model(model_name)
+            lm_instance = ModelClass.create_from_arg_obj(vllm_args, {})
+
+        print("Model initialized successfully.")
     except Exception as e:
         print(f"Failed to initialize model: {e}")
         traceback.print_exc()
+        if server_cfg.get("enabled", True):
+            _terminate_process(server_proc)
+        if server_log_handle is not None:
+            server_log_handle.close()
         return
 
-    # -----------------------------------------------------------
-    # Loop over tasks and evaluate one task at a time
-    # -----------------------------------------------------------
-    for task_name in tasks:
-        # Select the system prompt for the current task, falling back to default
-        sys_prompt = task_system_prompts.get(task_name, default_system_prompt)
+    try:
+        # -----------------------------------------------------------
+        # Loop over tasks and evaluate one task at a time
+        # -----------------------------------------------------------
+        for task_name in tasks:
+            # Select the system prompt for the current task, falling back to default
+            sys_prompt = task_system_prompts.get(task_name, default_system_prompt)
 
-        print(f"\n=== Evaluating task: {task_name} ===")
-        print(f"Using system prompt:\n{sys_prompt!r}\n")
+            print(f"\n=== Evaluating task: {task_name} ===")
+            print(f"Using system prompt:\n{sys_prompt!r}\n")
 
-        try:
-            # Run evaluation for a single task
-            results = simple_evaluate(
-                model=lm_instance,
-                tasks=[task_name],                
-                batch_size=batch_size,
-                limit=eval_cfg.get("limit"),
-                num_fewshot=eval_cfg.get("num_fewshot"),
-                apply_chat_template=True,         # Ensure that chat models receive correct formatting
-                system_instruction=sys_prompt,    # Inject task-specific system prompt
-                log_samples=False,                 # Disable sample logging for cleaner output
-                confirm_run_unsafe_code=True      # Confirm running any unsafe code
-            )
+            try:
+                # Run evaluation for a single task
+                results = simple_evaluate(
+                    model=lm_instance,
+                    tasks=[task_name],
+                    batch_size=batch_size,
+                    limit=eval_cfg.get("limit"),
+                    num_fewshot=eval_cfg.get("num_fewshot"),
+                    apply_chat_template=eval_cfg.get("apply_chat_template", True),
+                    system_instruction=sys_prompt,
+                    log_samples=eval_cfg.get("log_samples", False),
+                    confirm_run_unsafe_code=eval_cfg.get("confirm_run_unsafe_code", True),
+                )
 
-            if results is None:
+                if results is None:
+                    continue
+
+                # Save results into the aggregated dictionary
+                all_results[task_name] = results
+
+            except Exception as e:
+                print(f"\nEvaluation failed for task '{task_name}': {e}")
+                traceback.print_exc()
+                if server_cfg.get("enabled", True) and not _server_healthy(
+                    base_url, server_proc
+                ):
+                    print("vLLM server is unhealthy; stopping remaining tasks.")
+                    break
                 continue
 
-            # Save results into the aggregated dictionary
-            all_results[task_name] = results
+        for task_name, results in all_results.items():
+            print(f"\n--- Results for task: {task_name} ---")
+            table = make_table(results)
+            print(table)
 
-        except Exception as e:
-            print(f"\nEvaluation failed for task '{task_name}': {e}")
-            traceback.print_exc()
-            continue
+        # -----------------------------------------------------------
+        # Save all-task results to a JSON file
+        # -----------------------------------------------------------
+        if output_path:
+            os.makedirs(output_path, exist_ok=True)
+            out_file = os.path.join(output_path, "results_all_tasks.json")
 
-    for task_name, results in all_results.items():
-        print(f"\n--- Results for task: {task_name} ---")
-        table = make_table(results)
-        print(table)
+            def json_default(obj):
+                """Fallback serializer for non-JSON-serializable objects."""
+                return str(obj)
 
-    # -----------------------------------------------------------
-    # Save all-task results to a JSON file
-    # -----------------------------------------------------------
-    if output_path:
-        os.makedirs(output_path, exist_ok=True)
-        out_file = os.path.join(output_path, "results_all_tasks.json")
+            with open(out_file, "w", encoding="utf-8") as f:
+                json.dump(all_results, f, indent=2, default=json_default)
 
-        def json_default(obj):
-            """Fallback serializer for non-JSON-serializable objects."""
-            return str(obj)
-
-        with open(out_file, "w", encoding="utf-8") as f:
-            json.dump(all_results, f, indent=2, default=json_default)
-
-        print(f"\nAll task results saved to {out_file}")
+            print(f"\nAll task results saved to {out_file}")
+    finally:
+        if server_cfg.get("enabled", True):
+            print("Stopping vLLM server...")
+            _terminate_process(server_proc)
+        if server_log_handle is not None:
+            server_log_handle.close()
 
 
 if __name__ == "__main__":

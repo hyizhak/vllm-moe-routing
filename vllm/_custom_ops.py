@@ -1976,7 +1976,19 @@ def laser_routing(
     load_scale_factor: float,
     locality_penalty_scale: float,
     is_random_mode: bool,
+    expert_locality_ranks: torch.Tensor | None = None,
+    token_owner_ranks: torch.Tensor | None = None,
+    use_token_locality: bool = False,
 ) -> None:
+    if expert_locality_ranks is None:
+        expert_locality_ranks = torch.empty(
+            (0,), device=gating_output.device, dtype=torch.int32
+        )
+    if token_owner_ranks is None:
+        token_owner_ranks = torch.empty(
+            (0,), device=gating_output.device, dtype=torch.int32
+        )
+
     torch.ops._moe_C.laser_routing(
         topk_weights,
         topk_ids,
@@ -1984,6 +1996,8 @@ def laser_routing(
         gating_output,
         loads,
         locality_costs,
+        expert_locality_ranks,
+        token_owner_ranks,
         select_noise,
         subsample_noise,
         top_k,
@@ -1994,6 +2008,7 @@ def laser_routing(
         load_scale_factor,
         locality_penalty_scale,
         is_random_mode,
+        use_token_locality,
     )
 
 

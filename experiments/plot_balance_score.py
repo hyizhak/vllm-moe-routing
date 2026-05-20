@@ -27,8 +27,8 @@ MODEL_CONFIGS = {
 
 SCORE_METRIC_KEY = {
     "gsm8k": "exact_match,flexible-extract",
-    "arc_easy": "acc,none",
-    "arc_challenge": "acc,none",
+    "arc_easy": "acc_norm,none",
+    "arc_challenge": "acc_norm,none",
     "mmlu": "acc,none",
     "humaneval_instruct": "pass@1,create_test"
 }
@@ -200,7 +200,12 @@ def score_json_path_for_setting(model: str, dataset_key: str, c_value: int, m_va
         sub_dir = f"{model}-laser-{c_value}-{m_value}-humaneval-results"
     else:
         sub_dir = f"{model}-laser-{c_value}-{m_value}-gsm8k-results"
-    return os.path.join(SCORE_DIR, sub_dir, "results_all_tasks.json")
+
+    path = os.path.join(SCORE_DIR, sub_dir, "results_all_tasks.json")
+    if os.path.exists(path):
+        return path
+
+    return os.path.join(SCORE_DIR, "results", sub_dir, "results_all_tasks.json")
 
 
 # ---------------- Data Collection Helpers ----------------

@@ -276,7 +276,10 @@ def load_prompts(dataset_key: str, limit: int | None = None) -> list[str]:
 
 def build_laser_config(model_cfg: dict,
                        m_choices: int,
-                       pure_topk: bool = False) -> dict:
+                       pure_topk: bool = False,
+                       enable_comm: bool = False,
+                       comm_cost_only: bool = False,
+                       locality_bias: float = 5.0) -> dict:
     stage_params = deepcopy(model_cfg["laser_stage_params"])
     common_params = model_cfg["laser_common_params"]
 
@@ -284,7 +287,7 @@ def build_laser_config(model_cfg: dict,
         for phase in stage_params:
             stage_params[phase]["epsilon_high"] = 0.0
 
-    return {
+    config = {
         "early": stage_params["early"],
         "middle": stage_params["middle"],
         "final": stage_params["final"],
@@ -293,6 +296,15 @@ def build_laser_config(model_cfg: dict,
         "noise_multiplier": common_params["noise_multiplier"],
         "chunk_size": common_params["chunk_size"],
     }
+
+    if enable_comm or comm_cost_only:
+        config.update({
+            "enable_locality": True,
+            "locality_bias": locality_bias,
+            "comm_cost_only": comm_cost_only,
+        })
+
+    return config
 
 
 def select_model_cfg(model_name: str, dataset_key: str) -> dict:
@@ -314,12 +326,30 @@ def run_single_experiment(model_name: str,
                           dataset_key: str,
                           model_cfg: dict,
                           m_choices: int,
-                          pure_topk: bool = False) -> None:
-    mode_str = "TOPK (epsilon_high=0)" if pure_topk else f"LASER (m_choices={m_choices})"
+                          pure_topk: bool = False,
+                          enable_comm: bool = False,
+                          comm_cost_only: bool = False,
+                          locality_bias: float = 5.0,
+                          data_parallel_size: int = 1,
+                          enable_expert_parallel: bool = False,
+                          all2all_backend: str | None = None) -> None:
+    if pure_topk:
+        mode_str = "TOPK (epsilon_high=0)"
+    elif comm_cost_only:
+        mode_str = f"LASER-COMM-ONLY (m_choices={m_choices})"
+    elif enable_comm:
+        mode_str = f"LASER-COMM (m_choices={m_choices})"
+    else:
+        mode_str = f"LASER (m_choices={m_choices})"
 
     print("\n" + "=" * 60)
     print(f"Starting experiment: model='{model_name}', dataset='{dataset_key}', mode: {mode_str}")
     print("=" * 60)
+    if enable_comm and (data_parallel_size <= 1 or not enable_expert_parallel):
+        print(
+            "[WARN] Comm-aware LASER needs data_parallel_size > 1 and "
+            "expert parallelism for all-to-all locality to affect routing."
+        )
 
     # 1) Prepare data inside the process
     prompts = load_prompts(dataset_key=dataset_key, limit=MAX_NUM_PROMPTS)
@@ -328,11 +358,28 @@ def run_single_experiment(model_name: str,
     log_dir = "balancing_log"
     os.makedirs(log_dir, exist_ok=True)
 
-    laser_config = build_laser_config(model_cfg, m_choices, pure_topk=pure_topk)
+    laser_config = build_laser_config(
+        model_cfg,
+        m_choices,
+        pure_topk=pure_topk,
+        enable_comm=enable_comm,
+        comm_cost_only=comm_cost_only,
+        locality_bias=locality_bias,
+    )
     additional_config = dict(model_cfg.get("additional_config_base", {}))
 
     if pure_topk:
         log_filename = f"{model_name}-{dataset_key}-topk_moe_chunked_log.jsonl"
+    elif comm_cost_only:
+        log_filename = (
+            f"{model_name}-{dataset_key}-laser-comm-only-"
+            f"{laser_config['max_candidates']}-{m_choices}_moe_chunked_log.jsonl"
+        )
+    elif enable_comm:
+        log_filename = (
+            f"{model_name}-{dataset_key}-laser-comm-"
+            f"{laser_config['max_candidates']}-{m_choices}_moe_chunked_log.jsonl"
+        )
     else:
         log_filename = (
             f"{model_name}-{dataset_key}-laser-"
@@ -351,14 +398,22 @@ def run_single_experiment(model_name: str,
 
     # 3) Initialize vLLM and run generation
     try:
-        llm = LLM(
-            model=model_cfg["model_path"],
-            tensor_parallel_size=TENSOR_PARALLEL_SIZE,
-            trust_remote_code=True,
-            enforce_eager=True,
-            additional_config=additional_config,
-            max_model_len=8192,
-        )
+        llm_kwargs = {
+            "model": model_cfg["model_path"],
+            "tensor_parallel_size": TENSOR_PARALLEL_SIZE,
+            "trust_remote_code": True,
+            "enforce_eager": True,
+            "additional_config": additional_config,
+            "max_model_len": 8192,
+        }
+        if data_parallel_size > 1:
+            llm_kwargs["data_parallel_size"] = data_parallel_size
+        if enable_expert_parallel:
+            llm_kwargs["enable_expert_parallel"] = True
+        if all2all_backend:
+            llm_kwargs["all2all_backend"] = all2all_backend
+
+        llm = LLM(**llm_kwargs)
 
         sampling_params = SamplingParams(
             temperature=0.7,
@@ -400,12 +455,76 @@ def parse_args() -> argparse.Namespace:
         choices=list(DATASET_SPECS.keys()) + ["all"],
         help="Which dataset to run: gsm8k, arc_easy, arc_challenge, mmlu, humaneval.",
     )
+    parser.add_argument(
+        "--comm",
+        action="store_true",
+        help="Enable communication-aware LASER locality cost.",
+    )
+    parser.add_argument(
+        "--comm-cost-only",
+        action="store_true",
+        help="Ignore dynamic load cost and use communication locality cost only.",
+    )
+    parser.add_argument(
+        "--locality-bias",
+        type=float,
+        default=5.0,
+        help="Remote-expert communication penalty used by comm-aware LASER.",
+    )
+    parser.add_argument(
+        "--data-parallel-size",
+        type=int,
+        default=None,
+        help=(
+            "vLLM data parallel size. Defaults to 2 for comm-aware logging "
+            "and 1 otherwise."
+        ),
+    )
+    parser.add_argument(
+        "--enable-expert-parallel",
+        action="store_true",
+        help="Enable expert parallelism in vLLM.",
+    )
+    parser.add_argument(
+        "--all2all-backend",
+        type=str,
+        default=None,
+        help="vLLM MoE all-to-all backend, e.g. deepep_low_latency.",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     model_name = args.model
+    enable_comm = args.comm or args.comm_cost_only
+    data_parallel_size = args.data_parallel_size
+    enable_expert_parallel = args.enable_expert_parallel
+    if enable_comm:
+        if data_parallel_size is None:
+            data_parallel_size = 2
+        if data_parallel_size < 2:
+            raise ValueError(
+                "Comm-aware LASER logging requires data_parallel_size >= 2 "
+                "so DP+EP all-to-all locality is active."
+            )
+        enable_expert_parallel = True
+    elif data_parallel_size is None:
+        data_parallel_size = 1
+
+    effective_ep_size = (
+        TENSOR_PARALLEL_SIZE * data_parallel_size
+        if enable_expert_parallel
+        else 1
+    )
+    print(
+        "Resolved parallelism: "
+        f"tp={TENSOR_PARALLEL_SIZE}, dp={data_parallel_size}, "
+        f"ep={'enabled' if enable_expert_parallel else 'disabled'} "
+        f"(effective ep_size={effective_ep_size}), "
+        f"all2all_backend={args.all2all_backend or 'vLLM default'}"
+    )
+
     if args.dataset == "all":
         target_datasets = list(DATASET_SPECS.keys())
     else:
@@ -425,7 +544,19 @@ def main() -> None:
         for m in m_candidates:
             p = multiprocessing.Process(
                 target=run_single_experiment,
-                args=(model_name, dataset_key, model_cfg, m, False),
+                args=(
+                    model_name,
+                    dataset_key,
+                    model_cfg,
+                    m,
+                    False,
+                    enable_comm,
+                    args.comm_cost_only,
+                    args.locality_bias,
+                    data_parallel_size,
+                    enable_expert_parallel,
+                    args.all2all_backend,
+                ),
             )
             p.start()
             p.join()
@@ -439,7 +570,19 @@ def main() -> None:
         base_m = m_candidates[0] if m_candidates else 1
         p = multiprocessing.Process(
             target=run_single_experiment,
-            args=(model_name, dataset_key, model_cfg, base_m, True),
+            args=(
+                model_name,
+                dataset_key,
+                model_cfg,
+                base_m,
+                True,
+                enable_comm,
+                args.comm_cost_only,
+                args.locality_bias,
+                data_parallel_size,
+                enable_expert_parallel,
+                args.all2all_backend,
+            ),
         )
         p.start()
         p.join()

@@ -198,6 +198,8 @@ def main() -> None:
         locality_costs[-num_remote:] = 1.0
     select_noise = torch.rand_like(gating_output)
     subsample_noise = torch.rand_like(gating_output)
+    expert_locality_ranks = torch.empty((0,), device="cuda", dtype=torch.int32)
+    token_owner_ranks = torch.empty((0,), device="cuda", dtype=torch.int32)
 
     ref_weights, ref_ids, ref_counts = laser_routing_reference(
         gating_output=gating_output,
@@ -248,6 +250,8 @@ def main() -> None:
             logits_ptr=gating_output,
             loads_ptr=loads,
             locality_costs_ptr=locality_costs,
+            expert_locality_ranks_ptr=expert_locality_ranks,
+            token_owner_ranks_ptr=token_owner_ranks,
             select_noise_ptr=select_noise,
             subsample_noise_ptr=subsample_noise,
             out_weights_ptr=topk_weights,
@@ -269,6 +273,8 @@ def main() -> None:
             t_fix=args.t_fix,
             load_scale_factor=args.load_scale_factor,
             locality_penalty_scale=args.locality_penalty_scale,
+            comm_cost_only=args.load_scale_factor == 0.0,
+            use_token_locality=0,
             is_random_mode=int(args.random_mode),
             BLOCK_SIZE=block_size,
         )

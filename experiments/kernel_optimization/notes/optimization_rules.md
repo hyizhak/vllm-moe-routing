@@ -16,7 +16,7 @@
 6. **Print performance results after each optimization round.**
 7. **Correctness is mandatory** - After every change, run correctness tests first. Only proceed to performance testing if correctness is verified.
 8. **Commit effective optimizations** - Each successful optimization round must be saved and committed.
-9. **Search for new optimization strategies when necessary** - If no meaningful progress is achieved after three consecutive rounds, perform online research to identify new approaches.
+9. **Search for new optimization strategies when necessary** - If no meaningful progress is achieved after three consecutive rounds, perform online research to identify new approaches. Especially pay attention to the hardware-specific information.
 
 ---
 

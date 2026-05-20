@@ -65,6 +65,8 @@ def _laser_routing_kernel(
     logits_ptr,          # [M, E]
     loads_ptr,           # [E]
     locality_costs_ptr,  # [E]
+    expert_locality_ranks_ptr,  # [E]
+    token_owner_ranks_ptr,  # [M]
     select_noise_ptr,    # [M, E] (Selection Noise for Random Mode)
     subsample_noise_ptr, # [M, E] (Noise for M Choises)
     # sort_noise_ptr,      # [M, E] (Noise for Sorting)
@@ -88,6 +90,8 @@ def _laser_routing_kernel(
     t_fix: tl.constexpr,
     load_scale_factor: tl.constexpr,
     locality_penalty_scale: tl.constexpr,
+    comm_cost_only: tl.constexpr,
+    use_token_locality: tl.constexpr,
     is_random_mode: tl.constexpr, # 0 for TOP, 1 for RANDOM
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -140,7 +144,8 @@ def _laser_routing_kernel(
             max_val, max_idx = tl.max(temp_probs_write, axis=0, return_indices=True)
             tl.store(out_i_row + i * stride_out_k, max_idx)
             tl.store(out_w_row + i * stride_out_k, max_val)
-            tl.atomic_add(counts_ptr + max_idx, 1.0)
+            if not comm_cost_only:
+                tl.atomic_add(counts_ptr + max_idx, 1.0)
             temp_probs_write = tl.where(off_e == max_idx, -2.0, temp_probs_write)
     else:
         # Step C
@@ -187,19 +192,30 @@ def _laser_routing_kernel(
         is_final_candidate = is_subset
         
         # Sort Key Construction
-        loads = tl.load(loads_ptr_base + off_e, mask=mask_e, other=0.0)
-        locality_costs = tl.load(locality_costs_ptr + off_e, mask=mask_e, other=0.0)
+        if use_token_locality:
+            token_owner_rank = tl.load(token_owner_ranks_ptr + pid)
+            expert_locality_ranks = tl.load(
+                expert_locality_ranks_ptr + off_e,
+                mask=mask_e,
+                other=-1,
+            )
+            locality_costs = tl.where(
+                expert_locality_ranks == token_owner_rank,
+                0.0,
+                1.0,
+            )
+        else:
+            locality_costs = tl.load(locality_costs_ptr + off_e, mask=mask_e, other=0.0)
 
         # sort_noise_row = sort_noise_ptr + pid * stride_sort_noise_m
         # sort_noise = tl.load(sort_noise_row + off_e * stride_sort_noise_e, mask=mask_e, other=0.0)
         
         # Score = Prob - (Load * Factor) - Noise
         # neg_sort_key = probs - (loads * load_scale_factor) - sort_noise
-        neg_sort_key = (
-            probs
-            - (loads * load_scale_factor)
-            - (locality_costs * locality_penalty_scale)
-        )
+        neg_sort_key = probs - (locality_costs * locality_penalty_scale)
+        if not comm_cost_only:
+            loads = tl.load(loads_ptr_base + off_e, mask=mask_e, other=0.0)
+            neg_sort_key = neg_sort_key - (loads * load_scale_factor)
         
         final_scores = tl.where(is_final_candidate, neg_sort_key, -float('inf'))
              
@@ -208,7 +224,8 @@ def _laser_routing_kernel(
             
             tl.store(out_i_row + i * stride_out_k, best_idx)
 
-            tl.atomic_add(counts_ptr + best_idx, 1.0)
+            if not comm_cost_only:
+                tl.atomic_add(counts_ptr + best_idx, 1.0)
             
             # Retrieve original prob. 
             picked_prob = tl.sum(tl.where(off_e == best_idx, probs, 0.0))

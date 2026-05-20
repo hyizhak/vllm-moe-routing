@@ -444,6 +444,17 @@ class DeepseekV2MoE(nn.Module):
                     # "pid": os.getpid()
                 }
 
+                laser_cfg = getattr(self.experts, "laser_config", None)
+                if laser_cfg is not None:
+                    log_entry.update({
+                        "laser_enable_locality": bool(
+                            getattr(laser_cfg, "enable_locality", False)
+                        ),
+                        "laser_comm_cost_only": bool(
+                            getattr(laser_cfg, "comm_cost_only", False)
+                        ),
+                    })
+
                 remote_assignments = getattr(
                     self.experts, "laser_remote_assignments", None
                 )
@@ -462,6 +473,29 @@ class DeepseekV2MoE(nn.Module):
                         "laser_remote_assignments": float(remote_assignments.item()),
                         "laser_total_assignments": float(total_assignments.item()),
                         "laser_remote_fraction": float(remote_fraction.item()),
+                    })
+
+                gpu_node_counts = getattr(
+                    self.experts, "laser_gpu_node_assignment_counts", None
+                )
+                gpu_node_fractions = getattr(
+                    self.experts, "laser_gpu_node_assignment_fractions", None
+                )
+                if gpu_node_counts is not None and gpu_node_fractions is not None:
+                    log_entry.update({
+                        "gpu_node_rank": int(getattr(self.experts, "ep_rank", 0)),
+                        "gpu_node_count": int(getattr(self.experts, "ep_size", 1)),
+                        "gpu_node_assignment_counts": (
+                            gpu_node_counts.detach().float().cpu().tolist()
+                        ),
+                        "gpu_node_assignment_fractions": (
+                            gpu_node_fractions.detach().float().cpu().tolist()
+                        ),
+                        "expert_placement_strategy": getattr(
+                            self.experts,
+                            "expert_placement_strategy",
+                            "linear",
+                        ),
                     })
 
                 candidate_counts = getattr(self.experts, "laser_candidate_counts", None)

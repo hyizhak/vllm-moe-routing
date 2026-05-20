@@ -1,0 +1,61 @@
+# General Evaluation Settings
+evaluation:
+  model: vllm                # The backend engine (vllm, hf, etc.)
+  tasks:                     # List of tasks to evaluate
+    - gsm8k
+    - arc_easy
+    - arc_challenge
+    - mmlu
+    - humaneval_instruct
+  batch_size: auto           # "auto" is highly recommended for vLLM to maximize throughput
+  limit: null              # Number of samples per task (null = run all; set to 10 for debugging)
+  num_fewshot: 0             # Number of few-shot examples (0 = zero-shot)
+  system_prompt: |
+    You are a highly knowledgeable assistant. When answering multiple-choice questions,
+    only output the final answer as a single capital letter (A, B, C, or D).
+    For math word problems, output only the final numeric answer.
+  task_system_prompts:
+    gsm8k: |
+      You are a helpful assistant. Solve the following problem step-by-step and you must provide the final answer in the end. 
+      Reminder: only include the final numeric answer on the last line
+    arc_easy: |
+      You are a highly knowledgeable assistant. Please choose the best answer to the following question. 
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+    arc_challenge: |
+      You are a highly knowledgeable assistant. Please choose the best answer to the following question. 
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+    mmlu: |
+      You are a highly knowledgeable assistant. Please choose the best answer to the following question. 
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+    humaneval_instruct: |
+      You are an intelligent programming assistant. Complete the python function provided. Return only the code logic inside the function. Do not include any explanations.
+  output_path: ./qwen-laser-comm-only-e06-t03-16-11-results     # Directory to save the output JSON results
+
+# vLLM Model Arguments
+# These will be formatted into the single string required by --model_args
+vllm_args:
+  pretrained: Qwen/Qwen3-30B-A3B-Instruct-2507  # Path to local model or HF Model ID
+  tensor_parallel_size: 1    # Number of GPUs to use
+  data_parallel_size: 2
+  enable_expert_parallel: true
+  dtype: auto                # Data type (auto, float16, bfloat16)
+  gpu_memory_utilization: 0.9 # Ratio of GPU memory to reserve for the model
+  trust_remote_code: true    # Required for some models like Qwen/ChatGLM
+  max_model_len: 4096        # Force a maximum context length
+  # enforce_eager: true       # Set to true to disable CUDA Graphs
+  additional_config:
+    laser_configs:
+      early:
+        epsilon_high: 0.6
+        t_fix: 0.3
+      middle:
+        epsilon_high: 0.6
+        t_fix: 0.3
+      final:
+        epsilon_high: 0.6
+        t_fix: 0.3
+      max_candidates: 16
+      m_choices: 11
+      enable_locality: true
+      locality_bias: 5.0
+      comm_cost_only: true

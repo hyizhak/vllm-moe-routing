@@ -962,6 +962,9 @@ class LaserConfig:
             all-to-all expert parallel kernels are active.
         locality_bias (float): Remote-expert penalty in units of one expected
             routed-token load step when locality is enabled.
+        comm_cost_only (bool): Whether to ignore the dynamic load-balancing
+            cost and route with only communication locality cost plus router
+            score tie-breaking.
     """
     epsilon_high: float = 0.7
     t_fix: float = 0.
@@ -974,4 +977,5 @@ class LaserConfig:
     load_scale_factor: float = 1e6
     noise_multiplier: float = 0.0
     enable_locality: bool = False
-    locality_bias: float = 1.0
+    locality_bias: float = 5.0
+    comm_cost_only: bool = False

@@ -12,10 +12,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
   m.def(
       "laser_routing(Tensor! topk_weights, Tensor! topk_indices, Tensor! "
       "counts, Tensor gating_output, Tensor loads, Tensor locality_costs, "
-      "Tensor select_noise, Tensor subsample_noise, int top_k, int "
-      "max_candidates, int m_choices, float epsilon_high, float t_fix, "
-      "float load_scale_factor, float locality_penalty_scale, bool "
-      "is_random_mode) -> ()");
+      "Tensor expert_locality_ranks, Tensor token_owner_ranks, Tensor "
+      "select_noise, Tensor subsample_noise, int top_k, int max_candidates, "
+      "int m_choices, float epsilon_high, float t_fix, float "
+      "load_scale_factor, float locality_penalty_scale, bool is_random_mode, "
+      "bool use_token_locality) -> ()");
   m.impl("laser_routing", torch::kCUDA, &laser_routing);
 
   // Calculate the result of moe by summing up the partial results
