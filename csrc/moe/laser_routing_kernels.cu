@@ -115,7 +115,7 @@ __device__ __forceinline__ void load_row_chunk(const InputType* thread_read_ptr,
 }
 
 // Warp-level optimized LASER routing kernel.
-template <bool COMM_ONLY, int VPT, int NUM_EXPERTS, int WARPS_PER_CTA, int BYTES_PER_LDG, int WARP_SIZE_PARAM,
+template <bool COMM_ONLY, bool EPSILON_HIGH_IS_ONE, int VPT, int NUM_EXPERTS, int WARPS_PER_CTA, int BYTES_PER_LDG, int WARP_SIZE_PARAM,
           typename IndType, typename InputType = float>
 __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     void laserRoutingSoftmax(
@@ -257,7 +257,9 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         if (k_idx == 0) {
             baseline_max = max_val;
         }
-        topk_mass += max_val;
+        if constexpr (!EPSILON_HIGH_IS_ONE) {
+            topk_mass += max_val;
+        }
 
         if (k_idx + 1 < top_k) {
             if (expert >= 0) {
@@ -271,7 +273,14 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         }
     }
 
-    const bool needs_laser = topk_mass < epsilon_high;
+    bool needs_laser;
+    if constexpr (EPSILON_HIGH_IS_ONE) {
+        // With epsilon_high == 1, normalized top-k mass is below 1 unless
+        // top-k covers every expert, so avoid accumulating it in this variant.
+        needs_laser = top_k < NUM_EXPERTS;
+    } else {
+        needs_laser = topk_mass < epsilon_high;
+    }
 
     float* out_w_row = output + thread_row * top_k;
     IndType* out_i_row = indices + thread_row * top_k;
@@ -522,7 +531,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
 }
 
 // Generic block-level LASER routing kernel for arbitrary num_experts.
-template <bool COMM_ONLY, int TPB, typename IndType, typename InputType>
+template <bool COMM_ONLY, bool EPSILON_HIGH_IS_ONE, int TPB, typename IndType, typename InputType>
 __launch_bounds__(TPB) __global__
 void laserRoutingGeneric(
     const InputType* __restrict__ input,
@@ -640,13 +649,21 @@ void laserRoutingGeneric(
             if (k_idx == 0) {
                 baseline_max = result.value;
             }
-            topk_mass += result.value;
+            if constexpr (!EPSILON_HIGH_IS_ONE) {
+                topk_mass += result.value;
+            }
         }
         __syncthreads();
     }
 
     if (threadIdx.x == 0) {
-        needs_laser = (topk_mass < epsilon_high) ? 1 : 0;
+        if constexpr (EPSILON_HIGH_IS_ONE) {
+            // With epsilon_high == 1, normalized top-k mass is below 1 unless
+            // top-k covers every expert, so avoid accumulating it in this variant.
+            needs_laser = (top_k < num_experts) ? 1 : 0;
+        } else {
+            needs_laser = (topk_mass < epsilon_high) ? 1 : 0;
+        }
     }
     __syncthreads();
 
@@ -790,7 +807,7 @@ struct TopkConstants {
 };
 } // namespace detail
 
-template <bool COMM_ONLY, int EXPERTS, int WARPS_PER_TB, int WARP_SIZE_PARAM, int MAX_BYTES_PER_LDG,
+template <bool COMM_ONLY, bool EPSILON_HIGH_IS_ONE, int EXPERTS, int WARPS_PER_TB, int WARP_SIZE_PARAM, int MAX_BYTES_PER_LDG,
           typename IndType, typename InputType>
 void laserRoutingLauncherHelper(
     const InputType* input,
@@ -824,7 +841,8 @@ void laserRoutingLauncherHelper(
     const int num_blocks = (num_warps + WARPS_PER_TB - 1) / WARPS_PER_TB;
 
     dim3 block_dim(WARP_SIZE_PARAM, WARPS_PER_TB);
-    laserRoutingSoftmax<COMM_ONLY, VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG, WARP_SIZE_PARAM, IndType, InputType>
+    laserRoutingSoftmax<COMM_ONLY, EPSILON_HIGH_IS_ONE, VPT, EXPERTS, WARPS_PER_TB,
+                        BYTES_PER_LDG, WARP_SIZE_PARAM, IndType, InputType>
         <<<num_blocks, block_dim, 0, stream>>>(
             input, select_noise, subsample_noise, loads, locality_costs,
             expert_locality_ranks, token_owner_ranks,
@@ -837,7 +855,7 @@ void laserRoutingLauncherHelper(
 #define LAUNCH_LASER(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)                          \
     static_assert(WARP_SIZE == 32,                                                  \
                   "Unsupported warp size. Only 32 is supported for CUDA");          \
-    laserRoutingLauncherHelper<COMM_ONLY, NUM_EXPERTS, WARPS_PER_TB, WARP_SIZE, MAX_BYTES>( \
+    laserRoutingLauncherHelper<COMM_ONLY, EPSILON_HIGH_IS_ONE, NUM_EXPERTS, WARPS_PER_TB, WARP_SIZE, MAX_BYTES>( \
         input, select_noise, subsample_noise, loads, locality_costs,               \
         expert_locality_ranks, token_owner_ranks, output,                          \
         indices, counts, num_rows, top_k, max_candidates, m_choices, epsilon_high,  \
@@ -846,14 +864,14 @@ void laserRoutingLauncherHelper(
 #else
 #define LAUNCH_LASER(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)                             \
     if (WARP_SIZE == 64) {                                                             \
-        laserRoutingLauncherHelper<COMM_ONLY, NUM_EXPERTS, WARPS_PER_TB, 64, MAX_BYTES>( \
+        laserRoutingLauncherHelper<COMM_ONLY, EPSILON_HIGH_IS_ONE, NUM_EXPERTS, WARPS_PER_TB, 64, MAX_BYTES>( \
             input, select_noise, subsample_noise, loads, locality_costs,             \
             expert_locality_ranks, token_owner_ranks, output,                        \
             indices, counts, num_rows, top_k, max_candidates, m_choices,              \
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,           \
             is_random_mode, use_token_locality, stream);                              \
     } else if (WARP_SIZE == 32) {                                                      \
-        laserRoutingLauncherHelper<COMM_ONLY, NUM_EXPERTS, WARPS_PER_TB, 32, MAX_BYTES>( \
+        laserRoutingLauncherHelper<COMM_ONLY, EPSILON_HIGH_IS_ONE, NUM_EXPERTS, WARPS_PER_TB, 32, MAX_BYTES>( \
             input, select_noise, subsample_noise, loads, locality_costs,             \
             expert_locality_ranks, token_owner_ranks, output,                        \
             indices, counts, num_rows, top_k, max_candidates, m_choices,              \
@@ -864,8 +882,8 @@ void laserRoutingLauncherHelper(
     }
 #endif
 
-template <bool COMM_ONLY, typename IndType, typename InputType>
-void laserRoutingKernelLauncher(
+template <bool COMM_ONLY, bool EPSILON_HIGH_IS_ONE, typename IndType, typename InputType>
+void laserRoutingKernelLauncherImpl(
     const InputType* input,
     const InputType* select_noise,
     const InputType* subsample_noise,
@@ -967,12 +985,54 @@ void laserRoutingKernelLauncher(
         shared_mem += sizeof(float) * num_experts; // sel scores
     }
     shared_mem += sizeof(int) * (top_k + max_candidates + m_choices);
-    laserRoutingGeneric<COMM_ONLY, TPB, IndType, InputType><<<num_rows, TPB, shared_mem, stream>>>(
+    laserRoutingGeneric<COMM_ONLY, EPSILON_HIGH_IS_ONE, TPB, IndType, InputType><<<num_rows, TPB, shared_mem, stream>>>(
         input, select_noise, subsample_noise, loads, locality_costs,
         expert_locality_ranks, token_owner_ranks,
         output, indices, counts, num_rows,
         num_experts, top_k, max_candidates, m_choices, epsilon_high, t_fix, load_scale_factor,
         locality_penalty_scale, is_random_mode, use_token_locality);
+}
+
+template <bool COMM_ONLY, typename IndType, typename InputType>
+void laserRoutingKernelLauncher(
+    const InputType* input,
+    const InputType* select_noise,
+    const InputType* subsample_noise,
+    const float* loads,
+    const float* locality_costs,
+    const int* expert_locality_ranks,
+    const int* token_owner_ranks,
+    float* output,
+    IndType* indices,
+    float* counts,
+    const int num_rows,
+    const int num_experts,
+    const int top_k,
+    const int max_candidates,
+    const int m_choices,
+    const float epsilon_high,
+    const float t_fix,
+    const float load_scale_factor,
+    const float locality_penalty_scale,
+    const bool is_random_mode,
+    const bool use_token_locality,
+    cudaStream_t stream)
+{
+    if (epsilon_high == 1.0f) {
+        laserRoutingKernelLauncherImpl<COMM_ONLY, true, IndType, InputType>(
+            input, select_noise, subsample_noise, loads, locality_costs,
+            expert_locality_ranks, token_owner_ranks, output, indices, counts,
+            num_rows, num_experts, top_k, max_candidates, m_choices,
+            epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
+            is_random_mode, use_token_locality, stream);
+    } else {
+        laserRoutingKernelLauncherImpl<COMM_ONLY, false, IndType, InputType>(
+            input, select_noise, subsample_noise, loads, locality_costs,
+            expert_locality_ranks, token_owner_ranks, output, indices, counts,
+            num_rows, num_experts, top_k, max_candidates, m_choices,
+            epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
+            is_random_mode, use_token_locality, stream);
+    }
 }
 
 } // namespace moe

@@ -2275,6 +2275,19 @@ class LaserRoutingMixin:
             and self.ep_size % self.dp_size == 0
         )
 
+    def _laser_current_token_locality_rank(self) -> int:
+        dp_size = max(int(getattr(self, "dp_size", 1)), 1)
+        if dp_size == 1:
+            return 0
+
+        ep_size = max(int(getattr(self, "ep_size", 1)), 1)
+        if ep_size % dp_size == 0:
+            ranks_per_dp = max(ep_size // dp_size, 1)
+            ep_rank = int(getattr(self, "ep_rank", 0))
+            return min(ep_rank // ranks_per_dp, dp_size - 1)
+
+        return int(getattr(self, "dp_rank", 0))
+
     def _laser_token_owner_ranks(
         self,
         num_rows: int,
@@ -2656,6 +2669,9 @@ class LaserRoutingMixin:
                         max_candidates=c_param,
                         m_choices=m_param,
                         epsilon_high=self.laser_config.epsilon_high,
+                        epsilon_high_is_one=(
+                            float(self.laser_config.epsilon_high) == 1.0
+                        ),
                         t_fix=self.laser_config.t_fix,
                         load_scale_factor=dynamic_load_scale_factor,
                         locality_penalty_scale=locality_penalty_scale,
@@ -2879,23 +2895,48 @@ class LaserRoutingMixin:
                     device=flat_indices.device,
                     dtype=torch.float32,
                 )
+                valid_indices = (
+                    (flat_indices >= 0)
+                    & (flat_indices < self.global_num_experts)
+                )
+                safe_indices = flat_indices.clamp(
+                    min=0,
+                    max=self.global_num_experts - 1,
+                )
+                counted_assignment_indices = valid_indices
                 expert_map = getattr(self, "expert_map", None)
                 if self._laser_use_all2all_kernels() and expert_map is not None:
-                    remote_experts = expert_map[:self.global_num_experts].to(
-                        device=flat_indices.device,
-                    ) == -1
-                    valid_indices = (
-                        (flat_indices >= 0)
-                        & (flat_indices < self.global_num_experts)
-                    )
-                    safe_indices = flat_indices.clamp(
-                        min=0,
-                        max=self.global_num_experts - 1,
-                    )
-                    selected_remote = remote_experts.gather(0, safe_indices)
-                    remote_assignments = (
-                        selected_remote & valid_indices
-                    ).to(dtype=torch.float32).sum()
+                    if use_token_locality:
+                        flat_token_owner_ranks = token_owner_ranks.to(
+                            device=flat_indices.device,
+                        ).view(-1, 1).expand(
+                            -1,
+                            topk_ids.size(1),
+                        ).reshape(-1)
+                        selected_locality_ranks = expert_locality_ranks.gather(
+                            0,
+                            safe_indices,
+                        ).to(dtype=flat_token_owner_ranks.dtype)
+                        current_owner_rank = self._laser_current_token_locality_rank()
+                        owned_assignments = valid_indices & (
+                            flat_token_owner_ranks == current_owner_rank
+                        )
+                        remote_assignments = (
+                            (selected_locality_ranks != flat_token_owner_ranks)
+                            & owned_assignments
+                        ).to(dtype=torch.float32).sum()
+                        total_assignments = owned_assignments.to(
+                            dtype=torch.float32,
+                        ).sum()
+                        counted_assignment_indices = owned_assignments
+                    else:
+                        remote_experts = expert_map[:self.global_num_experts].to(
+                            device=flat_indices.device,
+                        ) == -1
+                        selected_remote = remote_experts.gather(0, safe_indices)
+                        remote_assignments = (
+                            selected_remote & valid_indices
+                        ).to(dtype=torch.float32).sum()
 
                 self.laser_remote_assignments.copy_(remote_assignments)
                 self.laser_total_assignments.copy_(total_assignments)
@@ -2908,13 +2949,9 @@ class LaserRoutingMixin:
                     device=flat_indices.device,
                     dtype=torch.float32,
                 )
-                valid_indices = (
-                    (flat_indices >= 0)
-                    & (flat_indices < self.global_num_experts)
-                )
-                if valid_indices.any():
+                if counted_assignment_indices.any():
                     owner_ranks = self._laser_expert_owner_ranks(
-                        flat_indices[valid_indices],
+                        flat_indices[counted_assignment_indices],
                     )
                     owner_ones = torch.ones_like(
                         owner_ranks,

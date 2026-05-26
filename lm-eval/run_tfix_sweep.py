@@ -14,7 +14,7 @@ from pathlib import Path
 import yaml
 
 
-DEFAULT_THRESHOLDS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+DEFAULT_THRESHOLDS = [0, 0.1, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.7]
 LASER_STAGE_KEYS = ("early", "middle", "final")
 
 DEFAULT_TASK_METRICS = {
@@ -24,6 +24,26 @@ DEFAULT_TASK_METRICS = {
     "mmlu": "acc,none",
     "humaneval": "pass@1,create_test",
     "humaneval_instruct": "pass@1,create_test",
+}
+
+TASK_DISPLAY_LABELS = {
+    "gsm8k": "GSM",
+    "mmlu": "MMLU",
+    "arc_easy": "ARC-Easy",
+    "arc_challenge": "ARC-Challenge",
+    "humaneval": "HumanEval",
+    "humaneval_instruct": "HumanEval",
+    "macro_average": "Macro Average",
+}
+
+TASK_DISPLAY_ORDER = {
+    "gsm8k": 0,
+    "mmlu": 1,
+    "arc_easy": 2,
+    "arc_challenge": 3,
+    "humaneval": 4,
+    "humaneval_instruct": 4,
+    "macro_average": 5,
 }
 
 
@@ -116,6 +136,64 @@ def _config_stem(base_config_path: Path) -> str:
     return stem
 
 
+def _tasks_from_config(base_config: dict, base_config_path: Path) -> list[str]:
+    tasks = base_config.get("evaluation", {}).get("tasks", [])
+    if isinstance(tasks, str):
+        tasks = [task.strip() for task in tasks.split(",") if task.strip()]
+    if not tasks:
+        raise ValueError(f"Base config must define evaluation.tasks: {base_config_path}")
+    return tasks
+
+
+def _results_root_for_base(
+    results_root_arg: str | None,
+    run_name: str,
+    multiple_base_configs: bool,
+) -> str:
+    if results_root_arg is None:
+        return f"./tfix-sweeps/{run_name}"
+
+    if not multiple_base_configs:
+        return results_root_arg
+
+    return str(Path(results_root_arg).expanduser().joinpath(run_name))
+
+
+def _config_dir_for_base(
+    config_dir_arg: str | None,
+    run_name: str,
+    multiple_base_configs: bool,
+    lm_eval_dir: Path,
+) -> Path:
+    if config_dir_arg is None:
+        return lm_eval_dir.joinpath("configs", "generated", "tfix", run_name)
+
+    config_dir = _resolve_path(config_dir_arg, lm_eval_dir)
+    if multiple_base_configs:
+        return config_dir.joinpath(run_name)
+    return config_dir
+
+
+def _artifact_path_for_base(
+    path_arg: str | None,
+    default_path: Path,
+    run_name: str,
+    multiple_base_configs: bool,
+    base_dir: Path,
+    default_filename: str,
+) -> Path:
+    if path_arg is None:
+        return default_path
+
+    path = _resolve_path(path_arg, base_dir)
+    if not multiple_base_configs:
+        return path
+
+    if path.suffix:
+        return path.with_name(f"{path.stem}-{run_name}{path.suffix}")
+    return path.joinpath(run_name, default_filename)
+
+
 def _generate_configs(
     base_config: dict,
     base_config_path: Path,
@@ -163,6 +241,14 @@ def _run_eval(config_path: Path, continue_on_error: bool) -> None:
 
 def _task_metric(task_name: str, metric_overrides: dict[str, str]) -> str | None:
     return metric_overrides.get(task_name) or DEFAULT_TASK_METRICS.get(task_name)
+
+
+def _task_display_label(task_name: str) -> str:
+    return TASK_DISPLAY_LABELS.get(task_name, task_name)
+
+
+def _task_display_sort_key(task_name: str) -> tuple[int, str]:
+    return (TASK_DISPLAY_ORDER.get(task_name, len(TASK_DISPLAY_ORDER)), task_name)
 
 
 def _numeric_metric_value(value) -> float | None:
@@ -248,12 +334,103 @@ def _write_summary_csv(path: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
-def _plot_summary(path: Path, rows: list[dict]) -> None:
+def _set_plot_style(plt):
+    try:
+        import seaborn as sns
+    except ImportError:
+        sns = None
+
+    if sns is not None:
+        sns.set_theme(style="whitegrid", context="paper", font_scale=1.1)
+
+    try:
+        from matplotlib import font_manager as fm
+
+        font_dir = _script_dir().parent.joinpath(
+            "experiments", "utils", "times-new-roman"
+        )
+        for font_name in ("times.ttf", "timesbd.ttf", "timesbi.ttf", "timesi.ttf"):
+            font_path = font_dir.joinpath(font_name)
+            if font_path.exists():
+                fm.fontManager.addfont(str(font_path))
+    except Exception as exc:
+        print(f"[warn] failed to register Times New Roman fonts: {exc}")
+
+    plt.rcParams.update({
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "grid.alpha": 0.25,
+        "legend.frameon": False,
+        "pdf.fonttype": 42,
+        "ps.fonttype": 42,
+        "font.family": "Times New Roman",
+        "mathtext.fontset": "stix",
+        "xtick.labelsize": 20,
+        "ytick.labelsize": 20,
+        "axes.labelsize": 24,
+    })
+    return sns
+
+
+def _save_legend_only(path: Path, legend_specs: list[dict], plt, sns) -> None:
+    if not legend_specs:
+        return
+
+    ncol = len(legend_specs) if len(legend_specs) <= 6 else 6
+    nrow = (len(legend_specs) + ncol - 1) // ncol
+    fig_width = max(5.5, 1.8 * ncol)
+    fig_height = max(0.9, 0.55 * nrow)
+
+    fig = plt.figure(figsize=(fig_width, fig_height))
+    ax = fig.add_subplot(111)
+
+    handles = []
+    labels = []
+    for spec in legend_specs:
+        handle, = ax.plot(
+            [],
+            [],
+            marker=spec["marker"],
+            linestyle=spec["linestyle"],
+            color=spec["color"],
+            linewidth=spec["linewidth"],
+            markersize=7.5,
+            markeredgewidth=0.8,
+            markeredgecolor="gray",
+            label=spec["label"],
+        )
+        handles.append(handle)
+        labels.append(spec["label"])
+
+    ax.axis("off")
+    ax.legend(
+        handles,
+        labels,
+        loc="center",
+        ncol=ncol,
+        frameon=False,
+        columnspacing=1.2,
+        handlelength=2.0,
+        handletextpad=0.5,
+        borderaxespad=0.0,
+    )
+
+    if sns is not None:
+        sns.despine(fig)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=300, bbox_inches="tight", pad_inches=0.02)
+    plt.close(fig)
+    print(f"Saved legend: {path}")
+
+
+def _plot_summary(path: Path, legend_path: Path, rows: list[dict]) -> None:
     try:
         import matplotlib.pyplot as plt
     except ImportError:
         print("[warn] matplotlib is not installed; skipped plot generation.")
         return
+
+    sns = _set_plot_style(plt)
 
     by_task: dict[str, list[tuple[float, float]]] = {}
     for row in rows:
@@ -266,25 +443,36 @@ def _plot_summary(path: Path, rows: list[dict]) -> None:
         return
 
     fig, ax = plt.subplots(figsize=(7, 4.5))
-    for task_name in sorted(by_task):
+    legend_specs = []
+    for task_name in sorted(by_task, key=_task_display_sort_key):
         points = sorted(by_task[task_name])
         xs = [point[0] for point in points]
         ys = [point[1] for point in points]
         linewidth = 2.4 if task_name == "macro_average" else 1.6
         marker = "o" if task_name == "macro_average" else "s"
-        ax.plot(xs, ys, marker=marker, linewidth=linewidth, label=task_name)
+        label = _task_display_label(task_name)
+        line, = ax.plot(xs, ys, marker=marker, linewidth=linewidth, label=label)
+        legend_specs.append({
+            "label": label,
+            "color": line.get_color(),
+            "linestyle": line.get_linestyle(),
+            "marker": marker,
+            "linewidth": linewidth,
+        })
 
-    ax.set_xlabel("t_fix")
+    ax.set_xlabel(r"$t_{\mathrm{fix}}$")
     ax.set_ylabel("Accuracy")
     ax.set_ylim(0, 1)
     ax.grid(True, alpha=0.25)
-    ax.legend(frameon=False)
     fig.tight_layout()
+    if sns is not None:
+        sns.despine(fig)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=300, bbox_inches="tight")
+    fig.savefig(path, dpi=300, bbox_inches="tight", pad_inches=0.02)
     plt.close(fig)
     print(f"Saved plot: {path}")
+    _save_legend_only(legend_path, legend_specs, plt, sns)
 
 
 def _summarize_results(
@@ -293,6 +481,7 @@ def _summarize_results(
     metric_overrides: dict[str, str],
     summary_csv: Path,
     plot_path: Path,
+    legend_path: Path,
 ) -> None:
     rows = []
     for job in jobs:
@@ -327,7 +516,7 @@ def _summarize_results(
 
     _write_summary_csv(summary_csv, rows)
     print(f"Saved summary CSV: {summary_csv}")
-    _plot_summary(plot_path, rows)
+    _plot_summary(plot_path, legend_path, rows)
 
 
 def _parse_metric_override(values: list[str]) -> dict[str, str]:
@@ -348,8 +537,12 @@ def parse_args() -> argparse.Namespace:
         )
     )
     parser.add_argument(
-        "base_config",
-        help="Base eval config to copy, for example configs/comm/mixtral-e06-t03/...",
+        "base_configs",
+        nargs="+",
+        help=(
+            "One or more base eval configs to copy, for example "
+            "configs/comm/mixtral-e06-t03/..."
+        ),
     )
     parser.add_argument(
         "--thresholds",
@@ -361,12 +554,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--config-dir",
         default=None,
-        help="Directory for generated eval configs. Default: configs/generated/tfix/<base-run-name>",
+        help=(
+            "Directory for generated eval configs. Default: "
+            "configs/generated/tfix/<base-run-name>. With multiple base configs, "
+            "an explicit directory is treated as a root and each base run gets a subdirectory."
+        ),
     )
     parser.add_argument(
         "--results-root",
         default=None,
-        help="Directory, relative to lm-eval unless absolute, for result folders. Default: ./tfix-sweeps/<base-run-name>",
+        help=(
+            "Directory, relative to lm-eval unless absolute, for result folders. "
+            "Default: ./tfix-sweeps/<base-run-name>. With multiple base configs, "
+            "an explicit directory is treated as a root and each base run gets a subdirectory."
+        ),
     )
     parser.add_argument(
         "--overwrite-configs",
@@ -405,34 +606,64 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Plot path. Default: <results-root>/accuracy_vs_tfix.pdf",
     )
+    parser.add_argument(
+        "--legend",
+        default=None,
+        help="Legend-only PDF path. Default: <results-root>/accuracy_vs_tfix_legend.pdf",
+    )
     return parser.parse_args()
 
 
-def main() -> int:
-    args = parse_args()
-    lm_eval_dir = _script_dir()
-    base_config_path = _resolve_path(args.base_config)
-    base_config = _load_yaml(base_config_path)
+def _run_sweep_for_base_config(
+    *,
+    base_config_path: Path,
+    base_config: dict,
+    args: argparse.Namespace,
+    lm_eval_dir: Path,
+    thresholds: list[float],
+    metric_overrides: dict[str, str],
+    multiple_base_configs: bool,
+) -> int:
     run_name = _base_run_name(base_config, base_config_path)
 
-    config_dir = (
-        _resolve_path(args.config_dir, lm_eval_dir)
-        if args.config_dir
-        else lm_eval_dir.joinpath("configs", "generated", "tfix", run_name)
+    config_dir = _config_dir_for_base(
+        args.config_dir,
+        run_name,
+        multiple_base_configs,
+        lm_eval_dir,
     )
-    results_root = args.results_root or f"./tfix-sweeps/{run_name}"
+    results_root = _results_root_for_base(
+        args.results_root,
+        run_name,
+        multiple_base_configs,
+    )
     results_root_path = _resolve_path(results_root, lm_eval_dir)
-    summary_csv = _resolve_path(args.summary_csv, lm_eval_dir) if args.summary_csv else results_root_path.joinpath("accuracy_vs_tfix.csv")
-    plot_path = _resolve_path(args.plot, lm_eval_dir) if args.plot else results_root_path.joinpath("accuracy_vs_tfix.pdf")
+    summary_csv = _artifact_path_for_base(
+        args.summary_csv,
+        results_root_path.joinpath("accuracy_vs_tfix.csv"),
+        run_name,
+        multiple_base_configs,
+        lm_eval_dir,
+        "accuracy_vs_tfix.csv",
+    )
+    plot_path = _artifact_path_for_base(
+        args.plot,
+        results_root_path.joinpath("accuracy_vs_tfix.pdf"),
+        run_name,
+        multiple_base_configs,
+        lm_eval_dir,
+        "accuracy_vs_tfix.pdf",
+    )
+    legend_path = _artifact_path_for_base(
+        args.legend,
+        results_root_path.joinpath("accuracy_vs_tfix_legend.pdf"),
+        run_name,
+        multiple_base_configs,
+        lm_eval_dir,
+        "accuracy_vs_tfix_legend.pdf",
+    )
 
-    tasks = base_config.get("evaluation", {}).get("tasks", [])
-    if isinstance(tasks, str):
-        tasks = [task.strip() for task in tasks.split(",") if task.strip()]
-    if not tasks:
-        raise ValueError("Base config must define evaluation.tasks")
-
-    metric_overrides = _parse_metric_override(args.metric)
-    thresholds = sorted(dict.fromkeys(float(value) for value in args.thresholds))
+    tasks = _tasks_from_config(base_config, base_config_path)
 
     jobs = _generate_configs(
         base_config=base_config,
@@ -443,7 +674,9 @@ def main() -> int:
         overwrite=args.overwrite_configs,
     )
 
-    print(f"Generated {len(jobs)} configs in {config_dir}")
+    print(f"\n[{run_name}] base config: {base_config_path}")
+    print(f"[{run_name}] generated {len(jobs)} configs in {config_dir}")
+    print(f"[{run_name}] results root: {results_root_path}")
     print("Sweep settings: epsilon_high=1.0 for early/middle/final")
 
     if not args.generate_only and not args.plot_only:
@@ -469,7 +702,57 @@ def main() -> int:
         metric_overrides=metric_overrides,
         summary_csv=summary_csv,
         plot_path=plot_path,
+        legend_path=legend_path,
     )
+    return len(jobs)
+
+
+def _load_base_configs(base_config_args: list[str]) -> list[tuple[Path, dict, str]]:
+    base_configs = []
+    seen_run_names: dict[str, Path] = {}
+
+    for base_config_arg in base_config_args:
+        base_config_path = _resolve_path(base_config_arg)
+        base_config = _load_yaml(base_config_path)
+        run_name = _base_run_name(base_config, base_config_path)
+        if run_name in seen_run_names:
+            raise ValueError(
+                "Multiple base configs resolve to the same base run name "
+                f"'{run_name}': {seen_run_names[run_name]} and {base_config_path}. "
+                "Change one evaluation.output_path or run them separately."
+            )
+        seen_run_names[run_name] = base_config_path
+        base_configs.append((base_config_path, base_config, run_name))
+
+    return base_configs
+
+
+def main() -> int:
+    args = parse_args()
+    lm_eval_dir = _script_dir()
+    base_configs = _load_base_configs(args.base_configs)
+    multiple_base_configs = len(base_configs) > 1
+
+    metric_overrides = _parse_metric_override(args.metric)
+    thresholds = sorted(dict.fromkeys(float(value) for value in args.thresholds))
+
+    total_jobs = 0
+    for base_config_path, base_config, _run_name in base_configs:
+        total_jobs += _run_sweep_for_base_config(
+            base_config_path=base_config_path,
+            base_config=base_config,
+            args=args,
+            lm_eval_dir=lm_eval_dir,
+            thresholds=thresholds,
+            metric_overrides=metric_overrides,
+            multiple_base_configs=multiple_base_configs,
+        )
+
+    if multiple_base_configs:
+        print(
+            f"\nPrepared {total_jobs} configs across "
+            f"{len(base_configs)} base configs."
+        )
     return 0
 
 

@@ -87,6 +87,7 @@ def _laser_routing_kernel(
     max_candidates: tl.constexpr, # c_param
     m_choices: tl.constexpr, # m_param
     epsilon_high: tl.constexpr,
+    epsilon_high_is_one: tl.constexpr,
     t_fix: tl.constexpr,
     load_scale_factor: tl.constexpr,
     locality_penalty_scale: tl.constexpr,
@@ -125,13 +126,19 @@ def _laser_routing_kernel(
         max_val, max_idx = tl.max(temp_probs_A, axis=0, return_indices=True)
         if i == 0: 
             baseline_max_score = max_val
-        topk_mass += max_val
+        if not epsilon_high_is_one:
+            topk_mass += max_val
         is_baseline_topk = is_baseline_topk | (off_e == max_idx)
         # Mask out picked
         temp_probs_A = tl.where(off_e == max_idx, -2.0, temp_probs_A)
 
     # 3. Trigger
-    needs_laser = topk_mass < epsilon_high
+    if epsilon_high_is_one:
+        # Avoid accumulating top-k mass in this variant: normalized top-k
+        # mass is below 1 unless top-k covers every expert.
+        needs_laser = top_k < n_experts
+    else:
+        needs_laser = topk_mass < epsilon_high
     
     out_w_row = out_weights_ptr + pid * stride_out_m
     out_i_row = out_indices_ptr + pid * stride_out_m
