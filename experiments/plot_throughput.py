@@ -1,75 +1,42 @@
 import os
-import json
-import re
 import argparse
 import pandas as pd
 import matplotlib.pyplot as plt
-import matplotlib.font_manager as fm
 import seaborn as sns
 import numpy as np
 import itertools
 
+from utils.laser_common import (
+    LASER_MODE_CONFIG,
+    THROUGHPUT_MODEL_LASER_CM as MODEL_LASER_CM,
+    load_benchmark_records_from_dir as load_records_from_dir,
+)
+from utils.plot_style import (
+    BASELINE_COLOR,
+    IAGG_LINEWIDTH,
+    IAGG_MARKERSIZE,
+    LEGEND_BORDERAXESPAD,
+    LEGEND_COLUMNSPACING,
+    LEGEND_HANDLELENGTH,
+    LEGEND_HANDLETEXTPAD,
+    LEGEND_LINEWIDTH,
+    LEGEND_MARKERSIZE,
+    LEGEND_PLOT_FIGSIZE,
+    MARKER_EDGECOLOR,
+    MARKER_EDGEWIDTH,
+    MV_LINESTYLES,
+    MV_LINEWIDTH,
+    MV_MARKERS,
+    PLOT_FIGSIZE,
+    THROUGHPUT_RCPARAMS,
+    set_plot_style,
+)
+
 # ------------------------------------------------------------
 # Configuration
 # ------------------------------------------------------------
-# Set global font family to Times New Roman
-
 def _set_plot_style():
-    """
-    - seaborn whitegrid, paper context
-    - Times New Roman (via explicit TTF addfont)
-    - no top/right spines
-    - light grid
-    - vector-friendly font embedding for PDF/PS
-    """
-    sns.set_theme(style="whitegrid", context="paper", font_scale=1.1)
-
-    fm.fontManager.addfont("utils/times-new-roman/times.ttf")
-    fm.fontManager.addfont("utils/times-new-roman/timesbd.ttf")
-    fm.fontManager.addfont("utils/times-new-roman/timesbi.ttf")
-    fm.fontManager.addfont("utils/times-new-roman/timesi.ttf")
-
-    plt.rcParams.update({
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-        "grid.alpha": 0.25,
-        "legend.frameon": False,
-        "pdf.fonttype": 42,
-        "ps.fonttype": 42,
-        "font.family": "Times New Roman",
-        "xtick.labelsize": 22,
-        "ytick.labelsize": 24,
-        "axes.labelsize": 28,
-    })
-
-BASELINE_COLOR = "navy"
-
-# ------------------------------------------------------------
-# Fixed experiment layout 
-# ------------------------------------------------------------
-MODEL_LASER_CM = {
-    "mixtral": {"c": 6, "m_list": [3, 4, 5]},
-    "deepseek": {"c": 10, "m_list": [7, 8, 9]},
-    "qwen": {"c": 16, "m_list": [9, 10, 11, 12, 13, 14]},
-}
-
-LASER_MODE_CONFIG = {
-    "laser": {
-        "folder_prefix": "laser",
-        "label_prefix": "LASER",
-        "filename_tag": "",
-    },
-    "comm": {
-        "folder_prefix": "laser-comm",
-        "label_prefix": "LASER-Comm",
-        "filename_tag": "_comm",
-    },
-    "comm-only": {
-        "folder_prefix": "laser-comm-only",
-        "label_prefix": "LASER Comm-Only",
-        "filename_tag": "_comm_only",
-    },
-}
+    set_plot_style(plt, sns=sns, rc_params=THROUGHPUT_RCPARAMS)
 
 # ------------------------------------------------------------
 # Path construction
@@ -107,52 +74,10 @@ def build_paths(model: str, p: str, results_root: str, mode: str):
     ]
 
     laser_legends = [
-        f"{mode_config['label_prefix']} (c={c}, d={m})" for m in m_list
+        f"{mode_config['label_prefix']} (d={m})" for m in m_list
     ]
 
     return baseline_sources, laser_sources, laser_legends
-
-
-def parse_filename(fname: str):
-    pattern = r"bench_io(\d+)x(\d+)_mc(\d+)_np(\d+)_ar(\d+)_([^.]+)\.json"
-    match = re.match(pattern, fname)
-    if not match:
-        return None
-    input_len, output_len, conc, nprompts, ar, dataset = match.groups()
-    return {
-        "input_len": int(input_len) if input_len != "0" else "dataset_defined",
-        "output_len": int(output_len) if output_len != "0" else "dataset_defined",
-        "concurrency": int(conc),
-        "num_prompts": int(nprompts),
-        "arrival_rate": int(ar),
-        "dataset": dataset,
-    }
-
-
-def load_records_from_dir(result_dir: str):
-    records = []
-    for fname in os.listdir(result_dir):
-        if not fname.endswith(".json"):
-            continue
-        info = parse_filename(fname)
-        if not info:
-            continue
-
-        path = os.path.join(result_dir, fname)
-        with open(path, "r") as f:
-            data = json.load(f)
-
-        record = {**info}
-        for key, value in data.items():
-            new_key = key
-            if new_key.startswith("mean_"):
-                new_key = new_key[5:]
-            if new_key.endswith("_ms"):
-                new_key = new_key[:-3]
-            record[new_key] = value
-        records.append(record)
-
-    return records
 
 
 def load_result_table(source):
@@ -276,12 +201,12 @@ def main():
     def plot_metric(metric_col, ylabel, title_suffix, filename_suffix):
         _set_plot_style()
         # Create a square figure (6x6 inches)
-        fig, ax = plt.subplots(1, 1, figsize=(6, 6), layout="tight")
+        fig, ax = plt.subplots(1, 1, figsize=PLOT_FIGSIZE, layout="tight")
 
         # Reset cycle iterators so both plots have same colors for same models
         colors = plt.cm.tab10(np.linspace(0, 1, 10))
-        markers = itertools.cycle(["s", "^", "v", "D", "P", "X"])
-        linestyles = itertools.cycle(["--", "-.", ":"])
+        markers = itertools.cycle(MV_MARKERS)
+        linestyles = itertools.cycle(MV_LINESTYLES)
 
         # 1. Plot Baseline
         ax.plot(
@@ -289,10 +214,10 @@ def main():
             df_baseline[metric_col],
             c=BASELINE_COLOR,
             marker="o",
-            markersize=10,
-            linewidth=2.5,
-            markeredgewidth=0.8,
-            markeredgecolor="gray",
+            markersize=IAGG_MARKERSIZE,
+            linewidth=IAGG_LINEWIDTH,
+            markeredgewidth=MARKER_EDGEWIDTH,
+            markeredgecolor=MARKER_EDGECOLOR,
             label="Top-k baseline",
             zorder=10,
         )
@@ -320,10 +245,10 @@ def main():
                     marker=marker,
                     linestyle=style,
                     color=color,
-                    linewidth=2.5,
-                    markersize=10,
-                    markeredgewidth=0.8,
-                    markeredgecolor="gray",
+                    linewidth=IAGG_LINEWIDTH,
+                    markersize=IAGG_MARKERSIZE,
+                    markeredgewidth=MARKER_EDGEWIDTH,
+                    markeredgecolor=MARKER_EDGECOLOR,
                     label=label,
                 )
 
@@ -344,14 +269,19 @@ def main():
         )
         output_path = os.path.join(args.outdir, outname)
         sns.despine(fig)
-        plt.savefig(output_path, dpi=300, bbox_inches='tight', pad_inches=0.02)
+        plt.savefig(
+            output_path,
+            dpi=300,
+            bbox_inches="tight",
+            pad_inches=0.02,
+        )
         print(f"Saved: {output_path}")
         plt.close(fig)
 
     def save_legend_only():
         # Create a dummy figure
-        fig_width = max(10.5, 2.3 * (len(laser_legends) + 1))
-        fig = plt.figure(figsize=(fig_width, 1.0))
+        ncol = len(laser_legends) + 1
+        fig = plt.figure(figsize=(1.9 * ncol, LEGEND_PLOT_FIGSIZE[1]))
         ax = fig.add_subplot(111)
 
         handles = []
@@ -364,10 +294,10 @@ def main():
             marker="o",
             linestyle="-",
             color=BASELINE_COLOR,
-            linewidth=1.3,
-            markersize=10,
-            markeredgewidth=0.8,
-            markeredgecolor="gray",
+            linewidth=MV_LINEWIDTH,
+            markersize=LEGEND_MARKERSIZE,
+            markeredgewidth=MARKER_EDGEWIDTH,
+            markeredgecolor=MARKER_EDGECOLOR,
             label="Top-k baseline",
         )
         handles.append(h_base)
@@ -375,8 +305,8 @@ def main():
 
         # ---- LASER variants ----
         colors = plt.cm.tab10(np.linspace(0, 1, 10))
-        markers = itertools.cycle(["s", "^", "v", "D", "P", "X"])
-        linestyles = itertools.cycle(["--", "-.", ":"])
+        markers = itertools.cycle(MV_MARKERS)
+        linestyles = itertools.cycle(MV_LINESTYLES)
 
         for i, label in enumerate(laser_legends):
             h, = ax.plot(
@@ -385,10 +315,10 @@ def main():
                 marker=next(markers),
                 linestyle=next(linestyles),
                 color=colors[i % len(colors)],
-                linewidth=1.3,
-                markersize=7.5,
-                markeredgewidth=0.8,
-                markeredgecolor="gray",
+                linewidth=LEGEND_LINEWIDTH,
+                markersize=LEGEND_MARKERSIZE,
+                markeredgewidth=MARKER_EDGEWIDTH,
+                markeredgecolor=MARKER_EDGECOLOR,
                 label=label,
             )
             handles.append(h)
@@ -402,19 +332,24 @@ def main():
             handles,
             labels,
             loc="center",
-            ncol=len(handles),
+            ncol=ncol,
             frameon=False,
-            columnspacing=1.2,
-            handlelength=2.0,
-            handletextpad=0.5,
-            borderaxespad=0.0,
+            columnspacing=LEGEND_COLUMNSPACING,
+            handlelength=LEGEND_HANDLELENGTH,
+            handletextpad=LEGEND_HANDLETEXTPAD,
+            borderaxespad=LEGEND_BORDERAXESPAD,
         )
 
         filename_tag = LASER_MODE_CONFIG[args.mode]["filename_tag"]
         outname = f"{args.model}{filename_tag}_throughput_legend.pdf"
         output_path = os.path.join(args.outdir, outname)
         sns.despine(fig)
-        plt.savefig(output_path, dpi=300, bbox_inches="tight", pad_inches=0.02)
+        plt.savefig(
+            output_path,
+            dpi=300,
+            bbox_inches="tight",
+            pad_inches=0.02,
+        )
         plt.close(fig)
 
         print(f"Saved legend: {output_path}")

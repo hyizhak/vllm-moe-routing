@@ -6,52 +6,24 @@ from typing import Iterable, Optional, List, Dict, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 import seaborn as sns
-from matplotlib import font_manager as fm
+
+from utils.laser_common import infer_step_records
+from utils.plot_style import (
+    MEDIUM_RCPARAMS,
+    PLOT_FIGSIZE,
+    set_plot_style,
+)
 
 LOG_DIR = "balancing_log"
 PLOT_DIR = "plots"
 
 
 def _set_plot_style():
-    sns.set_theme(style="whitegrid", context="paper", font_scale=1.1)
-
-    fm.fontManager.addfont("utils/times-new-roman/times.ttf")
-    fm.fontManager.addfont("utils/times-new-roman/timesbd.ttf")
-    fm.fontManager.addfont("utils/times-new-roman/timesbi.ttf")
-    fm.fontManager.addfont("utils/times-new-roman/timesi.ttf")
-
-    plt.rcParams.update({
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-        "grid.alpha": 0.25,
-        "legend.frameon": False,
-        "pdf.fonttype": 42,
-        "ps.fonttype": 42,
-        "font.family": "Times New Roman",
-        "mathtext.fontset": "stix",
-        "xtick.labelsize": 20,
-        "ytick.labelsize": 20,
-        "axes.labelsize": 24,
-    })
+    set_plot_style(plt, sns=sns, rc_params=MEDIUM_RCPARAMS)
 
 
 def _infer_step_from_layer_reset(records: List[Dict]) -> List[Dict]:
-    if not records:
-        return []
-    step_counter = 0
-    prev_layer = float("inf")
-    out = []
-    for r in records:
-        layer = r.get("layer", None)
-        if layer is None:
-            continue
-        if layer < prev_layer:
-            step_counter += 1
-        r = dict(r)
-        r["step"] = step_counter
-        out.append(r)
-        prev_layer = layer
-    return out
+    return infer_step_records(records)
 
 
 def _load_records(path: str,
@@ -168,14 +140,19 @@ def _accumulate_stats(records: Iterable[Dict]):
 
 
 def _plot_inclusion_hist(freq: np.ndarray, out_path: str, title: Optional[str]):
-    plt.figure(figsize=(8, 5))
+    plt.figure(figsize=PLOT_FIGSIZE)
     sns.histplot(freq, bins=30, color="#2E86AB", edgecolor="white")
     plt.xlabel("Expert inclusion frequency")
     plt.ylabel("Count of experts")
     if title:
         plt.title(title)
     plt.tight_layout()
-    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.02)
+    plt.savefig(
+        out_path,
+        dpi=300,
+        bbox_inches="tight",
+        pad_inches=0.02,
+    )
     plt.close()
 
 
@@ -197,7 +174,7 @@ def _plot_pair_heatmap(counts: np.ndarray, num_experts: int, out_path: str,
         if vmax <= vmin:
             vmax = vmin + 1.0
 
-    plt.figure(figsize=(8, 7))
+    plt.figure(figsize=PLOT_FIGSIZE)
     ax = sns.heatmap(
         display,
         cmap="viridis",
@@ -218,7 +195,12 @@ def _plot_pair_heatmap(counts: np.ndarray, num_experts: int, out_path: str,
     if title:
         ax.set_title(title)
     plt.tight_layout()
-    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.02)
+    plt.savefig(
+        out_path,
+        dpi=300,
+        bbox_inches="tight",
+        pad_inches=0.02,
+    )
     plt.close()
 
 

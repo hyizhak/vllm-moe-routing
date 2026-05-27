@@ -3,7 +3,6 @@ import json
 import os
 import multiprocessing
 import time
-from copy import deepcopy
 from queue import Empty
 from typing import Any
 
@@ -11,92 +10,18 @@ from vllm import LLM, SamplingParams
 from vllm.utils.network_utils import get_open_port
 from datasets import load_dataset
 from utils.dataset_utils import format_gsm8k_prompt, format_mcq_prompt, format_humaneval_prompt, maybe_oversample_requests
+from utils.laser_common import (
+    DATASET_SPECS,
+    MODEL_ROUTING_CONFIGS as MODEL_CONFIGS,
+    build_generation_laser_config as build_laser_config,
+    dataset_choices,
+    select_model_config,
+)
 
 # ================= Global Configuration =================
 
 MAX_NUM_PROMPTS = 1000
 TENSOR_PARALLEL_SIZE = 1
-
-MODEL_CONFIGS = {
-    "mixtral": {
-        "model_path": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
-        "laser_stage_params": {
-            "early":  {"epsilon_high": 1, "t_fix": 0.4},
-            "middle": {"epsilon_high": 1, "t_fix": 0.4},
-            "final":  {"epsilon_high": 1, "t_fix": 0.4},
-        },
-        "laser_common_params": {
-            "max_candidates": 6,
-            "noise_multiplier": 0.0,
-            "chunk_size": 32,
-        },
-        "candidate_m_values": [3, 4, 5],
-    },
-    "deepseek": {
-        "model_path": "deepseek-ai/DeepSeek-V2-Lite-Chat",
-        "laser_stage_params": {
-            "early":  {"epsilon_high": 1, "t_fix": 0.4},
-            "middle": {"epsilon_high": 1, "t_fix": 0.4},
-            "final":  {"epsilon_high": 1, "t_fix": 0.4},
-        },
-        "laser_common_params": {
-            "max_candidates": 24,
-            "noise_multiplier": 0.0,
-            "chunk_size": 32,
-        },
-        "candidate_m_values": [9, 12, 15],
-    },
-    "qwen": {
-        "model_path": "Qwen/Qwen3-30B-A3B-Instruct-2507",
-        "laser_stage_params": {
-            "early":  {"epsilon_high": 1, "t_fix": 0.4},
-            "middle": {"epsilon_high": 1, "t_fix": 0.4},
-            "final":  {"epsilon_high": 1, "t_fix": 0.4},
-        },
-        "laser_common_params": {
-            "max_candidates": 16,
-            "noise_multiplier": 0.0,
-            "chunk_size": 32,
-        },
-        "candidate_m_values": [9, 10, 11, 12, 13, 14],
-    },
-}
-
-# ================= Dataset Registry =================
-# dataset_key -> (hf_name, hf_config, hf_split, kind)
-# kind: "gsm8k" or "mcq"
-DATASET_SPECS: dict[str, dict[str, str]] = {
-    "gsm8k": {
-        "name": "openai/gsm8k",
-        "config": "main",
-        "split": "test",
-        "kind": "gsm8k",
-    },
-    "arc_easy": {
-        "name": "allenai/ai2_arc",
-        "config": "ARC-Easy",
-        "split": "test",
-        "kind": "mcq",
-    },
-    "arc_challenge": {
-        "name": "allenai/ai2_arc",
-        "config": "ARC-Challenge",
-        "split": "test",
-        "kind": "mcq",
-    },
-    "mmlu": {
-        "name": "cais/mmlu",
-        "config": "all",
-        "split": "test",
-        "kind": "mcq",
-    },
-    "humaneval": {
-        "name": "openai/openai_humaneval",
-        "config": None,
-        "split": "test",
-        "kind": "code",
-    }
-}
 
 # ================= Prompt Formatting Helpers =================
 
@@ -187,54 +112,6 @@ def load_prompts(dataset_key: str, limit: int | None = None) -> list[str]:
 
 
 # ================= Core Experiment Logic =================
-
-def build_laser_config(model_cfg: dict,
-                       m_choices: int,
-                       pure_topk: bool = False,
-                       enable_comm: bool = False,
-                       comm_cost_only: bool = False,
-                       locality_bias: float = 5.0) -> dict:
-    stage_params = deepcopy(model_cfg["laser_stage_params"])
-    common_params = model_cfg["laser_common_params"]
-
-    if pure_topk:
-        for phase in stage_params:
-            stage_params[phase]["epsilon_high"] = 0.0
-
-    config = {
-        "early": stage_params["early"],
-        "middle": stage_params["middle"],
-        "final": stage_params["final"],
-        "max_candidates": common_params["max_candidates"],
-        "m_choices": m_choices,
-        "noise_multiplier": common_params["noise_multiplier"],
-        "chunk_size": common_params["chunk_size"],
-    }
-
-    if enable_comm or comm_cost_only:
-        config.update({
-            "enable_locality": True,
-            "locality_bias": locality_bias,
-            "comm_cost_only": comm_cost_only,
-        })
-
-    return config
-
-
-def select_model_cfg(model_name: str, dataset_key: str) -> dict:
-    """
-    Resolve MODEL_CONFIGS entry.
-    Note: arc_easy / arc_challenge both map to "arc".
-    """
-    cfg = MODEL_CONFIGS[model_name]
-
-    if "model_path" in cfg:
-        return cfg
-
-    if dataset_key.startswith("arc_"):
-        return cfg["arc"]
-    return cfg[dataset_key]
-
 
 def split_prompts_for_dp_rank(prompts: list[str],
                               dp_rank: int,
@@ -515,7 +392,7 @@ def parse_args() -> argparse.Namespace:
         "--dataset",
         type=str,
         required=True,
-        choices=list(DATASET_SPECS.keys()) + ["all"],
+        choices=dataset_choices(include_all=True),
         help="Which dataset to run: gsm8k, arc_easy, arc_challenge, mmlu, humaneval.",
     )
     parser.add_argument(
@@ -600,7 +477,7 @@ def main() -> None:
         if dataset_key not in DATASET_SPECS:
             raise ValueError(f"Unknown dataset '{dataset_key}'. Available: {list(DATASET_SPECS.keys())}")
 
-        model_cfg = select_model_cfg(model_name, dataset_key)
+        model_cfg = select_model_config(model_name, dataset_key)
         m_candidates = model_cfg["candidate_m_values"]
 
         # 1) Sweep LASER configurations

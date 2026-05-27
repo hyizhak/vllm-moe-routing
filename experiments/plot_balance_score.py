@@ -5,10 +5,41 @@ import os
 import matplotlib.pyplot as plt
 import pandas as pd
 import seaborn as sns
-from matplotlib import rcParams
-from matplotlib import font_manager as fm
 import itertools
 import numpy as np
+
+from utils.laser_common import (
+    DATASET_CHOICES,
+    PLOT_MODEL_CONFIGS as MODEL_CONFIGS,
+    infer_step_records,
+    load_score_from_json as _load_score_from_json,
+    score_json_path_for_setting as common_score_json_path_for_setting,
+)
+from utils.plot_style import (
+    BASELINE_COLOR,
+    IAGG_LINEWIDTH,
+    IAGG_MARKERSIZE,
+    LARGE_RCPARAMS,
+    LASER_COLOR,
+    LEGEND_BORDERAXESPAD,
+    LEGEND_COLUMNSPACING,
+    LEGEND_HANDLELENGTH,
+    LEGEND_HANDLETEXTPAD,
+    LEGEND_LINEWIDTH,
+    LEGEND_MARKERSIZE,
+    LEGEND_PLOT_FIGSIZE,
+    LOADONLY_COLOR,
+    MARKER_EDGECOLOR,
+    MARKER_EDGEWIDTH,
+    MV_LINESTYLES,
+    MV_LINEWIDTH,
+    MV_MARKERS,
+    MV_MARKERSIZE,
+    PLOT_FIGSIZE,
+    SCORE_LINEWIDTH,
+    SCORE_MARKERSIZE,
+    set_plot_style,
+)
 
 # ================= Configuration =================
 
@@ -17,79 +48,14 @@ PLOT_DIR = "plots"
 
 SCORE_DIR = "../lm-eval/"
 
-DATASET_CHOICES = ["gsm8k", "arc_easy", "arc_challenge", "mmlu", "humaneval"]
-
-MODEL_CONFIGS = {
-    "mixtral": {"values": [3, 4, 5], "num_layers": 32, "warmup_steps": 5, "I_max": 1.7},
-    "deepseek": {"values": [9, 12, 15], "num_layers": 27, "warmup_steps": 5, "I_max": 12},
-    "qwen": {"values": [9, 10, 11, 12, 13, 14], "num_layers": 48, "warmup_steps": 5, "I_max": 12.2},
-}
-
-SCORE_METRIC_KEY = {
-    "gsm8k": "exact_match,flexible-extract",
-    "arc_easy": "acc_norm,none",
-    "arc_challenge": "acc_norm,none",
-    "mmlu": "acc,none",
-    "humaneval_instruct": "pass@1,create_test"
-}
-
-# ====== Style constants ======
-BASELINE_COLOR = "navy"
-LASER_COLOR = "orangered"
-LOADONLY_COLOR = "#00A99D"
-
-# ====================================================
-
-
 def _set_plot_style():
-    """
-    - seaborn whitegrid, paper context
-    - Times New Roman (via explicit TTF addfont)
-    - no top/right spines
-    - light grid
-    - vector-friendly font embedding for PDF/PS
-    """
-    sns.set_theme(style="whitegrid", context="paper", font_scale=1.1)
-
-    fm.fontManager.addfont("utils/times-new-roman/times.ttf")
-    fm.fontManager.addfont("utils/times-new-roman/timesbd.ttf")
-    fm.fontManager.addfont("utils/times-new-roman/timesbi.ttf")
-    fm.fontManager.addfont("utils/times-new-roman/timesi.ttf")
-
-    plt.rcParams.update({
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-        "grid.alpha": 0.25,
-        "legend.frameon": False,
-        "pdf.fonttype": 42,
-        "ps.fonttype": 42,
-        "font.family": "Times New Roman",
-        "mathtext.fontset": "stix",
-        "xtick.labelsize": 32,
-        "ytick.labelsize": 32,
-        "axes.labelsize": 36,
-    })
-
+    set_plot_style(plt, sns=sns, rc_params=LARGE_RCPARAMS)
 
 
 def _infer_step_from_layer_reset(records: list[dict]) -> pd.DataFrame | None:
     """Shared helper: add 'step' by detecting layer index wrap-around."""
-    if not records:
-        return None
-    step_counter = 0
-    prev_layer = float("inf")
-    out = []
-    for r in records:
-        layer = r.get("layer", None)
-        if layer is None:
-            continue
-        if layer < prev_layer:
-            step_counter += 1
-        r = dict(r)
-        r["step"] = step_counter
-        out.append(r)
-        prev_layer = layer
-    return pd.DataFrame(out) if out else None
+    records = infer_step_records(records)
+    return pd.DataFrame(records) if records else None
 
 
 def load_single_log(model: str, dataset_key: str, c_val: int, m_value: int, warmup_steps: int):
@@ -164,48 +130,10 @@ def load_topk_log(model: str, dataset_key: str, warmup_steps: int):
     return df_clean
 
 
-def _load_score_from_json(path: str, dataset_key: str) -> float | None:
-    if dataset_key.startswith("humaneval"):
-        dataset_key = "humaneval_instruct"
-        
-    if not os.path.exists(path):
-        return None
-
-    try:
-        with open(path, "r") as f:
-            obj = json.load(f)
-    except Exception:
-        return None
-
-    metric = SCORE_METRIC_KEY.get(dataset_key)
-    if metric is None:
-        return None
-
-    try:
-        node = obj[dataset_key] if dataset_key in obj else obj
-        val = node["results"][dataset_key][metric]
-        if isinstance(val, dict) and "value" in val:
-            val = val["value"]
-        return float(val)
-    except Exception:
-        return None
-
-
 def score_json_path_for_setting(model: str, dataset_key: str, c_value: int, m_value: int | None) -> str:
-    if m_value is None:
-        sub_dir = f"{model}-results"
-    elif dataset_key.startswith("arc_"):
-        sub_dir = f"{model}-laser-{c_value}-{m_value}-arc-results"
-    elif dataset_key.startswith("humaneval"):
-        sub_dir = f"{model}-laser-{c_value}-{m_value}-humaneval-results"
-    else:
-        sub_dir = f"{model}-laser-{c_value}-{m_value}-gsm8k-results"
-
-    path = os.path.join(SCORE_DIR, sub_dir, "results_all_tasks.json")
-    if os.path.exists(path):
-        return path
-
-    return os.path.join(SCORE_DIR, "results", sub_dir, "results_all_tasks.json")
+    return common_score_json_path_for_setting(
+        model, dataset_key, c_value, m_value, score_dir=SCORE_DIR
+    )
 
 
 # ---------------- Data Collection Helpers ----------------
@@ -278,11 +206,11 @@ def save_mv_plot(model: str, dataset_key: str, c_value: int):
 
     _set_plot_style()
 
-    fig, ax = plt.subplots(1, 1, figsize=(6, 6), layout="tight")
+    fig, ax = plt.subplots(1, 1, figsize=PLOT_FIGSIZE, layout="tight")
 
     colors = plt.cm.tab10(np.linspace(0, 1, 10))
-    markers = itertools.cycle(["s", "^", "v", "D", "P", "X"])
-    linestyles = itertools.cycle(["--", "-.", ":"])
+    markers = itertools.cycle(MV_MARKERS)
+    linestyles = itertools.cycle(MV_LINESTYLES)
 
     df_topk = load_topk_log(model, dataset_key, warmup_steps)
     if df_topk is not None and "mv" in df_topk.columns:
@@ -292,10 +220,10 @@ def save_mv_plot(model: str, dataset_key: str, c_value: int):
             layer_mv_topk.values,
             c=BASELINE_COLOR,
             marker="o",
-            markersize=5.5,
-            linewidth=1.3,
-            markeredgewidth=0.8,
-            markeredgecolor="gray",
+            markersize=MV_MARKERSIZE,
+            linewidth=MV_LINEWIDTH,
+            markeredgewidth=MARKER_EDGEWIDTH,
+            markeredgecolor=MARKER_EDGECOLOR,
             label="Top-k baseline",
             zorder=10,
         )
@@ -312,10 +240,10 @@ def save_mv_plot(model: str, dataset_key: str, c_value: int):
             marker=next(markers),
             linestyle=next(linestyles),
             color=colors[i % len(colors)],
-            linewidth=1.3,
-            markersize=5.5,
-            markeredgewidth=0.8,
-            markeredgecolor="gray",
+            linewidth=MV_LINEWIDTH,
+            markersize=MV_MARKERSIZE,
+            markeredgewidth=MARKER_EDGEWIDTH,
+            markeredgecolor=MARKER_EDGECOLOR,
             alpha=0.9,
             label=f"LASER (c={c_value}, m={m})",
         )
@@ -327,7 +255,12 @@ def save_mv_plot(model: str, dataset_key: str, c_value: int):
     plt.tight_layout()
     out_path = os.path.join(PLOT_DIR, f"{model}_{dataset_key}_mv.pdf")
     sns.despine(fig)
-    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.0)
+    plt.savefig(
+        out_path,
+        dpi=300,
+        bbox_inches="tight",
+        pad_inches=0.0,
+    )
     plt.close(fig)
     print(f"Saved MV plot: {out_path}")
 
@@ -341,7 +274,8 @@ def save_mv_legend_only(model: str, c_value: int):
     cfg = MODEL_CONFIGS[model]
     values = cfg["values"]
 
-    fig = plt.figure(figsize=(10.5, 1.0))
+    ncol = 1 + len(values)
+    fig = plt.figure(figsize=(1.9 * ncol, LEGEND_PLOT_FIGSIZE[1]))
     ax = fig.add_subplot(111)
 
     handles = []
@@ -354,10 +288,10 @@ def save_mv_legend_only(model: str, c_value: int):
         marker="o",
         linestyle="-",
         color=BASELINE_COLOR,
-        linewidth=2.5,
-        markersize=10,
-        markeredgewidth=0.8,
-        markeredgecolor="gray",
+        linewidth=LEGEND_LINEWIDTH,
+        markersize=LEGEND_MARKERSIZE,
+        markeredgewidth=MARKER_EDGEWIDTH,
+        markeredgecolor=MARKER_EDGECOLOR,
         label="Top-k baseline",
     )
     handles.append(h_base)
@@ -365,8 +299,8 @@ def save_mv_legend_only(model: str, c_value: int):
 
     # LASER handles (match MV LASER style)
     colors = plt.cm.tab10(np.linspace(0, 1, 10))
-    markers = itertools.cycle(["s", "^", "v", "D", "P", "X"])
-    linestyles = itertools.cycle(["--", "-.", ":"])
+    markers = itertools.cycle(MV_MARKERS)
+    linestyles = itertools.cycle(MV_LINESTYLES)
 
     for i, m in enumerate(values):
         h, = ax.plot(
@@ -375,14 +309,14 @@ def save_mv_legend_only(model: str, c_value: int):
             marker=next(markers),
             linestyle=next(linestyles),
             color=colors[i % len(colors)],
-            linewidth=2.5,
-            markersize=10,
-            markeredgewidth=0.8,
-            markeredgecolor="gray",
-            label=f"LASER (c={c_value}, d={m})",
+            linewidth=LEGEND_LINEWIDTH,
+            markersize=LEGEND_MARKERSIZE,
+            markeredgewidth=MARKER_EDGEWIDTH,
+            markeredgecolor=MARKER_EDGECOLOR,
+            label=f"LASER load (d={m})",
         )
         handles.append(h)
-        labels.append(f"LASER (c={c_value}, d={m})")
+        labels.append(f"LASER load (d={m})")
 
     ax.axis("off")
 
@@ -390,17 +324,22 @@ def save_mv_legend_only(model: str, c_value: int):
         handles,
         labels,
         loc="center",
-        ncol=len(handles),
+        ncol=ncol,
         frameon=False,
-        columnspacing=1.2,
-        handlelength=2.0,
-        handletextpad=0.5,
-        borderaxespad=0.0,
+        columnspacing=LEGEND_COLUMNSPACING,
+        handlelength=LEGEND_HANDLELENGTH,
+        handletextpad=LEGEND_HANDLETEXTPAD,
+        borderaxespad=LEGEND_BORDERAXESPAD,
     )
 
     out_path = os.path.join(PLOT_DIR, f"{model}_mv_legend.pdf")
     sns.despine(fig)
-    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.)
+    plt.savefig(
+        out_path,
+        dpi=300,
+        bbox_inches="tight",
+        pad_inches=0.0,
+    )
     plt.close(fig)
     print(f"Saved MV legend-only plot: {out_path}")
 
@@ -416,12 +355,12 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
 
     _set_plot_style()
     # 6x6 Square
-    fig, ax = plt.subplots(1, 1, figsize=(6, 6), layout="tight")
+    fig, ax = plt.subplots(1, 1, figsize=PLOT_FIGSIZE, layout="tight")
 
     ax.axhline(
         1.0,
         linestyle=":",
-        linewidth=2.5,
+        linewidth=IAGG_LINEWIDTH,
         color=LOADONLY_COLOR,
         label="Load-only (I=1)",
     )
@@ -435,10 +374,10 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
             x_pos, van_p50,
             c=BASELINE_COLOR,
             marker="o",
-            markersize=10,
-            linewidth=2.5,
-            markeredgewidth=0.8,
-            markeredgecolor="gray",
+            markersize=IAGG_MARKERSIZE,
+            linewidth=IAGG_LINEWIDTH,
+            markeredgewidth=MARKER_EDGEWIDTH,
+            markeredgecolor=MARKER_EDGECOLOR,
             label="Vanilla P50",
         )
     if van_p95 is not None:
@@ -446,11 +385,11 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
             x_pos, van_p95,
             c=BASELINE_COLOR,
             marker="D",
-            markersize=10,
-            linewidth=2.5,
+            markersize=IAGG_MARKERSIZE,
+            linewidth=IAGG_LINEWIDTH,
             linestyle="--",
-            markeredgewidth=0.8,
-            markeredgecolor="gray",
+            markeredgewidth=MARKER_EDGEWIDTH,
+            markeredgecolor=MARKER_EDGECOLOR,
             label="Vanilla P95",
         )
 
@@ -462,17 +401,18 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
         ax.plot(
             x_pos, las_p50,
             c=LASER_COLOR, marker="o",
-            markersize=10, linewidth=2.5,
-            markeredgewidth=0.8, markeredgecolor="gray",
-            label="LASER P50",
+            markersize=IAGG_MARKERSIZE, linewidth=IAGG_LINEWIDTH,
+            markeredgewidth=MARKER_EDGEWIDTH, markeredgecolor=MARKER_EDGECOLOR,
+            label="LASER load P50",
         )
     if las_p95 is not None:
         ax.plot(
             x_pos, las_p95,
             c=LASER_COLOR, marker="D",
-            markersize=10, linewidth=2.5, linestyle="--",
-            markeredgewidth=0.8, markeredgecolor="gray",
-            label="LASER P95",
+            markersize=IAGG_MARKERSIZE, linewidth=IAGG_LINEWIDTH,
+            linestyle="--",
+            markeredgewidth=MARKER_EDGEWIDTH, markeredgecolor=MARKER_EDGECOLOR,
+            label="LASER load P95",
         )
 
     # Italics for Iagg
@@ -500,7 +440,12 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
     plt.tight_layout()
     out_path = os.path.join(PLOT_DIR, f"{model}_{dataset_key}_iagg.pdf")
     sns.despine(fig)
-    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.0)
+    plt.savefig(
+        out_path,
+        dpi=300,
+        bbox_inches="tight",
+        pad_inches=0.0,
+    )
     plt.close(fig)
     print(f"Saved Iagg plot: {out_path}")
 
@@ -514,7 +459,7 @@ def save_score_plot(model: str, dataset_key: str, c_value: int):
 
     _set_plot_style()
     # 6x6 Square
-    fig, ax = plt.subplots(1, 1, figsize=(6, 6), layout="tight")
+    fig, ax = plt.subplots(1, 1, figsize=PLOT_FIGSIZE, layout="tight")
 
     # Vanilla Score
     van_score = _values_for_vanilla_across_ticks(topk["score"], n_m)
@@ -523,10 +468,10 @@ def save_score_plot(model: str, dataset_key: str, c_value: int):
             x_pos, van_score,
             c=BASELINE_COLOR,
             marker="o",
-            markersize=6.5,
-            linewidth=1.5,
-            markeredgewidth=0.8,
-            markeredgecolor="gray",
+            markersize=SCORE_MARKERSIZE,
+            linewidth=SCORE_LINEWIDTH,
+            markeredgewidth=MARKER_EDGEWIDTH,
+            markeredgecolor=MARKER_EDGECOLOR,
             label="Vanilla",
         )
 
@@ -536,9 +481,10 @@ def save_score_plot(model: str, dataset_key: str, c_value: int):
         ax.plot(
             x_pos, las_score,
             c=LASER_COLOR, marker="o",
-            markersize=6.5, linewidth=1.5,
-            markeredgecolor="gray", markeredgewidth=0.8,
-            label="LASER",
+            markersize=SCORE_MARKERSIZE, linewidth=SCORE_LINEWIDTH,
+            markeredgecolor=MARKER_EDGECOLOR,
+            markeredgewidth=MARKER_EDGEWIDTH,
+            label="LASER load",
         )
 
     ax.set_ylabel("Score")
@@ -553,7 +499,12 @@ def save_score_plot(model: str, dataset_key: str, c_value: int):
     plt.tight_layout()
     out_path = os.path.join(PLOT_DIR, f"{model}_{dataset_key}_score.pdf")
     sns.despine(fig)
-    plt.savefig(out_path, dpi=300, bbox_inches='tight', pad_inches=0.)
+    plt.savefig(
+        out_path,
+        dpi=300,
+        bbox_inches="tight",
+        pad_inches=0.0,
+    )
     plt.close(fig)
     print(f"Saved Score plot: {out_path}")
 
@@ -565,7 +516,8 @@ def save_global_legend_only():
     """
     _set_plot_style()
 
-    fig, ax = plt.subplots(1, 1, figsize=(10.5, 1.0))
+    ncol = 7
+    fig, ax = plt.subplots(1, 1, figsize=(1.9 * ncol, LEGEND_PLOT_FIGSIZE[1]))
     ax.axis("off")
 
     handles = []
@@ -575,7 +527,7 @@ def save_global_legend_only():
     h_loadonly, = ax.plot(
         [], [],
         linestyle=":",
-        linewidth=2.5,
+        linewidth=IAGG_LINEWIDTH,
         color=LOADONLY_COLOR,
         label="Load-only (I=1)",
     )
@@ -585,8 +537,8 @@ def save_global_legend_only():
     h_van_p50, = ax.plot(
         [], [],
         c=BASELINE_COLOR, marker="o",
-        markersize=10, linewidth=2.5,
-        markeredgewidth=0.8, markeredgecolor="gray",
+        markersize=IAGG_MARKERSIZE, linewidth=IAGG_LINEWIDTH,
+        markeredgewidth=MARKER_EDGEWIDTH, markeredgecolor=MARKER_EDGECOLOR,
         label="Vanilla P50",
     )
     handles.append(h_van_p50)
@@ -595,8 +547,9 @@ def save_global_legend_only():
     h_van_p95, = ax.plot(
         [], [],
         c=BASELINE_COLOR, marker="D",
-        markersize=10, linewidth=2.5, linestyle="--",
-        markeredgewidth=0.8, markeredgecolor="gray",
+        markersize=IAGG_MARKERSIZE, linewidth=IAGG_LINEWIDTH,
+        linestyle="--",
+        markeredgewidth=MARKER_EDGEWIDTH, markeredgecolor=MARKER_EDGECOLOR,
         label="Vanilla P95",
     )
     handles.append(h_van_p95)
@@ -605,32 +558,33 @@ def save_global_legend_only():
     h_las_p50, = ax.plot(
         [], [],
         c=LASER_COLOR, marker="o",
-        markersize=10, linewidth=2.5,
-        markeredgewidth=0.8, markeredgecolor="gray",
-        label="LASER P50",
+        markersize=IAGG_MARKERSIZE, linewidth=IAGG_LINEWIDTH,
+        markeredgewidth=MARKER_EDGEWIDTH, markeredgecolor=MARKER_EDGECOLOR,
+        label="LASER load P50",
     )
     handles.append(h_las_p50)
-    labels.append("LASER P50")
+    labels.append("LASER load P50")
 
     h_las_p95, = ax.plot(
         [], [],
         c=LASER_COLOR, marker="D",
-        markersize=10, linewidth=2.5, linestyle="--",
-        markeredgewidth=0.8, markeredgecolor="gray",
-        label="LASER P95",
+        markersize=IAGG_MARKERSIZE, linewidth=IAGG_LINEWIDTH,
+        linestyle="--",
+        markeredgewidth=MARKER_EDGEWIDTH, markeredgecolor=MARKER_EDGECOLOR,
+        label="LASER load P95",
     )
     handles.append(h_las_p95)
-    labels.append("LASER P95")
+    labels.append("LASER load P95")
 
     # ---------- Score ----------
     h_score_van, = ax.plot(
         [], [],
         c=BASELINE_COLOR,
         marker="o",
-        markersize=6.5,
-        linewidth=1.5,
-        markeredgewidth=0.8,
-        markeredgecolor="gray",
+        markersize=SCORE_MARKERSIZE,
+        linewidth=SCORE_LINEWIDTH,
+        markeredgewidth=MARKER_EDGEWIDTH,
+        markeredgecolor=MARKER_EDGECOLOR,
         label="Score: Vanilla",
     )
     handles.append(h_score_van)
@@ -639,28 +593,34 @@ def save_global_legend_only():
     h_score_las, = ax.plot(
         [], [],
         c=LASER_COLOR, marker="o",
-        markersize=6.5, linewidth=1.5,
-        markeredgecolor="gray", markeredgewidth=0.8,
-        label="Score: LASER",
+        markersize=SCORE_MARKERSIZE, linewidth=SCORE_LINEWIDTH,
+        markeredgecolor=MARKER_EDGECOLOR,
+        markeredgewidth=MARKER_EDGEWIDTH,
+        label="Score: LASER load",
     )
     handles.append(h_score_las)
-    labels.append("Score: LASER")
+    labels.append("Score: LASER load")
 
     ax.legend(
         handles,
         labels,
         loc="center",
-        ncol=len(handles),
+        ncol=ncol,
         frameon=False,
-        columnspacing=1.2,
-        handlelength=2.0,
-        handletextpad=0.5,
-        borderaxespad=0.0,
+        columnspacing=LEGEND_COLUMNSPACING,
+        handlelength=LEGEND_HANDLELENGTH,
+        handletextpad=LEGEND_HANDLETEXTPAD,
+        borderaxespad=LEGEND_BORDERAXESPAD,
     )
 
     out_path = os.path.join(PLOT_DIR, "balance_legend_global.pdf")
     sns.despine(fig)
-    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.)
+    plt.savefig(
+        out_path,
+        dpi=300,
+        bbox_inches="tight",
+        pad_inches=0.0,
+    )
     plt.close(fig)
     print(f"Saved global legend-only plot: {out_path}")
 

@@ -9,42 +9,41 @@ import csv
 import json
 import subprocess
 import sys
+from math import ceil, floor
 from pathlib import Path
 
 import yaml
 
+EXPERIMENTS_DIR = Path(__file__).resolve().parents[1].joinpath("experiments")
+if str(EXPERIMENTS_DIR) not in sys.path:
+    sys.path.insert(0, str(EXPERIMENTS_DIR))
+
+from utils.laser_common import (
+    LASER_STAGE_KEYS,
+    SCORE_METRIC_KEY as DEFAULT_TASK_METRICS,
+    TASK_DISPLAY_LABELS,
+    TASK_DISPLAY_ORDER,
+    numeric_metric_value as _numeric_metric_value,
+    threshold_tag as _threshold_tag,
+)
+from utils.plot_style import (
+    IAGG_LINEWIDTH,
+    LEGEND_BORDERAXESPAD,
+    LEGEND_COLUMNSPACING,
+    LEGEND_HANDLELENGTH,
+    LEGEND_HANDLETEXTPAD,
+    LEGEND_MARKERSIZE,
+    LEGEND_PLOT_FIGSIZE,
+    MARKER_EDGECOLOR,
+    MARKER_EDGEWIDTH,
+    LARGE_RCPARAMS,
+    PLOT_FIGSIZE,
+    SCORE_LINEWIDTH,
+    set_plot_style,
+)
+
 
 DEFAULT_THRESHOLDS = [0, 0.1, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.7]
-LASER_STAGE_KEYS = ("early", "middle", "final")
-
-DEFAULT_TASK_METRICS = {
-    "gsm8k": "exact_match,flexible-extract",
-    "arc_easy": "acc_norm,none",
-    "arc_challenge": "acc_norm,none",
-    "mmlu": "acc,none",
-    "humaneval": "pass@1,create_test",
-    "humaneval_instruct": "pass@1,create_test",
-}
-
-TASK_DISPLAY_LABELS = {
-    "gsm8k": "GSM",
-    "mmlu": "MMLU",
-    "arc_easy": "ARC-Easy",
-    "arc_challenge": "ARC-Challenge",
-    "humaneval": "HumanEval",
-    "humaneval_instruct": "HumanEval",
-    "macro_average": "Macro Average",
-}
-
-TASK_DISPLAY_ORDER = {
-    "gsm8k": 0,
-    "mmlu": 1,
-    "arc_easy": 2,
-    "arc_challenge": 3,
-    "humaneval": 4,
-    "humaneval_instruct": 4,
-    "macro_average": 5,
-}
 
 
 def _script_dir() -> Path:
@@ -56,10 +55,6 @@ def _resolve_path(path: str | Path, base_dir: Path | None = None) -> Path:
     if path.is_absolute():
         return path
     return (base_dir or Path.cwd()).joinpath(path).resolve()
-
-
-def _threshold_tag(value: float) -> str:
-    return f"{value:g}".replace("-", "m").replace(".", "p")
 
 
 def _base_run_name(base_config: dict, base_config_path: Path) -> str:
@@ -251,15 +246,6 @@ def _task_display_sort_key(task_name: str) -> tuple[int, str]:
     return (TASK_DISPLAY_ORDER.get(task_name, len(TASK_DISPLAY_ORDER)), task_name)
 
 
-def _numeric_metric_value(value) -> float | None:
-    if isinstance(value, dict) and "value" in value:
-        value = value["value"]
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _extract_task_score(
     all_results: dict,
     task_name: str,
@@ -335,41 +321,7 @@ def _write_summary_csv(path: Path, rows: list[dict]) -> None:
 
 
 def _set_plot_style(plt):
-    try:
-        import seaborn as sns
-    except ImportError:
-        sns = None
-
-    if sns is not None:
-        sns.set_theme(style="whitegrid", context="paper", font_scale=1.1)
-
-    try:
-        from matplotlib import font_manager as fm
-
-        font_dir = _script_dir().parent.joinpath(
-            "experiments", "utils", "times-new-roman"
-        )
-        for font_name in ("times.ttf", "timesbd.ttf", "timesbi.ttf", "timesi.ttf"):
-            font_path = font_dir.joinpath(font_name)
-            if font_path.exists():
-                fm.fontManager.addfont(str(font_path))
-    except Exception as exc:
-        print(f"[warn] failed to register Times New Roman fonts: {exc}")
-
-    plt.rcParams.update({
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-        "grid.alpha": 0.25,
-        "legend.frameon": False,
-        "pdf.fonttype": 42,
-        "ps.fonttype": 42,
-        "font.family": "Times New Roman",
-        "mathtext.fontset": "stix",
-        "xtick.labelsize": 20,
-        "ytick.labelsize": 20,
-        "axes.labelsize": 24,
-    })
-    return sns
+    return set_plot_style(plt, rc_params=LARGE_RCPARAMS, warn=True)
 
 
 def _save_legend_only(path: Path, legend_specs: list[dict], plt, sns) -> None:
@@ -377,11 +329,8 @@ def _save_legend_only(path: Path, legend_specs: list[dict], plt, sns) -> None:
         return
 
     ncol = len(legend_specs) if len(legend_specs) <= 6 else 6
-    nrow = (len(legend_specs) + ncol - 1) // ncol
-    fig_width = max(5.5, 1.8 * ncol)
-    fig_height = max(0.9, 0.55 * nrow)
 
-    fig = plt.figure(figsize=(fig_width, fig_height))
+    fig = plt.figure(figsize=(1.9 * ncol, LEGEND_PLOT_FIGSIZE[1]))
     ax = fig.add_subplot(111)
 
     handles = []
@@ -394,9 +343,9 @@ def _save_legend_only(path: Path, legend_specs: list[dict], plt, sns) -> None:
             linestyle=spec["linestyle"],
             color=spec["color"],
             linewidth=spec["linewidth"],
-            markersize=7.5,
-            markeredgewidth=0.8,
-            markeredgecolor="gray",
+            markersize=LEGEND_MARKERSIZE,
+            markeredgewidth=MARKER_EDGEWIDTH,
+            markeredgecolor=MARKER_EDGECOLOR,
             label=spec["label"],
         )
         handles.append(handle)
@@ -409,10 +358,10 @@ def _save_legend_only(path: Path, legend_specs: list[dict], plt, sns) -> None:
         loc="center",
         ncol=ncol,
         frameon=False,
-        columnspacing=1.2,
-        handlelength=2.0,
-        handletextpad=0.5,
-        borderaxespad=0.0,
+        columnspacing=LEGEND_COLUMNSPACING,
+        handlelength=LEGEND_HANDLELENGTH,
+        handletextpad=LEGEND_HANDLETEXTPAD,
+        borderaxespad=LEGEND_BORDERAXESPAD,
     )
 
     if sns is not None:
@@ -442,13 +391,15 @@ def _plot_summary(path: Path, legend_path: Path, rows: list[dict]) -> None:
         print("[warn] no completed scores found; skipped plot generation.")
         return
 
-    fig, ax = plt.subplots(figsize=(7, 4.5))
+    x_values = sorted({point[0] for points in by_task.values() for point in points})
+
+    fig, ax = plt.subplots(figsize=PLOT_FIGSIZE)
     legend_specs = []
     for task_name in sorted(by_task, key=_task_display_sort_key):
         points = sorted(by_task[task_name])
         xs = [point[0] for point in points]
         ys = [point[1] for point in points]
-        linewidth = 2.4 if task_name == "macro_average" else 1.6
+        linewidth = IAGG_LINEWIDTH if task_name == "macro_average" else SCORE_LINEWIDTH
         marker = "o" if task_name == "macro_average" else "s"
         label = _task_display_label(task_name)
         line, = ax.plot(xs, ys, marker=marker, linewidth=linewidth, label=label)
@@ -462,6 +413,10 @@ def _plot_summary(path: Path, legend_path: Path, rows: list[dict]) -> None:
 
     ax.set_xlabel(r"$t_{\mathrm{fix}}$")
     ax.set_ylabel("Accuracy")
+    if x_values:
+        start = floor(x_values[0] * 10)
+        stop = ceil(x_values[-1] * 10)
+        ax.set_xticks([tick / 10 for tick in range(start, stop + 1, 2)])
     ax.set_ylim(0, 1)
     ax.grid(True, alpha=0.25)
     fig.tight_layout()

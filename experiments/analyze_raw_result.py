@@ -1,61 +1,22 @@
 import os
-import json
-import re
 import argparse
 import pandas as pd
 import matplotlib.pyplot as plt
+
+from utils.laser_common import (
+    ANALYZE_MODEL_VARIANTS as MODEL_VARIANTS,
+    load_benchmark_records_from_dir as load_records_from_dir,
+)
 
 
 # -----------------------------
 # Fixed experiment layout 
 # -----------------------------
-MODEL_VARIANTS = {
-    # baseline + laser-6-{3,4,5}
-    "mixtral": [
-        "topk",  
-        "laser-6-3",
-        "laser-6-4",
-        "laser-6-5",
-    ],
-    # baseline + laser-10-{7,8,9}
-    "deepseek": [
-        "",
-        "laser-10-7",
-        "laser-10-8",
-        "laser-10-9",
-    ],
-    # baseline + laser-16-{9..14}
-    "qwen": [
-        "",
-        "laser-16-9",
-        "laser-16-10",
-        "laser-16-11",
-        "laser-16-12",
-        # "laser-16-13",
-        # "laser-16-14",
-    ],
-}
 
 
 # -----------------------------
 # Helpers
 # -----------------------------
-def parse_filename(fname: str):
-    pattern = r"bench_io(\d+)x(\d+)_mc(\d+)_np(\d+)_ar(\d+)_([^.]+)\.json"
-    m = re.match(pattern, fname)
-    if not m:
-        return None
-    input_len, output_len, conc, nprompts, ar, dataset = m.groups()
-    return {
-        "input_len": int(input_len) if input_len != "0" else "dataset_defined",
-        "output_len": int(output_len) if output_len != "0" else "dataset_defined",
-        "concurrency": int(conc),
-        "num_prompts": int(nprompts),
-        "arrival_rate": int(ar),
-        "dataset": dataset,
-    }
-
-
 def build_dirs(model: str, p: str, results_root: str):
     """
     baseline: results/{model}-{p}-results
@@ -79,35 +40,6 @@ def build_dirs(model: str, p: str, results_root: str):
         output_dirs.append(o)
 
     return result_dirs, output_dirs
-
-
-def load_records_from_dir(result_dir: str):
-    records = []
-    for fname in os.listdir(result_dir):
-        if not fname.endswith(".json"):
-            continue
-        info = parse_filename(fname)
-        if not info:
-            continue
-
-        path = os.path.join(result_dir, fname)
-        with open(path, "r") as f:
-            data = json.load(f)
-
-        rec = {**info}
-
-        # Dynamically extract all fields in the JSON
-        for k, v in data.items():
-            new_key = k
-            if new_key.startswith("mean_"):
-                new_key = new_key[5:]  # remove 'mean_'
-            if new_key.endswith("_ms"):
-                new_key = new_key[:-3]  # remove '_ms'
-            rec[new_key] = v
-
-        records.append(rec)
-
-    return records
 
 
 def plot_grouped_subplots(df: pd.DataFrame, output_dir: str, label: str):

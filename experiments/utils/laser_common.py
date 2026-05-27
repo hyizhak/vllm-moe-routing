@@ -1,0 +1,448 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+
+
+LASER_STAGE_KEYS = ("early", "middle", "final")
+
+DATASET_CHOICES = ["gsm8k", "arc_easy", "arc_challenge", "mmlu", "humaneval"]
+
+DATASET_SPECS: dict[str, dict[str, Any]] = {
+    "gsm8k": {
+        "name": "openai/gsm8k",
+        "config": "main",
+        "split": "test",
+        "kind": "gsm8k",
+    },
+    "arc_easy": {
+        "name": "allenai/ai2_arc",
+        "config": "ARC-Easy",
+        "split": "test",
+        "kind": "mcq",
+    },
+    "arc_challenge": {
+        "name": "allenai/ai2_arc",
+        "config": "ARC-Challenge",
+        "split": "test",
+        "kind": "mcq",
+    },
+    "mmlu": {
+        "name": "cais/mmlu",
+        "config": "all",
+        "split": "test",
+        "kind": "mcq",
+    },
+    "humaneval": {
+        "name": "openai/openai_humaneval",
+        "config": None,
+        "split": "test",
+        "kind": "code",
+    },
+}
+
+BENCHMARK_DATASET_ALIASES = {
+    "gsm8k": ["hf", "openai/gsm8k"],
+    "humaneval": ["hf", "openai/openai_humaneval"],
+    "random": ["random", ""],
+}
+
+SCORE_METRIC_KEY = {
+    "gsm8k": "exact_match,flexible-extract",
+    "arc_easy": "acc_norm,none",
+    "arc_challenge": "acc_norm,none",
+    "mmlu": "acc,none",
+    "humaneval": "pass@1,create_test",
+    "humaneval_instruct": "pass@1,create_test",
+}
+
+TASK_DISPLAY_LABELS = {
+    "gsm8k": "GSM",
+    "mmlu": "MMLU",
+    "arc_easy": "ARC-Easy",
+    "arc_challenge": "ARC-Challenge",
+    "humaneval": "HumanEval",
+    "humaneval_instruct": "HumanEval",
+    "macro_average": "Macro Average",
+}
+
+TASK_DISPLAY_ORDER = {
+    "gsm8k": 0,
+    "mmlu": 1,
+    "arc_easy": 2,
+    "arc_challenge": 3,
+    "humaneval": 4,
+    "humaneval_instruct": 4,
+    "macro_average": 5,
+}
+
+MODEL_ROUTING_CONFIGS = {
+    "mixtral": {
+        "model_path": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
+        "laser_stage_params": {
+            "early": {"epsilon_high": 1, "t_fix": 0.4},
+            "middle": {"epsilon_high": 1, "t_fix": 0.4},
+            "final": {"epsilon_high": 1, "t_fix": 0.4},
+        },
+        "laser_common_params": {
+            "max_candidates": 6,
+            "noise_multiplier": 0.0,
+            "chunk_size": 32,
+        },
+        "candidate_m_values": [3, 4, 5],
+        "num_layers": 32,
+        "warmup_steps": 5,
+        "I_max": 1.7,
+    },
+    "deepseek": {
+        "model_path": "deepseek-ai/DeepSeek-V2-Lite-Chat",
+        "laser_stage_params": {
+            "early": {"epsilon_high": 1, "t_fix": 0.4},
+            "middle": {"epsilon_high": 1, "t_fix": 0.4},
+            "final": {"epsilon_high": 1, "t_fix": 0.4},
+        },
+        "laser_common_params": {
+            "max_candidates": 24,
+            "noise_multiplier": 0.0,
+            "chunk_size": 32,
+        },
+        "candidate_m_values": [9, 12, 15],
+        "num_layers": 27,
+        "warmup_steps": 5,
+        "I_max": 12,
+    },
+    "qwen": {
+        "model_path": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+        "laser_stage_params": {
+            "early": {"epsilon_high": 1, "t_fix": 0.4},
+            "middle": {"epsilon_high": 1, "t_fix": 0.4},
+            "final": {"epsilon_high": 1, "t_fix": 0.4},
+        },
+        "laser_common_params": {
+            "max_candidates": 16,
+            "noise_multiplier": 0.0,
+            "chunk_size": 32,
+        },
+        "candidate_m_values": [9, 10, 11, 12, 13, 14],
+        "num_layers": 48,
+        "warmup_steps": 5,
+        "I_max": 12.2,
+    },
+}
+
+PLOT_MODEL_CONFIGS = {
+    name: {
+        "values": list(cfg["candidate_m_values"]),
+        "num_layers": cfg["num_layers"],
+        "warmup_steps": cfg["warmup_steps"],
+        "I_max": cfg["I_max"],
+    }
+    for name, cfg in MODEL_ROUTING_CONFIGS.items()
+}
+
+MODEL_NUM_LAYERS = {
+    name: cfg["num_layers"] for name, cfg in MODEL_ROUTING_CONFIGS.items()
+}
+
+# Preserve the older throughput/analyze layouts; deepseek differs from the
+# routing sweep defaults in existing result folders.
+THROUGHPUT_MODEL_LASER_CM = {
+    "mixtral": {"c": 6, "m_list": [3, 4, 5]},
+    "deepseek": {"c": 10, "m_list": [7, 8, 9]},
+    "qwen": {"c": 16, "m_list": [9, 10, 11, 12, 13, 14]},
+}
+
+ANALYZE_MODEL_VARIANTS = {
+    "mixtral": [
+        "topk",
+        "laser-6-3",
+        "laser-6-4",
+        "laser-6-5",
+    ],
+    "deepseek": [
+        "",
+        "laser-10-7",
+        "laser-10-8",
+        "laser-10-9",
+    ],
+    "qwen": [
+        "",
+        "laser-16-9",
+        "laser-16-10",
+        "laser-16-11",
+        "laser-16-12",
+    ],
+}
+
+LASER_MODE_CONFIG = {
+    "laser": {
+        "folder_prefix": "laser",
+        "label_prefix": "LASER load",
+        "filename_tag": "",
+    },
+    "comm": {
+        "folder_prefix": "laser-comm",
+        "label_prefix": "LASER comm",
+        "filename_tag": "_comm",
+    },
+    "comm-only": {
+        "folder_prefix": "laser-comm-only",
+        "label_prefix": "LASER comm",
+        "filename_tag": "_comm_only",
+    },
+}
+
+
+def dataset_choices(include_all: bool = False) -> list[str]:
+    choices = list(DATASET_CHOICES)
+    if include_all:
+        choices.append("all")
+    return choices
+
+
+def select_model_config(model_name: str, dataset_key: str) -> dict[str, Any]:
+    cfg = MODEL_ROUTING_CONFIGS[model_name]
+    if "model_path" in cfg:
+        return cfg
+    if dataset_key.startswith("arc_"):
+        return cfg["arc"]
+    return cfg[dataset_key]
+
+
+def routing_model_defaults(model_name: str) -> dict[str, Any] | None:
+    return MODEL_ROUTING_CONFIGS.get(model_name)
+
+
+def max_candidates_for_model(model_name: str) -> int:
+    return MODEL_ROUTING_CONFIGS[model_name]["laser_common_params"]["max_candidates"]
+
+
+def m_values_for_model(model_name: str) -> list[int]:
+    return list(MODEL_ROUTING_CONFIGS[model_name]["candidate_m_values"])
+
+
+def build_generation_laser_config(
+    model_cfg: dict[str, Any],
+    m_choices: int,
+    pure_topk: bool = False,
+    enable_comm: bool = False,
+    comm_cost_only: bool = False,
+    locality_bias: float = 5.0,
+) -> dict[str, Any]:
+    stage_params = deepcopy(model_cfg["laser_stage_params"])
+    common_params = model_cfg["laser_common_params"]
+
+    if pure_topk:
+        for phase in stage_params:
+            stage_params[phase]["epsilon_high"] = 0.0
+
+    config = {
+        "early": stage_params["early"],
+        "middle": stage_params["middle"],
+        "final": stage_params["final"],
+        "max_candidates": common_params["max_candidates"],
+        "m_choices": m_choices,
+        "noise_multiplier": common_params["noise_multiplier"],
+        "chunk_size": common_params["chunk_size"],
+    }
+
+    if enable_comm or comm_cost_only:
+        config.update({
+            "enable_locality": True,
+            "locality_bias": locality_bias,
+            "comm_cost_only": comm_cost_only,
+        })
+
+    return config
+
+
+def build_server_laser_config(
+    max_candidates: int,
+    m_choices: int,
+    epsilon_high: float = 1.0,
+    t_fix: float = 0.4,
+    mode: str = "comm-only",
+    locality_bias: float = 5.0,
+) -> dict[str, Any]:
+    laser_config: dict[str, Any] = {
+        stage: {"epsilon_high": epsilon_high, "t_fix": t_fix}
+        for stage in LASER_STAGE_KEYS
+    }
+    laser_config.update({
+        "max_candidates": max_candidates,
+        "m_choices": m_choices,
+    })
+
+    if mode in {"comm", "comm-only"}:
+        laser_config["enable_locality"] = True
+        laser_config["locality_bias"] = locality_bias
+    if mode == "comm-only":
+        laser_config["comm_cost_only"] = True
+
+    return laser_config
+
+
+def resolve_benchmark_dataset(dataset: str, dataset_path: str | None = None) -> list[str]:
+    if dataset in BENCHMARK_DATASET_ALIASES and dataset_path is None:
+        return BENCHMARK_DATASET_ALIASES[dataset]
+    if dataset == "hf":
+        if not dataset_path:
+            raise ValueError("--dataset-path is required when --dataset hf")
+        return ["hf", dataset_path]
+    if "/" in dataset and dataset_path is None:
+        return ["hf", dataset]
+    if dataset in {"sharegpt", "burstgpt", "sonnet"}:
+        if not dataset_path:
+            raise ValueError(f"--dataset-path is required when --dataset {dataset}")
+        return [dataset, dataset_path]
+    return [dataset, dataset_path or ""]
+
+
+def sanitize_tag(text: str) -> str:
+    cleaned = []
+    for ch in text:
+        if ch.isalnum() or ch in ("-", "_"):
+            cleaned.append(ch.lower())
+        elif ch in ("/", "\\", " ", "."):
+            cleaned.append("-")
+    tag = "".join(cleaned).strip("-")
+    while "--" in tag:
+        tag = tag.replace("--", "-")
+    return tag or "model"
+
+
+def threshold_tag(value: float) -> str:
+    return f"{value:g}".replace("-", "m").replace(".", "p")
+
+
+def normalize_task_key(dataset_key: str) -> str:
+    if dataset_key == "humaneval" or dataset_key.startswith("humaneval"):
+        return "humaneval_instruct"
+    return dataset_key
+
+
+def numeric_metric_value(value: Any) -> float | None:
+    if isinstance(value, dict) and "value" in value:
+        value = value["value"]
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def load_score_from_json(path: str | os.PathLike[str], dataset_key: str) -> float | None:
+    dataset_key = normalize_task_key(dataset_key)
+    if not os.path.exists(path):
+        return None
+
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+    except Exception:
+        return None
+
+    metric = SCORE_METRIC_KEY.get(dataset_key)
+    if metric is None:
+        return None
+
+    try:
+        node = obj[dataset_key] if dataset_key in obj else obj
+        return numeric_metric_value(node["results"][dataset_key][metric])
+    except Exception:
+        return None
+
+
+def first_existing_path(paths: list[str]) -> str | None:
+    for path in paths:
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def score_json_path_for_setting(
+    model: str,
+    dataset_key: str,
+    c_value: int,
+    m_value: int | None,
+    score_dir: str = "../lm-eval/",
+) -> str:
+    if m_value is None:
+        sub_dir = f"{model}-results"
+    elif dataset_key.startswith("arc_"):
+        sub_dir = f"{model}-laser-{c_value}-{m_value}-arc-results"
+    elif dataset_key.startswith("humaneval"):
+        sub_dir = f"{model}-laser-{c_value}-{m_value}-humaneval-results"
+    else:
+        sub_dir = f"{model}-laser-{c_value}-{m_value}-gsm8k-results"
+
+    path = os.path.join(score_dir, sub_dir, "results_all_tasks.json")
+    if os.path.exists(path):
+        return path
+
+    return os.path.join(score_dir, "results", sub_dir, "results_all_tasks.json")
+
+
+def infer_step_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not records:
+        return []
+
+    step_counter = 0
+    prev_layer = float("inf")
+    out = []
+    for record in records:
+        layer = record.get("layer")
+        if layer is None:
+            continue
+        if layer < prev_layer:
+            step_counter += 1
+        record = dict(record)
+        record["step"] = step_counter
+        out.append(record)
+        prev_layer = layer
+    return out
+
+
+def parse_benchmark_filename(fname: str) -> dict[str, Any] | None:
+    pattern = r"bench_io(\d+)x(\d+)_mc(\d+)_np(\d+)_ar(\d+)_([^.]+)\.json"
+    match = re.match(pattern, fname)
+    if not match:
+        return None
+    input_len, output_len, conc, nprompts, ar, dataset = match.groups()
+    return {
+        "input_len": int(input_len) if input_len != "0" else "dataset_defined",
+        "output_len": int(output_len) if output_len != "0" else "dataset_defined",
+        "concurrency": int(conc),
+        "num_prompts": int(nprompts),
+        "arrival_rate": int(ar),
+        "dataset": dataset,
+    }
+
+
+def load_benchmark_records_from_dir(result_dir: str | os.PathLike[str]) -> list[dict[str, Any]]:
+    records = []
+    for fname in os.listdir(result_dir):
+        if not fname.endswith(".json"):
+            continue
+        info = parse_benchmark_filename(fname)
+        if not info:
+            continue
+
+        path = Path(result_dir).joinpath(fname)
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        record = {**info}
+        for key, value in data.items():
+            new_key = key
+            if new_key.startswith("mean_"):
+                new_key = new_key[5:]
+            if new_key.endswith("_ms"):
+                new_key = new_key[:-3]
+            record[new_key] = value
+        records.append(record)
+
+    return records
