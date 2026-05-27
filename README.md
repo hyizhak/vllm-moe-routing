@@ -89,6 +89,8 @@ Edit `experiments/combos.yaml`:
 - `base_url`: server URL (default `http://localhost:8000`)
 - `tokenizer`: tokenizer path or HF id
 - `datasets`, `input_output`, `concurrency_prompts`, `arrival_rate`
+- `warmup_prompts`: warmup requests to exclude from stats
+- `request_duration`: seconds to send requests for each finite fixed-QPS run
 
 **2) Run the sweep**
 

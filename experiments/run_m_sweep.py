@@ -1,0 +1,466 @@
+import argparse
+import json
+import os
+import signal
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from utils.laser_common import (
+    MODEL_ROUTING_CONFIGS,
+    build_server_laser_config,
+    resolve_benchmark_dataset,
+    sanitize_tag,
+)
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+RUN_SWEEP_SCRIPT = SCRIPT_DIR / "run_sweep.py"
+DEFAULT_CONFIG_TEMPLATE = SCRIPT_DIR / "combos.yaml"
+
+DEFAULT_WORKLOAD = {
+    "input_output": [[256, 256]],
+    "concurrency_prompts": [[512, 512]],
+    "arrival_rate": [32, 64, 128, 256, 512],
+    "warmup_prompts": 256,
+    "request_duration": 120,
+}
+
+
+def parse_int_pair(text: str) -> list[int]:
+    for sep in ("x", ",", ":"):
+        if sep in text:
+            left, right = text.split(sep, 1)
+            return [int(left), int(right)]
+    raise argparse.ArgumentTypeError(
+        f"Expected a pair like 256x256, 512,512, or 512:512; got {text!r}"
+    )
+
+
+def parse_int_items(items: list[str] | None) -> list[int] | None:
+    if items is None:
+        return None
+    values: list[int] = []
+    for item in items:
+        for part in item.split(","):
+            part = part.strip()
+            if part:
+                values.append(int(part))
+    return values
+
+
+def load_template(path: Path | None) -> dict[str, Any]:
+    if path is None:
+        return {}
+    if not path.exists():
+        raise FileNotFoundError(f"Config template does not exist: {path}")
+    with path.open("r", encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+def resolve_model(args: argparse.Namespace) -> tuple[str, str, int, list[int], str]:
+    model_cfg = MODEL_ROUTING_CONFIGS.get(args.model)
+
+    if model_cfg is None:
+        model_path = args.model_path or args.model
+        model_tag = sanitize_tag(args.model_tag or Path(args.model).name)
+        if args.max_candidates is None:
+            raise ValueError(
+                "--max-candidates is required when --model is not one of: "
+                f"{', '.join(sorted(MODEL_ROUTING_CONFIGS))}"
+            )
+        if not args.m_values:
+            raise ValueError(
+                "--m-values is required when --model is not one of: "
+                f"{', '.join(sorted(MODEL_ROUTING_CONFIGS))}"
+            )
+        max_candidates = args.max_candidates
+        m_values = args.m_values
+    else:
+        model_path = args.model_path or model_cfg["model_path"]
+        model_tag = sanitize_tag(args.model_tag or args.model)
+        max_candidates = (
+            args.max_candidates
+            or model_cfg["laser_common_params"]["max_candidates"]
+        )
+        m_values = args.m_values or model_cfg["candidate_m_values"]
+
+    served_model_name = args.served_model_name or model_path
+    return model_path, served_model_name, max_candidates, m_values, model_tag
+
+
+def resolve_dataset(args: argparse.Namespace) -> list[str]:
+    return resolve_benchmark_dataset(args.dataset, args.dataset_path)
+
+
+def parallelism_label(args: argparse.Namespace) -> str:
+    if args.parallelism_label:
+        return args.parallelism_label
+    if args.enable_expert_parallel and args.data_parallel_size > 1:
+        return f"dpep{args.data_parallel_size}"
+    if args.tensor_parallel_size > 1:
+        return f"tp{args.tensor_parallel_size}"
+    return "single"
+
+
+def variant_tag(args: argparse.Namespace, max_candidates: int, m_choices: int) -> str:
+    if args.mode == "comm-only":
+        return f"laser-comm-only-{max_candidates}-{m_choices}"
+    if args.mode == "comm":
+        return f"laser-comm-{max_candidates}-{m_choices}"
+    return f"laser-{max_candidates}-{m_choices}"
+
+
+def make_run_sweep_config(
+    template: dict[str, Any],
+    served_model_name: str,
+    tokenizer: str,
+    base_url: str,
+    dataset_entry: list[str],
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    cfg = dict(template)
+    cfg["model"] = served_model_name
+    cfg["base_url"] = base_url.rstrip("/")
+    cfg["tokenizer"] = tokenizer
+    cfg["datasets"] = [dataset_entry]
+
+    for key, value in DEFAULT_WORKLOAD.items():
+        cfg.setdefault(key, value)
+
+    if args.input_output:
+        cfg["input_output"] = args.input_output
+    if args.concurrency_prompts:
+        cfg["concurrency_prompts"] = args.concurrency_prompts
+    if args.arrival_rates:
+        cfg["arrival_rate"] = args.arrival_rates
+    if args.warmup_prompts is not None:
+        cfg["warmup_prompts"] = args.warmup_prompts
+    if args.request_duration is not None:
+        cfg["request_duration"] = args.request_duration
+
+    return cfg
+
+
+def build_server_cmd(
+    args: argparse.Namespace,
+    model_path: str,
+    served_model_name: str,
+    laser_config: dict[str, Any],
+) -> list[str]:
+    additional_config = json.dumps({"laser_configs": laser_config})
+    cmd = [
+        "vllm",
+        "serve",
+        model_path,
+        "--port",
+        str(args.port),
+        "--data-parallel-size",
+        str(args.data_parallel_size),
+        "--additional-config",
+        additional_config,
+    ]
+
+    if args.host:
+        cmd += ["--host", args.host]
+    if args.tensor_parallel_size != 1:
+        cmd += ["--tensor-parallel-size", str(args.tensor_parallel_size)]
+    if args.disable_prefix_caching:
+        cmd.append("--no-enable-prefix-caching")
+    if args.enable_expert_parallel:
+        cmd.append("--enable-expert-parallel")
+    if args.served_model_name:
+        cmd += ["--served-model-name", served_model_name]
+    if args.serve_extra_args:
+        cmd += args.serve_extra_args
+
+    return cmd
+
+
+def wait_for_server(
+    base_url: str,
+    proc: subprocess.Popen,
+    timeout_s: int,
+    log_path: Path,
+) -> None:
+    deadline = time.monotonic() + timeout_s
+    health_url = f"{base_url.rstrip('/')}/health"
+    models_url = f"{base_url.rstrip('/')}/v1/models"
+
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"vLLM server exited early with code {proc.returncode}. "
+                f"See {log_path}"
+            )
+
+        for url in (health_url, models_url):
+            try:
+                with urllib.request.urlopen(url, timeout=5) as response:
+                    if 200 <= response.status < 500:
+                        return
+            except (urllib.error.URLError, TimeoutError):
+                pass
+
+        time.sleep(5)
+
+    raise TimeoutError(
+        f"Timed out after {timeout_s}s waiting for vLLM server at {base_url}. "
+        f"See {log_path}"
+    )
+
+
+def start_server(
+    args: argparse.Namespace,
+    model_path: str,
+    served_model_name: str,
+    laser_config: dict[str, Any],
+    log_path: Path,
+) -> tuple[subprocess.Popen, Any]:
+    cmd = build_server_cmd(args, model_path, served_model_name, laser_config)
+    log_f = log_path.open("w", encoding="utf-8")
+    print(f"Starting server: {shlex.join(cmd)}")
+    print(f"Server log: {log_path}")
+    proc = subprocess.Popen(
+        cmd,
+        cwd=REPO_ROOT,
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    return proc, log_f
+
+
+def stop_server(proc: subprocess.Popen, log_f: Any, timeout_s: int = 60) -> None:
+    if proc.poll() is None:
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+    log_f.close()
+
+
+def run_sweep(config_path: Path, result_dir: Path) -> None:
+    cmd = [
+        sys.executable,
+        RUN_SWEEP_SCRIPT.name,
+        "--config",
+        str(config_path),
+        "--result-dir",
+        str(result_dir),
+    ]
+    print(f"Running sweep: {shlex.join(cmd)}")
+    subprocess.run(cmd, cwd=SCRIPT_DIR, check=True)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Start vLLM for each LASER m_choices value and run experiments/run_sweep.py "
+            "against the requested model and dataset."
+        )
+    )
+    parser.add_argument("--model", required=True, help="Model alias or HF model id.")
+    parser.add_argument(
+        "--model-path",
+        default=None,
+        help="Override the HF/local model path used by vllm serve.",
+    )
+    parser.add_argument(
+        "--model-tag",
+        default=None,
+        help="Short tag used in result directory names. Defaults to the model alias.",
+    )
+    parser.add_argument(
+        "--served-model-name",
+        default=None,
+        help="Optional OpenAI served model name. Also passed to vllm serve.",
+    )
+    parser.add_argument(
+        "--dataset",
+        required=True,
+        help=(
+            "Dataset alias/name. Known aliases: gsm8k, humaneval, random. "
+            "HF ids like openai/gsm8k are treated as --dataset hf."
+        ),
+    )
+    parser.add_argument("--dataset-path", default=None)
+    parser.add_argument("--m-values", nargs="+", default=None)
+    parser.add_argument("--max-candidates", type=int, default=None)
+    parser.add_argument(
+        "--mode",
+        choices=["load", "comm", "comm-only"],
+        default="comm-only",
+        help="LASER routing mode for additional_config. Default matches comm-only runs.",
+    )
+    parser.add_argument("--epsilon-high", type=float, default=1.0)
+    parser.add_argument("--t-fix", type=float, default=0.4)
+    parser.add_argument("--locality-bias", type=float, default=5.0)
+    parser.add_argument("--data-parallel-size", type=int, default=1)
+    parser.add_argument("--tensor-parallel-size", type=int, default=1)
+    parser.add_argument(
+        "--enable-expert-parallel",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument(
+        "--disable-prefix-caching",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--base-url", default=None)
+    parser.add_argument(
+        "--tokenizer",
+        default=None,
+        help="Tokenizer used by run_sweep/benchmark_serving. Defaults to the served model path.",
+    )
+    parser.add_argument("--startup-timeout", type=int, default=900)
+    parser.add_argument("--sleep-after-stop", type=int, default=15)
+    parser.add_argument(
+        "--config-template",
+        type=Path,
+        default=DEFAULT_CONFIG_TEMPLATE,
+        help="Template for run_sweep workload settings. Use --no-config-template to ignore it.",
+    )
+    parser.add_argument(
+        "--no-config-template",
+        action="store_true",
+        help="Use built-in default workload instead of reading experiments/combos.yaml.",
+    )
+    parser.add_argument(
+        "--result-root",
+        type=Path,
+        default=SCRIPT_DIR / "results",
+        help="Root directory for per-m result directories.",
+    )
+    parser.add_argument("--parallelism-label", default=None)
+    parser.add_argument("--input-output", type=parse_int_pair, action="append")
+    parser.add_argument("--concurrency-prompts", type=parse_int_pair, action="append")
+    parser.add_argument("--arrival-rates", nargs="+", type=int, default=None)
+    parser.add_argument(
+        "--warmup-prompts",
+        type=int,
+        default=None,
+        help="Warmup requests before each measured run. Defaults to the template or 256.",
+    )
+    parser.add_argument(
+        "--request-duration",
+        type=float,
+        default=None,
+        help="Measured duration in seconds for each finite-QPS run. Defaults to the template or 120.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print generated commands/configs without starting servers.",
+    )
+    parser.add_argument(
+        "--serve-extra-args",
+        nargs=argparse.REMAINDER,
+        help="Extra args appended to vllm serve. Put this option last.",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    args.m_values = parse_int_items(args.m_values)
+    if args.warmup_prompts is not None and args.warmup_prompts < 0:
+        raise ValueError("--warmup-prompts must be non-negative")
+    if args.request_duration is not None and args.request_duration <= 0:
+        args.request_duration = None
+    if args.base_url is None:
+        args.base_url = f"http://localhost:{args.port}"
+
+    model_path, served_model_name, max_candidates, m_values, model_tag = resolve_model(args)
+    dataset_entry = resolve_dataset(args)
+    tokenizer = args.tokenizer or model_path
+    template_path = None if args.no_config_template else args.config_template
+    template = load_template(template_path)
+    result_root = args.result_root
+    result_root.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="run-m-sweep-") as tmpdir:
+        tmpdir_path = Path(tmpdir)
+        for m_choices in m_values:
+            run_tag = variant_tag(args, max_candidates, m_choices)
+            result_dir = result_root / (
+                f"{model_tag}-{run_tag}-{parallelism_label(args)}-results"
+            )
+
+            if result_dir.exists() and any(result_dir.iterdir()):
+                print(f"[Skip] Results for m={m_choices} already exist in {result_dir}. Skipping...")
+                continue
+
+            result_dir.mkdir(parents=True, exist_ok=True)
+
+            cfg = make_run_sweep_config(
+                template,
+                served_model_name,
+                tokenizer,
+                args.base_url,
+                dataset_entry,
+                args,
+            )
+            cfg_path = tmpdir_path / f"combos_m{m_choices}.yaml"
+            with cfg_path.open("w", encoding="utf-8") as f:
+                yaml.safe_dump(cfg, f, sort_keys=False)
+
+            laser_config = build_server_laser_config(
+                max_candidates=max_candidates,
+                m_choices=m_choices,
+                epsilon_high=args.epsilon_high,
+                t_fix=args.t_fix,
+                mode=args.mode,
+                locality_bias=args.locality_bias,
+            )
+            server_log = result_dir / "server.log"
+
+            if args.dry_run:
+                print(f"\n[m={m_choices}] result_dir={result_dir}")
+                print(
+                    "server_cmd: "
+                    + shlex.join(
+                        build_server_cmd(
+                            args,
+                            model_path,
+                            served_model_name,
+                            laser_config,
+                        )
+                    )
+                )
+                print(yaml.safe_dump(cfg, sort_keys=False).strip())
+                print(json.dumps({"laser_configs": laser_config}, indent=2))
+                continue
+
+            proc, log_f = start_server(
+                args,
+                model_path,
+                served_model_name,
+                laser_config,
+                server_log,
+            )
+            try:
+                wait_for_server(args.base_url, proc, args.startup_timeout, server_log)
+                run_sweep(cfg_path, result_dir)
+            finally:
+                stop_server(proc, log_f)
+                time.sleep(args.sleep_after_stop)
+
+
+if __name__ == "__main__":
+    main()

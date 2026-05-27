@@ -1,12 +1,12 @@
 # Set the model name and server base URL here
 # model: "NousResearch/Hermes-3-Llama-3.1-8B" # served model name that you set in vllm server
 # model: "deepseek-ai/DeepSeek-V2-Lite-Chat"
-model: "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8"
-# model: "Qwen/Qwen3-30B-A3B-Instruct-2507"
+# model: "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8"
+model: "Qwen/Qwen3-30B-A3B-Instruct-2507"
 base_url: "http://localhost:8000"  # or http://{ip_address}:{port}
 # tokenizer: "NousResearch/Hermes-3-Llama-3.1-8B"  # path that includes tokenizer file in which you set in vllm server
-tokenizer: "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8"
-# tokenizer: "Qwen/Qwen3-30B-A3B-Instruct-2507"
+# tokenizer: "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8"
+tokenizer: "Qwen/Qwen3-30B-A3B-Instruct-2507"
 # result_dir: "results/mixtral-laser-6-5-ep2-std-results"
 # result_dir: "results/qwen-ep2-new-results"
 
@@ -26,7 +26,9 @@ input_output:
   # - [4096, 1]
   # - [2048, 2048]
 # max_concurrency is the maximum number of concurrent requests that can be sent to the server.
-# num_prompts is the number of prompts to be sent to the server.
+# num_prompts is the prompt pool size. When request_duration is set and
+# arrival_rate > 0, the benchmark sends requests for that duration instead of
+# stopping after num_prompts requests.
 # for example, max_concurrency: 1, num_prompts: 10 --> [1, 10]
 # for this experiment the max_concurrency is not used and we control the concurrency via arrival_rate instead.
 concurrency_prompts:
@@ -42,3 +44,8 @@ arrival_rate:
   - 128
   - 256
   - 512
+
+# Fixed-QPS sweeps first send warmup requests, then collect stats only for
+# requests launched during this measured duration.
+warmup_prompts: 256
+request_duration: 120

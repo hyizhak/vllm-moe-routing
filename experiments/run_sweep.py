@@ -1,15 +1,20 @@
-import yaml
-import subprocess
-import os
 import argparse
+import os
+import subprocess
+import sys
+
+import yaml
 
 # Path to benchmark_serving.py
 BENCHMARK_SCRIPT = "utils/benchmark_serving.py"
 CONFIG_FILE = "combos.yaml"
+DEFAULT_WARMUP_PROMPTS = 256
+DEFAULT_REQUEST_DURATION = 120.0
 
 
 def run_benchmark(common_args, result_dir, dataset, dataset_path,
-                  input_len, output_len, concurrency, num_prompts, arrival_rate=0):
+                  input_len, output_len, concurrency, num_prompts, arrival_rate=0,
+                  warmup_prompts=0, request_duration=None):
     """Run benchmark for a single combination of parameters."""
     args = common_args.copy()
     args += ["--dataset-name", dataset]
@@ -28,6 +33,15 @@ def run_benchmark(common_args, result_dir, dataset, dataset_path,
     args += ["--num-prompts", str(num_prompts)]
     if arrival_rate > 0:
         args += ["--request-rate", str(arrival_rate)]
+        if request_duration is not None:
+            args += ["--request-duration", str(request_duration)]
+    elif request_duration is not None:
+        print(
+            "Ignoring request_duration for arrival_rate=0; "
+            "using --num-prompts as the stop condition."
+        )
+    if warmup_prompts > 0:
+        args += ["--warmup-prompts", str(warmup_prompts)]
 
     os.makedirs(result_dir, exist_ok=True)
 
@@ -79,6 +93,24 @@ def main():
         default=CONFIG_FILE,
         help="Path to YAML config (default: combos.yaml)",
     )
+    parser.add_argument(
+        "--warmup-prompts",
+        type=int,
+        default=None,
+        help=(
+            "Override warmup requests sent before each benchmark. "
+            f"Default: config warmup_prompts or {DEFAULT_WARMUP_PROMPTS}."
+        ),
+    )
+    parser.add_argument(
+        "--request-duration",
+        type=float,
+        default=None,
+        help=(
+            "Override measured request duration in seconds for finite-QPS runs. "
+            f"Default: config request_duration or {DEFAULT_REQUEST_DURATION}."
+        ),
+    )
     args = parser.parse_args()
 
     # -----------------------------
@@ -95,9 +127,24 @@ def main():
     io_pairs = cfg.get("input_output", [])
     cp_pairs = cfg.get("concurrency_prompts", [])
     arrival_rates = cfg.get("arrival_rate", [0])
+    warmup_prompts = cfg.get("warmup_prompts", DEFAULT_WARMUP_PROMPTS)
+    request_duration = cfg.get("request_duration", DEFAULT_REQUEST_DURATION)
+
+    if args.warmup_prompts is not None:
+        warmup_prompts = args.warmup_prompts
+    if args.request_duration is not None:
+        request_duration = args.request_duration
+
+    warmup_prompts = int(warmup_prompts or 0)
+    if warmup_prompts < 0:
+        raise ValueError("warmup_prompts must be non-negative")
+    if request_duration is not None:
+        request_duration = float(request_duration)
+        if request_duration <= 0:
+            request_duration = None
 
     common_args = [
-        "python", BENCHMARK_SCRIPT,
+        sys.executable, BENCHMARK_SCRIPT,
         "--backend", "vllm",
         "--model", model,
         "--base-url", base_url,
@@ -114,7 +161,9 @@ def main():
                         dataset, dataset_path,
                         input_len, output_len,
                         concurrency, num_prompts,
-                        arrival_rate
+                        arrival_rate,
+                        warmup_prompts,
+                        request_duration,
                     )
 
 

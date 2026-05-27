@@ -25,6 +25,7 @@ import argparse
 import asyncio
 import gc
 import json
+import math
 import os
 import random
 import time
@@ -166,6 +167,8 @@ async def get_request(
     input_requests: list[SampleRequest],
     request_rate: float,
     burstiness: float = 1.0,
+    request_duration: Optional[float] = None,
+    max_requests: Optional[int] = None,
 ) -> AsyncGenerator[SampleRequest, None]:
     """
     Asynchronously generates requests at a specified rate
@@ -184,8 +187,25 @@ async def get_request(
             A lower burstiness value (0 < burstiness < 1) results
             in more bursty requests, while a higher burstiness value
             (burstiness > 1) results in a more uniform arrival of requests.
+        request_duration (optional):
+            If set, generate requests until this many seconds have elapsed.
+            The request list is reused as needed.
+        max_requests (optional):
+            If set, generate at most this many requests. The request list is
+            reused as needed.
     """
-    input_requests: Iterable[SampleRequest] = iter(input_requests)
+    if not input_requests:
+        return
+    if request_duration is not None and request_duration <= 0:
+        return
+    if max_requests is not None and max_requests <= 0:
+        return
+    if request_duration is not None and (
+        request_rate == float("inf") or request_rate <= 0
+    ):
+        raise ValueError(
+            "--request-duration requires a positive finite --request-rate"
+        )
 
     # Calculate scale parameter theta to maintain the desired request_rate.
     assert burstiness > 0, (
@@ -193,7 +213,28 @@ async def get_request(
     )
     theta = 1.0 / (request_rate * burstiness)
 
-    for request in input_requests:
+    start_time = time.perf_counter()
+    request_idx = 0
+    sent_requests = 0
+
+    while True:
+        if max_requests is not None and sent_requests >= max_requests:
+            break
+        if (
+            request_duration is None
+            and max_requests is None
+            and sent_requests >= len(input_requests)
+        ):
+            break
+        if (
+            request_duration is not None
+            and time.perf_counter() - start_time >= request_duration
+        ):
+            break
+
+        request = input_requests[request_idx % len(input_requests)]
+        request_idx += 1
+        sent_requests += 1
         yield request
 
         if request_rate == float("inf"):
@@ -203,6 +244,11 @@ async def get_request(
         # Sample the request interval from the gamma distribution.
         # If burstiness is 1, it follows exponential distribution.
         interval = np.random.gamma(shape=burstiness, scale=theta)
+        if request_duration is not None:
+            remaining = request_duration - (time.perf_counter() - start_time)
+            if remaining <= 0:
+                break
+            interval = min(interval, remaining)
         # The next request will be sent after the interval.
         await asyncio.sleep(interval)
 
@@ -372,6 +418,8 @@ async def benchmark(
     max_concurrency: Optional[int],
     lora_modules: Optional[Iterable[str]],
     extra_body: Optional[dict],
+    warmup_prompts: int,
+    request_duration: Optional[float],
 ):
     if backend in ASYNC_REQUEST_FUNCS:
         request_func = ASYNC_REQUEST_FUNCS[backend]
@@ -409,10 +457,95 @@ async def benchmark(
     else:
         print("Initial test run completed. Starting main benchmark run...")
 
-    if lora_modules:
-        # For each input request, choose a LoRA module at random.
-        lora_modules = iter(
-            [random.choice(lora_modules) for _ in range(len(input_requests))]
+    lora_module_names = list(lora_modules) if lora_modules else None
+
+    distribution = "Poisson process" if burstiness == 1.0 else "Gamma distribution"
+
+    print(f"Traffic request rate: {request_rate}")
+    print(f"Burstiness factor: {burstiness} ({distribution})")
+    print(f"Maximum request concurrency: {max_concurrency}")
+
+    progress_total = len(input_requests)
+    if request_duration is not None and request_rate != float("inf"):
+        progress_total = math.ceil(request_rate * request_duration)
+
+    # This can be used once the minimum Python version is 3.10 or higher,
+    # and it will simplify the code in limited_request_func.
+    #    semaphore = (asyncio.Semaphore(max_concurrency)
+    #                 if max_concurrency else contextlib.nullcontext())
+    semaphore = asyncio.Semaphore(max_concurrency) if max_concurrency else None
+
+    async def limited_request_func(request_func_input, pbar):
+        if semaphore is None:
+            return await request_func(request_func_input=request_func_input, pbar=pbar)
+        async with semaphore:
+            return await request_func(request_func_input=request_func_input, pbar=pbar)
+
+    async def run_request_phase(
+        *,
+        phase_input_requests: list[SampleRequest],
+        phase_pbar,
+        phase_request_duration: Optional[float] = None,
+        phase_max_requests: Optional[int] = None,
+    ) -> tuple[list[SampleRequest], list[RequestFuncOutput], float]:
+        phase_start_time = time.perf_counter()
+        phase_tasks: list[asyncio.Task] = []
+        sent_input_requests: list[SampleRequest] = []
+        async for request in get_request(
+            phase_input_requests,
+            request_rate,
+            burstiness,
+            request_duration=phase_request_duration,
+            max_requests=phase_max_requests,
+        ):
+            prompt, prompt_len, output_len, mm_content = (
+                request.prompt,
+                request.prompt_len,
+                request.expected_output_len,
+                request.multi_modal_data,
+            )
+            req_model_id, req_model_name = model_id, model_name
+            if lora_module_names:
+                req_lora_module = random.choice(lora_module_names)
+                req_model_id, req_model_name = req_lora_module, req_lora_module
+
+            request_func_input = RequestFuncInput(
+                model=req_model_id,
+                model_name=req_model_name,
+                prompt=prompt,
+                api_url=api_url,
+                prompt_len=prompt_len,
+                output_len=output_len,
+                logprobs=logprobs,
+                multi_modal_content=mm_content,
+                ignore_eos=ignore_eos,
+                extra_body=extra_body,
+            )
+            sent_input_requests.append(request)
+            phase_tasks.append(
+                asyncio.create_task(
+                    limited_request_func(
+                        request_func_input=request_func_input,
+                        pbar=phase_pbar,
+                    )
+                )
+            )
+        phase_outputs: list[RequestFuncOutput] = await asyncio.gather(*phase_tasks)
+        phase_duration = time.perf_counter() - phase_start_time
+        return sent_input_requests, phase_outputs, phase_duration
+
+    if warmup_prompts > 0:
+        print(f"Starting warmup run with {warmup_prompts} requests...")
+        _, warmup_outputs, warmup_duration = await run_request_phase(
+            phase_input_requests=input_requests,
+            phase_pbar=None,
+            phase_max_requests=warmup_prompts,
+        )
+        warmup_completed = sum(1 for output in warmup_outputs if output.success)
+        print(
+            "Warmup run completed: "
+            f"{warmup_completed}/{len(warmup_outputs)} successful "
+            f"in {warmup_duration:.2f}s. Starting measured benchmark run..."
         )
 
     if profile:
@@ -433,60 +566,15 @@ async def benchmark(
         if profile_output.success:
             print("Profiler started")
 
-    distribution = "Poisson process" if burstiness == 1.0 else "Gamma distribution"
-
-    print(f"Traffic request rate: {request_rate}")
-    print(f"Burstiness factor: {burstiness} ({distribution})")
-    print(f"Maximum request concurrency: {max_concurrency}")
-
-    pbar = None if disable_tqdm else tqdm(total=len(input_requests))
-
-    # This can be used once the minimum Python version is 3.10 or higher,
-    # and it will simplify the code in limited_request_func.
-    #    semaphore = (asyncio.Semaphore(max_concurrency)
-    #                 if max_concurrency else contextlib.nullcontext())
-    semaphore = asyncio.Semaphore(max_concurrency) if max_concurrency else None
-
-    async def limited_request_func(request_func_input, pbar):
-        if semaphore is None:
-            return await request_func(request_func_input=request_func_input, pbar=pbar)
-        async with semaphore:
-            return await request_func(request_func_input=request_func_input, pbar=pbar)
-        
+    pbar = None if disable_tqdm else tqdm(total=progress_total)
     metrics_snapshot_before = await _fetch_prometheus_text(base_url)
 
     benchmark_start_time = time.perf_counter()
-    tasks: list[asyncio.Task] = []
-    async for request in get_request(input_requests, request_rate, burstiness):
-        prompt, prompt_len, output_len, mm_content = (
-            request.prompt,
-            request.prompt_len,
-            request.expected_output_len,
-            request.multi_modal_data,
-        )
-        req_model_id, req_model_name = model_id, model_name
-        if lora_modules:
-            req_lora_module = next(lora_modules)
-            req_model_id, req_model_name = req_lora_module, req_lora_module
-
-        request_func_input = RequestFuncInput(
-            model=req_model_id,
-            model_name=req_model_name,
-            prompt=prompt,
-            api_url=api_url,
-            prompt_len=prompt_len,
-            output_len=output_len,
-            logprobs=logprobs,
-            multi_modal_content=mm_content,
-            ignore_eos=ignore_eos,
-            extra_body=extra_body,
-        )
-        tasks.append(
-            asyncio.create_task(
-                limited_request_func(request_func_input=request_func_input, pbar=pbar)
-            )
-        )
-    outputs: list[RequestFuncOutput] = await asyncio.gather(*tasks)
+    measured_input_requests, outputs, _ = await run_request_phase(
+        phase_input_requests=input_requests,
+        phase_pbar=pbar,
+        phase_request_duration=request_duration,
+    )
 
     if profile:
         print("Stopping profiler...")
@@ -510,7 +598,7 @@ async def benchmark(
     metrics_snapshot_after = await _fetch_prometheus_text(base_url)
 
     metrics, actual_output_lens = calculate_metrics(
-        input_requests=input_requests,
+        input_requests=measured_input_requests,
         outputs=outputs,
         dur_s=benchmark_duration,
         tokenizer=tokenizer,
@@ -550,6 +638,9 @@ async def benchmark(
 
     result = {
         "duration": benchmark_duration,
+        "request_duration": request_duration,
+        "sent_requests": len(outputs),
+        "warmup_prompts": warmup_prompts,
         "completed": metrics.completed,
         "total_input_tokens": metrics.total_input,
         "total_output_tokens": metrics.total_output,
@@ -899,6 +990,8 @@ def main(args: argparse.Namespace):
             max_concurrency=args.max_concurrency,
             lora_modules=args.lora_modules,
             extra_body=sampling_params,
+            warmup_prompts=args.warmup_prompts,
+            request_duration=args.request_duration,
         )
     )
 
@@ -930,6 +1023,8 @@ def main(args: argparse.Namespace):
         )
         result_json["burstiness"] = args.burstiness
         result_json["max_concurrency"] = args.max_concurrency
+        result_json["warmup_prompts"] = args.warmup_prompts
+        result_json["request_duration"] = args.request_duration
 
         # Merge with benchmark result
         result_json = {**result_json, **benchmark_result}
@@ -1060,6 +1155,20 @@ if __name__ == "__main__":
         "then all the requests are sent at time 0. "
         "Otherwise, we use Poisson process or gamma distribution "
         "to synthesize the request arrival times.",
+    )
+    parser.add_argument(
+        "--request-duration",
+        type=float,
+        default=None,
+        help="If set, send requests for this many seconds instead of stopping "
+        "after --num-prompts requests. Requires a finite --request-rate.",
+    )
+    parser.add_argument(
+        "--warmup-prompts",
+        type=int,
+        default=0,
+        help="Number of warmup requests to send before collecting benchmark "
+        "statistics. Warmup request data and server metric deltas are excluded.",
     )
     parser.add_argument(
         "--burstiness",
@@ -1307,5 +1416,18 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
+
+    if args.warmup_prompts < 0:
+        parser.error("--warmup-prompts must be non-negative")
+    if args.request_rate <= 0:
+        parser.error(
+            "--request-rate must be positive; omit it to send as fast as possible"
+        )
+    if args.request_duration is not None and args.request_duration <= 0:
+        args.request_duration = None
+    if args.request_duration is not None and (
+        args.request_rate == float("inf") or args.request_rate <= 0
+    ):
+        parser.error("--request-duration requires a positive finite --request-rate")
 
     main(args)
