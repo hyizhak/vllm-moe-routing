@@ -240,3 +240,13 @@ Fresh log started on 2026-05-28.
 - Delta vs Round 14 target mean: `+0.000879569 ms` (`+2.5%`, slower) versus `avg_ms=0.034770970`.
 - Decision: Rejected and reverted.
 - Commit: None
+
+## Execution Call-Site Audit
+- Date: 2026-05-28
+- File: `vllm/model_executor/layers/fused_moe/layer.py`
+- Finding: The actual serving path calls LASER through `LaserRoutingMixin.laser_routing`, with `run_m_sweep.py` generating `--additional-config {"laser_configs": ...}`. For comm-only runs, `routing_chunk_size` is set to `M`, `epsilon_high=1.0`, `t_fix=0.4`, `load_scale_factor` passed to the kernel is `0.0`, and locality is enabled.
+- Optimization made: Avoided call-site work that the deterministic comm-only CUDA specialization does not consume: output tensors now use `empty` instead of zero-fill, deterministic mode no longer allocates or zeroes `select_noise`, static locality no longer allocates token-owner scratch, comm-only skips `chunk_counts` scratch allocation/zeroing, skips `working_loads` zeroing, and passes `working_loads` directly instead of computing `working_loads / expected_load_per_expert`.
+- Fallback update: The Python fallback now also skips dynamic-load tensor construction in `comm_cost_only`.
+- Validation: `python -m py_compile vllm/model_executor/layers/fused_moe/layer.py` passed. Focused CUDA smoke tests passed for deterministic comm-only static locality, deterministic non-comm, and random non-comm. The deterministic smoke tests confirmed `_laser_select_noise_cache` and `_laser_token_owner_ranks_cache` remain `None`; random mode still allocates `select_noise` as expected.
+- Decision: Accepted.
+- Commit: This commit.

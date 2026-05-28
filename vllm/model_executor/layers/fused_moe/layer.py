@@ -2455,17 +2455,20 @@ class LaserRoutingMixin:
         # 1. Common Setup
         # =========================================================
 
-        # Prepare output tensors
-        topk_weights = torch.zeros(M, topk, dtype=torch.float32, device=gating_output.device)
-        topk_ids = torch.zeros(M, topk, dtype=torch.int32, device=gating_output.device)
+        # The CUDA/Triton kernels and Python fallback fully populate these.
+        topk_weights = torch.empty(M, topk, dtype=torch.float32, device=gating_output.device)
+        topk_ids = torch.empty(M, topk, dtype=torch.int32, device=gating_output.device)
 
-        chunk_counts = self._get_laser_scratch(
-            "_laser_chunk_counts_cache",
-            (self.global_num_experts,),
-            dtype=torch.float32,
-            device=gating_output.device,
-        )
-        chunk_counts.zero_()
+        if comm_cost_only:
+            chunk_counts = self.working_loads
+        else:
+            chunk_counts = self._get_laser_scratch(
+                "_laser_chunk_counts_cache",
+                (self.global_num_experts,),
+                dtype=torch.float32,
+                device=gating_output.device,
+            )
+            chunk_counts.zero_()
 
         expected_load_per_expert = (M * topk) / self.global_num_experts
         locality_costs = self.laser_locality_costs
@@ -2480,10 +2483,14 @@ class LaserRoutingMixin:
             )
         if not expert_locality_ranks.is_contiguous():
             expert_locality_ranks = expert_locality_ranks.contiguous()
-        token_owner_ranks, use_token_locality = self._laser_token_owner_ranks(
-            M,
-            gating_output.device,
-        )
+        use_token_locality = self._laser_use_token_locality()
+        if use_token_locality:
+            token_owner_ranks, use_token_locality = self._laser_token_owner_ranks(
+                M,
+                gating_output.device,
+            )
+        else:
+            token_owner_ranks = expert_locality_ranks
         dynamic_load_scale_factor = self._laser_dynamic_load_scale_factor()
         locality_penalty_scale = (
             getattr(self.laser_config, "locality_bias", 1.0)
@@ -2512,11 +2519,15 @@ class LaserRoutingMixin:
             dtype=gating_output.dtype,
             device=gating_output.device,
         )
-        select_noise = self._get_laser_scratch(
-            "_laser_select_noise_cache",
-            (M, E),
-            dtype=gating_output.dtype,
-            device=gating_output.device,
+        select_noise = (
+            self._get_laser_scratch(
+                "_laser_select_noise_cache",
+                (M, E),
+                dtype=gating_output.dtype,
+                device=gating_output.device,
+            )
+            if is_random_mode
+            else gating_output
         )
 
         needs_laser_noise_dp_sync = use_token_locality and self.dp_size > 1
@@ -2531,13 +2542,12 @@ class LaserRoutingMixin:
             subsample_noise.uniform_(0, 1)
             if is_random_mode:
                 select_noise.uniform_(0, 1)
-            else:
-                select_noise.zero_()
         else:
             # waiting for broadcast
             # noise_sort = torch.zeros_like(gating_output)
             subsample_noise.zero_()
-            select_noise.zero_()
+            if is_random_mode:
+                select_noise.zero_()
 
         # TP Sync
         if self.tp_size > 1:
@@ -2561,29 +2571,42 @@ class LaserRoutingMixin:
 
         if self.cuda_kernel is not None:
             try:
-                self.working_loads.zero_()
+                if not comm_cost_only:
+                    self.working_loads.zero_()
 
                 gating_output_c = (gating_output.contiguous()
                                    if not gating_output.is_contiguous() else gating_output)
-                select_noise_c = (select_noise.contiguous()
-                                  if not select_noise.is_contiguous() else select_noise)
+                if is_random_mode:
+                    select_noise_c = (select_noise.contiguous()
+                                      if not select_noise.is_contiguous() else select_noise)
+                else:
+                    select_noise_c = gating_output_c
                 subsample_noise_c = (subsample_noise.contiguous()
                                      if not subsample_noise.is_contiguous() else subsample_noise)
 
                 for start_idx in range(0, M, routing_chunk_size):
                     end_idx = min(start_idx + routing_chunk_size, M)
 
-                    chunk_counts.zero_()
+                    if not comm_cost_only:
+                        chunk_counts.zero_()
 
                     s_logits = gating_output_c[start_idx:end_idx]
                     s_sel_noise = select_noise_c[start_idx:end_idx]
                     s_sub_noise = subsample_noise_c[start_idx:end_idx]
-                    s_token_owner_ranks = token_owner_ranks[start_idx:end_idx]
+                    s_token_owner_ranks = (
+                        token_owner_ranks[start_idx:end_idx]
+                        if use_token_locality
+                        else token_owner_ranks
+                    )
 
                     s_out_weights = topk_weights[start_idx:end_idx]
                     s_out_ids = topk_ids[start_idx:end_idx]
 
-                    working_loads_fraction = self.working_loads / expected_load_per_expert
+                    working_loads_fraction = (
+                        self.working_loads
+                        if comm_cost_only
+                        else self.working_loads / expected_load_per_expert
+                    )
                     self.cuda_kernel(
                         topk_weights=s_out_weights,
                         topk_ids=s_out_ids,
@@ -2625,7 +2648,8 @@ class LaserRoutingMixin:
 
         if use_fallback and self.triton_kernel is not None:
             try:
-                self.working_loads.zero_()
+                if not comm_cost_only:
+                    self.working_loads.zero_()
                 BLOCK_SIZE = max(1 << (E - 1).bit_length(), 128)
 
                 for start_idx in range(0, M, routing_chunk_size):
@@ -2633,18 +2657,27 @@ class LaserRoutingMixin:
                     current_batch = end_idx - start_idx
                     grid = (current_batch, )
 
-                    chunk_counts.zero_()
+                    if not comm_cost_only:
+                        chunk_counts.zero_()
 
                     s_logits = gating_output[start_idx:end_idx]
                     s_sel_noise = select_noise[start_idx:end_idx]
                     s_sub_noise = subsample_noise[start_idx:end_idx]
-                    s_token_owner_ranks = token_owner_ranks[start_idx:end_idx]
+                    s_token_owner_ranks = (
+                        token_owner_ranks[start_idx:end_idx]
+                        if use_token_locality
+                        else token_owner_ranks
+                    )
                     # s_sort_noise = noise_sort[start_idx:end_idx]
 
                     s_out_weights = topk_weights[start_idx:end_idx]
                     s_out_ids = topk_ids[start_idx:end_idx]
 
-                    working_loads_fraction = self.working_loads / expected_load_per_expert
+                    working_loads_fraction = (
+                        self.working_loads
+                        if comm_cost_only
+                        else self.working_loads / expected_load_per_expert
+                    )
                     self.triton_kernel[grid](
                         logits_ptr=s_logits,
                         loads_ptr=working_loads_fraction,
@@ -2702,7 +2735,8 @@ class LaserRoutingMixin:
             
             probs = F.softmax(gating_output, dim=-1)
 
-            self.working_loads.zero_()
+            if not comm_cost_only:
+                self.working_loads.zero_()
 
             # Initialize lists to collect results from chunks
             all_weights_list = []
@@ -2802,8 +2836,6 @@ class LaserRoutingMixin:
                 is_candidate = is_candidate & mask_T
                 
                 # --- Step C: Scoring with DYNAMIC LOAD ---
-                working_loads_fraction = self.working_loads / expected_load_per_expert
-                current_loads_term = working_loads_fraction.unsqueeze(0) * dynamic_load_scale_factor
                 if use_token_locality:
                     chunk_token_owner_ranks = token_owner_ranks[start_idx:end_idx]
                     locality_term = (
@@ -2814,7 +2846,17 @@ class LaserRoutingMixin:
                     locality_term = locality_costs.unsqueeze(0) * locality_penalty_scale
                 
                 # sort_keys = current_loads_term - chunk_probs + chunk_noise_sort
-                sort_keys = current_loads_term + locality_term - chunk_probs
+                if comm_cost_only:
+                    sort_keys = locality_term - chunk_probs
+                else:
+                    working_loads_fraction = (
+                        self.working_loads / expected_load_per_expert
+                    )
+                    current_loads_term = (
+                        working_loads_fraction.unsqueeze(0)
+                        * dynamic_load_scale_factor
+                    )
+                    sort_keys = current_loads_term + locality_term - chunk_probs
                 
                 # Mask non-candidates
                 sort_keys = sort_keys.masked_fill(~is_candidate, float('inf'))
@@ -2834,7 +2876,7 @@ class LaserRoutingMixin:
 
                 # --- Intra-Batch Load Update ---
                 # Only perform this if we have more chunks coming
-                if end_idx < M:
+                if end_idx < M and not comm_cost_only:
                     # We must simulate the load update so the next chunk sees it.
                     # This logic mirrors the global update logic at the end of the function.
                     with torch.no_grad():
