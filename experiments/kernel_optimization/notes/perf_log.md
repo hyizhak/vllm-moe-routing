@@ -107,6 +107,78 @@ Fresh log started on 2026-05-28.
 - Commit: This commit.
 - Notes: Resource usage for the default bf16/int32 128-expert instantiation stayed at `REG:40 STACK:272`; the gain appears to come from simpler non-token-locality preload control flow rather than lower register or stack usage.
 
+### Round 8
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Final LASER top-k selection over sampled subset only.
+- Single change made: Replaced the full-row subset mask plus row-wide final top-k reductions with direct scoring of the sampled subset using owner-lane shuffles.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --force-rebuild`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --random-mode`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --locality-penalty-scale 0.25 --locality-remote-fraction 0.5`, and `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --use-token-locality --locality-penalty-scale 0.25` all reported `weights_match=true`, `ids_match=true`, `counts_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: `avg_ms=0.052652768`, `p50_ms=0.052127998`, `p90_ms=0.053663999`, `routes_per_s=622341447.70` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs current accepted Round 7: `+0.008193360 ms` (`+18.4%`, slower) versus Round 7 mean `avg_ms=0.044459408`.
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: Reducing the final selection domain did not pay for the extra subset-score shuffles and divergent lane-0 selection work.
+
+### Round 9
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Skip disabled locality-penalty work.
+- Single change made: Added a uniform `locality_penalty_scale != 0.0f` guard so the default zero-locality path skipped `row_locality_costs` loads and the locality subtract.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --random-mode`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --locality-penalty-scale 0.25 --locality-remote-fraction 0.5`, and `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --use-token-locality --locality-penalty-scale 0.25` all reported `weights_match=true`, `ids_match=true`, `counts_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: Four serialized runs reported `avg_ms=0.045512864`, `0.044171776`, `0.045047680`, and `0.046962272`; mean `avg_ms=0.045423648` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs current accepted Round 7: Mean `+0.000964240 ms` (`+2.2%`, slower) versus Round 7 mean `avg_ms=0.044459408`.
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: The skipped locality loads were outweighed by the added uniform control flow and duplicated final-score construction. Two accidentally concurrent benchmark runs were discarded.
+
+### Round 10
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Remove duplicate subsample-noise loads and subset-choice work.
+- Single change made: Restricted subsample candidate score loading and subset selection to lane 0 of each row group, then broadcast the selected expert IDs to the row group.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --random-mode`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --locality-penalty-scale 0.25 --locality-remote-fraction 0.5`, and `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --use-token-locality --locality-penalty-scale 0.25` all reported `weights_match=true`, `ids_match=true`, `counts_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: Four serialized runs reported `avg_ms=0.044764288`, `0.044970432`, `0.043954912`, and `0.044521888`; mean `avg_ms=0.044552880` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs current accepted Round 7: Mean `+0.000093472 ms` (`+0.2%`, slower) versus Round 7 mean `avg_ms=0.044459408`.
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: This was close, but the broadcast shuffles canceled out the benefit from doing subset sampling once per row group.
+
+### Round 11
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Warp-specialized CTA geometry.
+- Single change made: Increased the warp-specialized CTA shape from 4 to 8 warps per CTA while preserving a 1536 resident-thread launch-bound target.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --random-mode`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --locality-penalty-scale 0.25 --locality-remote-fraction 0.5`, and `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --use-token-locality --locality-penalty-scale 0.25` all reported `weights_match=true`, `ids_match=true`, `counts_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: `avg_ms=0.048181824`, `p50_ms=0.047936000`, `p90_ms=0.048864000`, `routes_per_s=680090488.03` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs current accepted Round 7: `+0.003722416 ms` (`+8.4%`, slower) versus Round 7 mean `avg_ms=0.044459408`.
+- Decision: Rejected.
+- Commit: None
+- Notes: Halving the CTA count hurt latency despite preserving the nominal resident-warp target.
+
+### Round 12
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Warp-specialized CTA geometry.
+- Single change made: Tried an intermediate 6-warp CTA shape with the same 1536 resident-thread launch-bound target.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --random-mode`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --locality-penalty-scale 0.25 --locality-remote-fraction 0.5`, and `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --use-token-locality --locality-penalty-scale 0.25` all reported `weights_match=true`, `ids_match=true`, `counts_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: Four serialized runs reported `avg_ms=0.044139808`, `0.046986272`, `0.045068672`, and `0.046001888`; mean `avg_ms=0.045549160` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs current accepted Round 7: Mean `+0.001089752 ms` (`+2.5%`, slower) versus Round 7 mean `avg_ms=0.044459408`.
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: The first run was faster, but it did not reproduce. The accepted 4-warp CTA shape remains better for the default benchmark.
+
+## Second Plateau
+- Date: 2026-05-28
+- Plateau condition: Five additional directions after Round 7 did not produce a stable improvement.
+- Current accepted state: Round 7, commit `8617a7195`, mean `avg_ms=0.044459408`.
+- Best observed outlier after Round 7: Round 10 third run `avg_ms=0.043954912`, but the four-run mean was slower than Round 7 and was not accepted.
+- Notes: The failed directions covered final-selection algorithm shape, disabled-locality gating, duplicate subsample selection work, and CTA geometry. The current evidence points to Round 7 being a local plateau for the default `4096 x 128`, `top_k=8`, bf16 benchmark.
+
 ## Current Accepted State
 - Date: 2026-05-28
 - Accepted rounds in this fresh log: Round 2 and Round 7.
