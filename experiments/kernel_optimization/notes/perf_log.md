@@ -36,3 +36,47 @@ Fresh log started on 2026-05-28.
 - Decision: Accepted.
 - Commit: This commit.
 - Notes: `cuobjdump --dump-resource-usage` showed the default bf16/int32 128-expert warp-specialized instantiation at `REG:40 STACK:272`, down from the baseline `REG:40 STACK:320`.
+
+### Round 3
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Single change made: Relaxed the warp-specialized `__launch_bounds__` second argument from `12` to `11` after the accepted local-index stack reduction.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --random-mode`, and `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --locality-penalty-scale 0.25 --locality-remote-fraction 0.5` all reported `weights_match=true`, `ids_match=true`, `counts_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: First run `avg_ms=0.043662432`, confirmation `avg_ms=0.045284992`, third run `avg_ms=0.046294112` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs current accepted Round 2: Unstable and rejected; confirmation was `+0.000420832 ms` (`+0.9%`, slower) versus Round 2 confirmation `avg_ms=0.044864160`, and the third run was `+0.001429952 ms` (`+3.2%`, slower).
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: Relaxing the register target produced one fast outlier but did not reproduce. The 12-block launch bound remains the current accepted setting.
+
+### Round 4
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Single change made: Used `int8_t` local expert-index arrays for warp-specialized instantiations with `NUM_EXPERTS <= 128`, while keeping `int16_t` for larger expert counts.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --random-mode`, and `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --locality-penalty-scale 0.25 --locality-remote-fraction 0.5` all reported `weights_match=true`, `ids_match=true`, `counts_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: First run `avg_ms=0.045650784`, confirmation `avg_ms=0.043221408`, third run `avg_ms=0.044794880` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs current accepted Round 2: Effectively flat and noisy; the third run was only `-0.000069280 ms` (`-0.15%`) versus Round 2 confirmation `avg_ms=0.044864160`, while the first run was slower.
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: Resource usage improved for the default bf16/int32 128-expert instantiation (`REG:40 STACK:256` versus Round 2 `REG:40 STACK:272`), but measured latency did not show a stable enough win to keep the extra type specialization.
+
+### Round 5
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Single change made: Split deterministic and random-mode candidate score construction so deterministic mode uses `row_probs` directly instead of copying probabilities into `row_sel`.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --random-mode`, and `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --locality-penalty-scale 0.25 --locality-remote-fraction 0.5` all reported `weights_match=true`, `ids_match=true`, `counts_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: First run `avg_ms=0.043420896`, confirmation `avg_ms=0.046460448`, third run `avg_ms=0.048252448` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs current accepted Round 2: Unstable and rejected; confirmation was `+0.001596288 ms` (`+3.6%`, slower) versus Round 2 confirmation `avg_ms=0.044864160`, and the third run was `+0.003388288 ms` (`+7.6%`, slower).
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: Avoiding the deterministic `row_sel` copy did not compensate for the duplicated control flow and scheduling effects.
+
+## Plateau
+- Date: 2026-05-28
+- Plateau condition: Three consecutive post-Round-2 experiments did not produce a stable, meaningful improvement.
+- Current accepted state: Round 2, commit `4a5155284`, confirmation `avg_ms=0.044864160`.
+- Best observed outlier after Round 2: Round 4 confirmation `avg_ms=0.043221408`, but it did not reproduce and was not accepted.
+- Research note: Checked NVIDIA's Blackwell Tuning Guide and CUDA C++ Programming Guide after the plateau. The relevant official guidance still centers on occupancy, register allocation, launch bounds, and memory coalescing. That matches the measured behavior here: the accepted win reduced stack/local index storage, while launch-bound relaxation and deterministic branch specialization did not produce stable improvements.
+- Sources: https://docs.nvidia.com/cuda/archive/13.0.3/blackwell-tuning-guide/index.html and https://docs.nvidia.com/cuda/archive/13.0.2/cuda-c-programming-guide/index.html
