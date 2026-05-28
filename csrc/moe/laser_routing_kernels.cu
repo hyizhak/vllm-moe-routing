@@ -166,6 +166,8 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     static constexpr int ELTS_PER_WARP = WARP_SIZE_PARAM * VPT;
     static constexpr int ROWS_PER_WARP = ELTS_PER_WARP / ELTS_PER_ROW;
     static constexpr int ROWS_PER_CTA = WARPS_PER_CTA * ROWS_PER_WARP;
+    using LocalIndexType =
+        std::conditional_t<(NUM_EXPERTS <= 128), int8_t, int16_t>;
 
     static_assert(ELTS_PER_WARP % ELTS_PER_ROW == 0, "ELTS_PER_WARP must be divisible by ELTS_PER_ROW");
 
@@ -219,7 +221,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         row_work[ii] = row_probs[ii];
     }
 
-    int16_t baseline_idx[kMaxTopKSupported];
+    LocalIndexType baseline_idx[kMaxTopKSupported];
     float baseline_val[kMaxTopKSupported];
     float topk_mass = 0.f;
     float baseline_max = kNegInf;
@@ -383,7 +385,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         }
     }
 
-    int16_t candidate_idx[kMaxCandidatesSupported];
+    LocalIndexType candidate_idx[kMaxCandidatesSupported];
 #pragma unroll 1
     for (int c_idx = 0; c_idx < max_candidates; ++c_idx) {
         float max_val = kNegInf;

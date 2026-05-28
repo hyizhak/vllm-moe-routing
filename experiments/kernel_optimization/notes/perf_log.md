@@ -267,3 +267,19 @@ Fresh log started on 2026-05-28.
 - Decision: Accepted.
 - Commit: This commit.
 - Plot: `experiments/kernel_optimization/notes/plots/laser_routing_mixtral_memory_layout_2026-05-28.svg`
+
+### Round 17
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Reduce per-row register footprint for Qwen's 128-expert comm-only shape.
+- Single change made: Store local expert IDs in the warp-specialized kernel's short-lived baseline and candidate arrays as `int8_t` when `NUM_EXPERTS <= 128`, falling back to `int16_t` for larger expert counts. Global output indices are unchanged.
+- Target config: `--num-experts 128 --top-k 8 --max-candidates 16 --m-choices {9..14} --epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --dtype bfloat16`.
+- Baseline Qwen sweep: current 16-byte row layout with `int16_t` local IDs reported `avg_ms=0.037273056`, `0.035125824`, `0.036219744`, `0.035519328`, `0.035256320`, and `0.036152896`; mean `avg_ms=0.035924528`.
+- Correctness check: strict Qwen target float32 and strict Mixtral target float32 both reported `weights_match=true`, `ids_match=true`, `counts_match=true`.
+- Target benchmark result: final Qwen sweep reported `avg_ms=0.033936320`, `0.034446016`, `0.034649440`, `0.034900192`, `0.034742272`, and `0.035272928`; mean `avg_ms=0.034657861`.
+- Delta vs Qwen baseline: `-0.001266667 ms` (`-3.5%`, faster) versus `avg_ms=0.035924528`.
+- Rejected Qwen memory trial: 8-byte row loads reduced per-thread vector width but cut rows per warp; the full Qwen sweep slowed to mean `avg_ms=0.038667638`.
+- Rejected Qwen memory trial: 32-byte row loads increased rows per warp but slowed representative points, with `m=9 avg_ms=0.038830496` and `m=12 avg_ms=0.038954144`.
+- Decision: Accepted.
+- Commit: This commit.
+- Plot: `experiments/kernel_optimization/notes/plots/laser_routing_qwen_memory_layout_2026-05-28.svg`
