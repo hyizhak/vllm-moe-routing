@@ -249,4 +249,21 @@ Fresh log started on 2026-05-28.
 - Fallback update: The Python fallback now also skips dynamic-load tensor construction in `comm_cost_only`.
 - Validation: `python -m py_compile vllm/model_executor/layers/fused_moe/layer.py` passed. Focused CUDA smoke tests passed for deterministic comm-only static locality, deterministic non-comm, and random non-comm. The deterministic smoke tests confirmed `_laser_select_noise_cache` and `_laser_token_owner_ranks_cache` remain `None`; random mode still allocates `select_noise` as expected.
 - Decision: Accepted.
+- Commit: `d89de85e1`
+
+## Memory Arrangement Rounds
+
+### Round 16
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Use a register-backed row layout for Mixtral's 8-expert comm-only shape instead of the generic shared-memory row kernel.
+- Single change made: Enabled the existing warp-specialized `laserRoutingSoftmax` path for `num_experts == 8`, while keeping `16` and `32` experts on the generic path until separately measured. For 8 experts, this packs 32 rows per warp with one thread owning the full 8-expert row, avoiding the generic path's one 256-thread block and dynamic shared-memory layout per row.
+- Target config: `--num-experts 8 --top-k 2 --max-candidates 6 --m-choices 3 --epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --dtype bfloat16`.
+- Baseline benchmark result: current generic path reported `avg_ms=0.056004480` for the target config. Strict float32 correctness for the baseline reported `weights_match=true`, `ids_match=true`, `counts_match=true`; bf16 baseline reported a mismatch against the torch reference.
+- Correctness check: strict target float32 passed, strict target random-mode float32 passed, default 128-expert check passed, and strict 8-expert token-locality float32 passed.
+- Target benchmark result: five runs reported `avg_ms=0.023087712`, `0.022801376`, `0.023013664`, `0.023748032`, and `0.030011968`; mean `avg_ms=0.024532550`. Four of five p50 samples stayed between `0.022688000` and `0.023520000`.
+- Delta vs target baseline: `-0.031471930 ms` (`-56.2%`, faster) versus `avg_ms=0.056004480`.
+- 128-expert target sanity benchmark: one run reported `avg_ms=0.036357120`; the launcher condition leaves the 128-expert path unchanged.
+- Decision: Accepted.
 - Commit: This commit.
+- Plot: `experiments/kernel_optimization/notes/plots/laser_routing_mixtral_memory_layout_2026-05-28.svg`
