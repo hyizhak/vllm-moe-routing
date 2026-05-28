@@ -80,3 +80,34 @@ Fresh log started on 2026-05-28.
 - Best observed outlier after Round 2: Round 4 confirmation `avg_ms=0.043221408`, but it did not reproduce and was not accepted.
 - Research note: Checked NVIDIA's Blackwell Tuning Guide and CUDA C++ Programming Guide after the plateau. The relevant official guidance still centers on occupancy, register allocation, launch bounds, and memory coalescing. That matches the measured behavior here: the accepted win reduced stack/local index storage, while launch-bound relaxation and deterministic branch specialization did not produce stable improvements.
 - Sources: https://docs.nvidia.com/cuda/archive/13.0.3/blackwell-tuning-guide/index.html and https://docs.nvidia.com/cuda/archive/13.0.2/cuda-c-programming-guide/index.html
+
+### Round 6
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Algorithmic reuse in deterministic candidate selection.
+- Single change made: In deterministic mode, prefilled `candidate_idx[0:top_k]` from the already-computed baseline top-k and selected only the remaining `max_candidates - top_k` candidates from non-baseline experts.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --random-mode`, and `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --locality-penalty-scale 0.25 --locality-remote-fraction 0.5` all reported `weights_match=true`, `ids_match=true`, `counts_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: First run `avg_ms=0.045829024`, confirmation `avg_ms=0.044235232`, third run `avg_ms=0.044765856` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`.
+- Delta vs current accepted Round 2: Rejected as marginal/noisy; the mean of the three runs was `0.044943371`, slightly slower than Round 2 confirmation `avg_ms=0.044864160`.
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: This reduced the default bf16/int32 128-expert instantiation to `REG:40 STACK:256`, but the reduced candidate-selection work did not translate into a stable latency win.
+
+### Round 7
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Hoist uniform token-locality control flow out of the per-element preload loop.
+- Single change made: Split the warp-specialized `row_locality_costs` preload into `use_token_locality` and non-token-locality loops so the default non-token-locality path no longer evaluates that branch for every local expert element.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --random-mode`, `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --locality-penalty-scale 0.25 --locality-remote-fraction 0.5`, and `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --use-token-locality --locality-penalty-scale 0.25` all reported `weights_match=true`, `ids_match=true`, `counts_match=true`.
+- Benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --warmup 100 --iters 1000`
+- Benchmark result: Four runs reported `avg_ms=0.045304224`, `0.044402848`, `0.043605696`, and `0.044524864` on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`; mean `avg_ms=0.044459408`.
+- Delta vs current accepted Round 2: Mean `-0.000404752 ms` (`-0.9%`) versus Round 2 confirmation `avg_ms=0.044864160`.
+- Decision: Accepted.
+- Commit: This commit.
+- Notes: Resource usage for the default bf16/int32 128-expert instantiation stayed at `REG:40 STACK:272`; the gain appears to come from simpler non-token-locality preload control flow rather than lower register or stack usage.
+
+## Current Accepted State
+- Date: 2026-05-28
+- Accepted rounds in this fresh log: Round 2 and Round 7.
+- Latest accepted benchmark: Round 7 mean `avg_ms=0.044459408` over four `--warmup 100 --iters 1000` runs.

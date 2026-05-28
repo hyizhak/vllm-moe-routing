@@ -307,20 +307,34 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     float row_locality_costs[VPT];
     const int token_owner_rank =
         use_token_locality ? token_owner_ranks[thread_row] : -1;
+    if (use_token_locality) {
 #pragma unroll
-    for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
-         ++ldg, col += COLS_PER_GROUP_LDG) {
+        for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
+             ++ldg, col += COLS_PER_GROUP_LDG) {
 #pragma unroll
-        for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
-            if constexpr (!COMM_ONLY) {
-                row_loads[ldg * ELTS_PER_LDG + ii] = loads[col + ii];
+            for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+                const int local_idx = ldg * ELTS_PER_LDG + ii;
+                if constexpr (!COMM_ONLY) {
+                    row_loads[local_idx] = loads[col + ii];
+                }
+                row_locality_costs[local_idx] =
+                    expert_locality_ranks[col + ii] == token_owner_rank
+                        ? 0.0f
+                        : 1.0f;
             }
-            row_locality_costs[ldg * ELTS_PER_LDG + ii] =
-                use_token_locality
-                    ? (expert_locality_ranks[col + ii] == token_owner_rank
-                           ? 0.0f
-                           : 1.0f)
-                    : locality_costs[col + ii];
+        }
+    } else {
+#pragma unroll
+        for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
+             ++ldg, col += COLS_PER_GROUP_LDG) {
+#pragma unroll
+            for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+                const int local_idx = ldg * ELTS_PER_LDG + ii;
+                if constexpr (!COMM_ONLY) {
+                    row_loads[local_idx] = loads[col + ii];
+                }
+                row_locality_costs[local_idx] = locality_costs[col + ii];
+            }
         }
     }
 
