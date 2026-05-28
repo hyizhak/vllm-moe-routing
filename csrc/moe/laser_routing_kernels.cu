@@ -432,11 +432,23 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         use_all_candidates = candidate_count <= m_choices;
     }
 
+    uint32_t subset_local_mask = 0u;
     if (use_all_candidates) {
 #pragma unroll
         for (int s_idx = 0; s_idx < kMaxMChoicesSupported; ++s_idx) {
             if (s_idx >= m_choices) break;
-            baseline_idx[s_idx] = candidate_idx[s_idx];
+            const int idx = candidate_idx[s_idx];
+            baseline_idx[s_idx] = idx;
+            if (idx < 0) {
+                continue;
+            }
+            const int owner_thread = (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
+            if (thread_group_idx == owner_thread) {
+                const int ldg = idx / COLS_PER_GROUP_LDG;
+                const int offset = idx % ELTS_PER_LDG;
+                const int local_idx = ldg * ELTS_PER_LDG + offset;
+                subset_local_mask |= (1u << local_idx);
+            }
         }
     } else {
         // Subsample m_choices using subsample_noise on candidate set.
@@ -473,21 +485,20 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                 baseline_idx[s_idx] = -1;
             }
         }
-    }
 
-    uint32_t subset_local_mask = 0u;
 #pragma unroll 1
-    for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
-        const int idx = baseline_idx[s_idx];
-        if (idx < 0) {
-            continue;
-        }
-        const int owner_thread = (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
-        if (thread_group_idx == owner_thread) {
-            const int ldg = idx / COLS_PER_GROUP_LDG;
-            const int offset = idx % ELTS_PER_LDG;
-            const int local_idx = ldg * ELTS_PER_LDG + offset;
-            subset_local_mask |= (1u << local_idx);
+        for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
+            const int idx = baseline_idx[s_idx];
+            if (idx < 0) {
+                continue;
+            }
+            const int owner_thread = (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
+            if (thread_group_idx == owner_thread) {
+                const int ldg = idx / COLS_PER_GROUP_LDG;
+                const int offset = idx % ELTS_PER_LDG;
+                const int local_idx = ldg * ELTS_PER_LDG + offset;
+                subset_local_mask |= (1u << local_idx);
+            }
         }
     }
 

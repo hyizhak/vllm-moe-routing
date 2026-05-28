@@ -211,5 +211,20 @@ Fresh log started on 2026-05-28.
 - Delta vs clean target baseline: `-0.000563770 ms` (`-1.5%`, faster) versus target baseline mean `avg_ms=0.036554176`.
 - Default benchmark sanity check: one default run reported `avg_ms=0.044706656`, close to the current Round 7 default mean `avg_ms=0.044459408`.
 - Decision: Accepted.
+- Commit: `8f92472ba`
+- Plot: `experiments/kernel_optimization/notes/plots/laser_routing_comm_only_locality_2026-05-28.svg`
+
+### Round 14
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Fuse subset mask construction into the comm-only candidate-count skip path.
+- Single change made: For rows where Round 13 skips subsampling and reuses all valid candidates, build `subset_local_mask` while copying candidate IDs into the subset buffer. The normal subsampling path still builds the mask after top-`m_choices` selection.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit`, `--random-mode`, `--locality-penalty-scale 0.25 --locality-remote-fraction 0.5`, `--use-token-locality --locality-penalty-scale 0.25`, and strict target float32 `--epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --dtype float32` all passed.
+- Target benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --warmup 100 --iters 1000`
+- Target benchmark result: five runs reported `avg_ms=0.034289920`, `0.034071936`, `0.036983296`, `0.034152416`, and `0.034357280`; mean `avg_ms=0.034770970`.
+- Delta vs Round 13 target mean: `-0.001219436 ms` (`-3.4%`, faster) versus `avg_ms=0.035990406`.
+- Delta vs clean target baseline: `-0.001783206 ms` (`-4.9%`, faster) versus `avg_ms=0.036554176`.
+- Default benchmark sanity check: one default run reported `avg_ms=0.044849344`, close to the current Round 7 default mean `avg_ms=0.044459408`.
+- Decision: Accepted.
 - Commit: This commit.
 - Plot: `experiments/kernel_optimization/notes/plots/laser_routing_comm_only_locality_2026-05-28.svg`
