@@ -5,6 +5,7 @@
  */
 #include <type_traits>
 #include <cfloat>
+#include <cstdint>
 #include <torch/all.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -218,7 +219,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         row_work[ii] = row_probs[ii];
     }
 
-    int baseline_idx[kMaxTopKSupported];
+    int16_t baseline_idx[kMaxTopKSupported];
     float baseline_val[kMaxTopKSupported];
     float topk_mass = 0.f;
     float baseline_max = kNegInf;
@@ -368,7 +369,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         }
     }
 
-    int candidate_idx[kMaxCandidatesSupported];
+    int16_t candidate_idx[kMaxCandidatesSupported];
 #pragma unroll 1
     for (int c_idx = 0; c_idx < max_candidates; ++c_idx) {
         float max_val = kNegInf;
