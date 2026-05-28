@@ -226,5 +226,17 @@ Fresh log started on 2026-05-28.
 - Delta vs clean target baseline: `-0.001783206 ms` (`-4.9%`, faster) versus `avg_ms=0.036554176`.
 - Default benchmark sanity check: one default run reported `avg_ms=0.044849344`, close to the current Round 7 default mean `avg_ms=0.044459408`.
 - Decision: Accepted.
-- Commit: This commit.
+- Commit: `dff753802`
 - Plot: `experiments/kernel_optimization/notes/plots/laser_routing_comm_only_locality_2026-05-28.svg`
+
+### Round 15
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Avoid the post-extraction candidate-count scan.
+- Single change made: Counted valid candidates inside the candidate extraction loop instead of scanning `candidate_idx` afterward.
+- Correctness check: strict target float32 `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit --epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --dtype float32` passed.
+- Target benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --warmup 100 --iters 1000`
+- Target benchmark result: three runs reported `avg_ms=0.034103872`, `0.036828608`, and `0.036019136`; mean `avg_ms=0.035650539`.
+- Delta vs Round 14 target mean: `+0.000879569 ms` (`+2.5%`, slower) versus `avg_ms=0.034770970`.
+- Decision: Rejected and reverted.
+- Commit: None
