@@ -421,38 +421,57 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         }
     }
 
-    // Subsample m_choices using subsample_noise on candidate set.
-    float cand_scores[kMaxCandidatesSupported];
-    const InputType* sub_row_ptr = subsample_noise + thread_row * ELTS_PER_ROW;
-#pragma unroll
-    for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
-        if (c_idx < max_candidates) {
-            const int idx = candidate_idx[c_idx];
-            cand_scores[c_idx] = (idx >= 0) ? toFloat(sub_row_ptr[idx]) : kNegInf;
-        } else {
-            cand_scores[c_idx] = kNegInf;
-        }
-    }
-
-    // Reuse baseline_idx as subset indices.
-#pragma unroll 1
-    for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
-        float best_val = kNegInf;
-        int best_pos = -1;
+    bool use_all_candidates = false;
+    if constexpr (COMM_ONLY) {
+        int candidate_count = 0;
 #pragma unroll
         for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
             if (c_idx >= max_candidates) break;
-            float val = cand_scores[c_idx];
-            if (val > best_val || (val == best_val && c_idx < best_pos)) {
-                best_val = val;
-                best_pos = c_idx;
+            candidate_count += candidate_idx[c_idx] >= 0 ? 1 : 0;
+        }
+        use_all_candidates = candidate_count <= m_choices;
+    }
+
+    if (use_all_candidates) {
+#pragma unroll
+        for (int s_idx = 0; s_idx < kMaxMChoicesSupported; ++s_idx) {
+            if (s_idx >= m_choices) break;
+            baseline_idx[s_idx] = candidate_idx[s_idx];
+        }
+    } else {
+        // Subsample m_choices using subsample_noise on candidate set.
+        float cand_scores[kMaxCandidatesSupported];
+        const InputType* sub_row_ptr = subsample_noise + thread_row * ELTS_PER_ROW;
+#pragma unroll
+        for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
+            if (c_idx < max_candidates) {
+                const int idx = candidate_idx[c_idx];
+                cand_scores[c_idx] = (idx >= 0) ? toFloat(sub_row_ptr[idx]) : kNegInf;
+            } else {
+                cand_scores[c_idx] = kNegInf;
             }
         }
-        if (best_pos >= 0 && best_val > kNegInf * 0.5f) {
-            baseline_idx[s_idx] = candidate_idx[best_pos];
-            cand_scores[best_pos] = kNegInf;
-        } else {
-            baseline_idx[s_idx] = -1;
+
+        // Reuse baseline_idx as subset indices.
+#pragma unroll 1
+        for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
+            float best_val = kNegInf;
+            int best_pos = -1;
+#pragma unroll
+            for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
+                if (c_idx >= max_candidates) break;
+                float val = cand_scores[c_idx];
+                if (val > best_val || (val == best_val && c_idx < best_pos)) {
+                    best_val = val;
+                    best_pos = c_idx;
+                }
+            }
+            if (best_pos >= 0 && best_val > kNegInf * 0.5f) {
+                baseline_idx[s_idx] = candidate_idx[best_pos];
+                cand_scores[best_pos] = kNegInf;
+            } else {
+                baseline_idx[s_idx] = -1;
+            }
         }
     }
 

@@ -183,3 +183,33 @@ Fresh log started on 2026-05-28.
 - Date: 2026-05-28
 - Accepted rounds in this fresh log: Round 2 and Round 7.
 - Latest accepted benchmark: Round 7 mean `avg_ms=0.044459408` over four `--warmup 100 --iters 1000` runs.
+
+## Epsilon=1 Comm-only Locality Target
+- Date: 2026-05-28
+- Target config: `--epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --dtype bfloat16`.
+- Rationale: This matches the comm-only LASER configuration used by the experiment helpers more closely than the evaluator default `t_fix=0.15`.
+- Ground truth note: strict float32 target checks report `weights_match=true`, `ids_match=true`, `counts_match=true`. bf16 target benchmarks report `weights_match=true` and `ids_match=false` from equal-weight tie swaps; these are not counted as semantic failures for latency sampling.
+- Clean Round 7 target baseline: two runs reported `avg_ms=0.036951968` and `0.036156384`; mean `avg_ms=0.036554176`.
+- Earlier zero-locality comm-only baseline (`t_fix=0.15`, `locality_penalty_scale=0`): two runs reported `avg_ms=0.039257344` and `0.039114496`; mean `avg_ms=0.039185920`.
+- Rejected zero-locality trial, epsilon=1 fallback elision: three runs reported mean `avg_ms=0.040688939`, slower than the zero-locality baseline.
+- Rejected zero-locality trial, guard disabled locality preload when `locality_penalty_scale == 0`: one run reported `avg_ms=0.040068192`, slower than the zero-locality baseline.
+- Rejected zero-locality trial, direct locality lookup in comm-only final subset scoring: one zero-locality run reported `avg_ms=0.039205024`, effectively flat; one non-zero locality `t_fix=0.15` run reported `avg_ms=0.039130880`, slower than the clean non-zero locality baseline.
+- Rejected launch-bound trial, `COMM_ONLY ? 16 : 12`: zero-locality mean improved to `avg_ms=0.038470744`, but non-zero locality was unstable. At the real `t_fix=0.4` target, three runs reported `0.036348224`, `0.036713568`, and `0.039726368`; mean `avg_ms=0.037596053`, slower and noisy.
+- Clean non-zero locality baseline at evaluator default `t_fix=0.15`: three runs reported `avg_ms=0.039487552`, `0.038015136`, and `0.037726720`; mean `avg_ms=0.038409803`.
+- Rejected non-zero locality trial, binary locality mask in comm-only: two `t_fix=0.15` runs reported mean `avg_ms=0.039050688`, slower/noisy.
+- Rejected non-zero locality trial, shrink `row_loads` stack storage in comm-only: one `t_fix=0.15` run reported `avg_ms=0.039756320`, slower.
+- Rejected target trial, early-stop candidate extraction once no valid candidate remains: strict correctness passed, but one target run reported `avg_ms=0.053945056`, much slower.
+
+### Round 13
+- Date: 2026-05-28
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Avoid redundant subsampling in comm-only rows with small threshold candidate sets.
+- Single change made: After candidate extraction, count valid candidates for `COMM_ONLY` specializations. If `candidate_count <= m_choices`, reuse all candidates directly as the sampled subset and skip the `subsample_noise` loads plus top-`m_choices` subsampling loop.
+- Correctness check: `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends jit`, `--random-mode`, `--locality-penalty-scale 0.25 --locality-remote-fraction 0.5`, `--use-token-locality --locality-penalty-scale 0.25`, and strict target float32 `--epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --dtype float32` all passed.
+- Target benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --warmup 100 --iters 1000`
+- Target benchmark result: five runs reported `avg_ms=0.035280864`, `0.036555712`, `0.036680704`, `0.035707520`, and `0.035727232`; mean `avg_ms=0.035990406`.
+- Delta vs clean target baseline: `-0.000563770 ms` (`-1.5%`, faster) versus target baseline mean `avg_ms=0.036554176`.
+- Default benchmark sanity check: one default run reported `avg_ms=0.044706656`, close to the current Round 7 default mean `avg_ms=0.044459408`.
+- Decision: Accepted.
+- Commit: This commit.
+- Plot: `experiments/kernel_optimization/notes/plots/laser_routing_comm_only_locality_2026-05-28.svg`
