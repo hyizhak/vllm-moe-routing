@@ -1,0 +1,71 @@
+# General Evaluation Settings
+evaluation:
+  model: vllm
+  tasks:
+    - gsm8k
+    - arc_easy
+    - arc_challenge
+    - mmlu
+    - humaneval_instruct
+  batch_size: auto
+  limit: null
+  num_fewshot: 0
+  apply_chat_template: true
+  chat_template: |
+    {% for message in messages %}{% if loop.first %}<|begin_of_text|>{% endif %}{% set role = 'ipython' if message['role'] == 'tool' else message['role'] %}<|header_start|>{{ role }}<|header_end|>
+
+    {{ message['content'] | trim }}<|eot|>{% endfor %}{% if add_generation_prompt %}<|header_start|>assistant<|header_end|>
+
+    {% endif %}
+  system_prompt: |
+    You are a highly knowledgeable assistant. When answering multiple-choice questions,
+    only output the final answer as a single capital letter (A, B, C, or D).
+    For math word problems, output only the final numeric answer.
+  task_system_prompts:
+    gsm8k: |
+      You are a helpful assistant. Solve the following problem step-by-step and you must provide the final answer in the end. 
+      Reminder: only include the final numeric answer on the last line
+    arc_easy: |
+      You are a highly knowledgeable assistant. Please choose the best answer to the following question. 
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+    arc_challenge: |
+      You are a highly knowledgeable assistant. Please choose the best answer to the following question. 
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+    mmlu: |
+      You are a highly knowledgeable assistant. Please choose the best answer to the following question. 
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+    humaneval_instruct: |
+      You are an intelligent programming assistant. Complete the python function provided. Return only the code logic inside the function. Do not include any explanations.
+  output_path: ./llama4-laser-comm-only-e1-t04-8-3-results
+
+# vLLM Model Arguments
+vllm_args:
+  pretrained: nvidia/Llama-4-Scout-17B-16E-Instruct-FP8
+  tensor_parallel_size: 1
+  data_parallel_size: 2
+  enable_expert_parallel: true
+  dtype: auto
+  gpu_memory_utilization: 0.9
+  trust_remote_code: true
+  max_model_len: 4096
+  limit_mm_per_prompt:
+    image: 0
+  # enforce_eager: true
+  additional_config:
+    laser_configs:
+      early:
+        epsilon_high: 1.0
+        t_fix: 0.4
+      middle:
+        epsilon_high: 1.0
+        t_fix: 0.4
+      final:
+        epsilon_high: 1.0
+        t_fix: 0.4
+      max_candidates: 8
+      m_choices: 3
+      noise_multiplier: 0.0
+      chunk_size: 32
+      enable_locality: true
+      locality_bias: 5.0
+      comm_cost_only: true

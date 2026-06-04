@@ -99,19 +99,19 @@ MODEL_ROUTING_CONFIGS = {
         "I_max": 1.7,
     },
     "deepseek": {
-        "model_path": "deepseek-ai/DeepSeek-V2-Lite-Chat",
+        "model_path": "deepseek-ai/deepseek-moe-16b-chat",
         "laser_stage_params": {
             "early": {"epsilon_high": 1, "t_fix": 0.4},
             "middle": {"epsilon_high": 1, "t_fix": 0.4},
             "final": {"epsilon_high": 1, "t_fix": 0.4},
         },
         "laser_common_params": {
-            "max_candidates": 24,
+            "max_candidates": 12,
             "noise_multiplier": 0.0,
             "chunk_size": 32,
         },
-        "candidate_m_values": [9, 12, 15],
-        "num_layers": 27,
+        "candidate_m_values": [7, 8, 9],
+        "num_layers": 28,
         "warmup_steps": 5,
         "I_max": 12,
     },
@@ -132,6 +132,23 @@ MODEL_ROUTING_CONFIGS = {
         "warmup_steps": 5,
         "I_max": 12.2,
     },
+    "llama4": {
+        "model_path": "nvidia/Llama-4-Scout-17B-16E-Instruct-FP8",
+        "laser_stage_params": {
+            "early": {"epsilon_high": 1, "t_fix": 0.4},
+            "middle": {"epsilon_high": 1, "t_fix": 0.4},
+            "final": {"epsilon_high": 1, "t_fix": 0.4},
+        },
+        "laser_common_params": {
+            "max_candidates": 8,
+            "noise_multiplier": 0.0,
+            "chunk_size": 32,
+        },
+        "candidate_m_values": [2, 3, 4],
+        "num_layers": 48,
+        "warmup_steps": 5,
+        "I_max": 16.2,
+    },
 }
 
 PLOT_MODEL_CONFIGS = {
@@ -148,12 +165,12 @@ MODEL_NUM_LAYERS = {
     name: cfg["num_layers"] for name, cfg in MODEL_ROUTING_CONFIGS.items()
 }
 
-# Preserve the older throughput/analyze layouts; deepseek differs from the
-# routing sweep defaults in existing result folders.
+# Preserve the older throughput/analyze layouts used by the plotting scripts.
 THROUGHPUT_MODEL_LASER_CM = {
     "mixtral": {"c": 6, "m_list": [3, 4, 5]},
-    "deepseek": {"c": 10, "m_list": [7, 8, 9]},
+    "deepseek": {"c": 12, "m_list": [7, 8, 9]},
     "qwen": {"c": 16, "m_list": [9, 10, 11, 12, 13, 14]},
+    "llama4": {"c": 8, "m_list": [2, 3, 4]},
 }
 
 ANALYZE_MODEL_VARIANTS = {
@@ -165,9 +182,9 @@ ANALYZE_MODEL_VARIANTS = {
     ],
     "deepseek": [
         "",
-        "laser-10-7",
-        "laser-10-8",
-        "laser-10-9",
+        "laser-12-7",
+        "laser-12-8",
+        "laser-12-9",
     ],
     "qwen": [
         "",
@@ -175,6 +192,12 @@ ANALYZE_MODEL_VARIANTS = {
         "laser-16-10",
         "laser-16-11",
         "laser-16-12",
+    ],
+    "llama4": [
+        "",
+        "laser-8-2",
+        "laser-8-3",
+        "laser-8-4",
     ],
 }
 
@@ -407,17 +430,20 @@ def infer_step_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def parse_benchmark_filename(fname: str) -> dict[str, Any] | None:
-    pattern = r"bench_io(\d+)x(\d+)_mc(\d+)_np(\d+)_ar(\d+)_([^.]+)\.json"
+    pattern = r"bench_io(\d+)x(\d+)_mc(\d+)_np(\d+)_ar(\d+(?:\.\d+)?)_([^.]+)\.json"
     match = re.match(pattern, fname)
     if not match:
         return None
     input_len, output_len, conc, nprompts, ar, dataset = match.groups()
+    arrival_rate = float(ar)
+    if arrival_rate.is_integer():
+        arrival_rate = int(arrival_rate)
     return {
         "input_len": int(input_len) if input_len != "0" else "dataset_defined",
         "output_len": int(output_len) if output_len != "0" else "dataset_defined",
         "concurrency": int(conc),
         "num_prompts": int(nprompts),
-        "arrival_rate": int(ar),
+        "arrival_rate": arrival_rate,
         "dataset": dataset,
     }
 

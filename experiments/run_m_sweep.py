@@ -35,6 +35,30 @@ DEFAULT_WORKLOAD = {
     "request_duration": 120,
 }
 
+ALL2ALL_BACKEND_CHOICES = (
+    "naive",
+    "pplx",
+    "deepep_high_throughput",
+    "deepep_low_latency",
+    "allgather_reducescatter",
+    "flashinfer_all2allv",
+)
+
+ALL2ALL_BACKEND_LABELS = {
+    "allgather_reducescatter": "agrs",
+    "deepep_high_throughput": "deepep-ht",
+    "deepep_low_latency": "deepep-ll",
+    "flashinfer_all2allv": "flashinfer-a2av",
+}
+
+CUDAGRAPH_MODE_CHOICES = (
+    "none",
+    "piecewise",
+    "full",
+    "full_decode_only",
+    "full_and_piecewise",
+)
+
 
 def parse_int_pair(text: str) -> list[int]:
     for sep in ("x", ",", ":"):
@@ -55,6 +79,18 @@ def parse_int_items(items: list[str] | None) -> list[int] | None:
             part = part.strip()
             if part:
                 values.append(int(part))
+    return values
+
+
+def parse_float_items(items: list[str] | None) -> list[float] | None:
+    if items is None:
+        return None
+    values: list[float] = []
+    for item in items:
+        for part in item.split(","):
+            part = part.strip()
+            if part:
+                values.append(float(part))
     return values
 
 
@@ -106,10 +142,37 @@ def parallelism_label(args: argparse.Namespace) -> str:
     if args.parallelism_label:
         return args.parallelism_label
     if args.enable_expert_parallel and args.data_parallel_size > 1:
-        return f"dpep{args.data_parallel_size}"
+        label = f"dpep{args.data_parallel_size}"
+        all2all_backend = selected_all2all_backend(args)
+        if all2all_backend:
+            backend_label = ALL2ALL_BACKEND_LABELS.get(
+                all2all_backend,
+                sanitize_tag(all2all_backend),
+            )
+            label = f"{label}-{backend_label}"
+        return label
     if args.tensor_parallel_size > 1:
         return f"tp{args.tensor_parallel_size}"
     return "single"
+
+
+def serve_extra_all2all_backend(args: argparse.Namespace) -> str | None:
+    extra_args = args.serve_extra_args or []
+    for idx, arg in enumerate(extra_args):
+        if arg == "--all2all-backend":
+            return extra_args[idx + 1] if idx + 1 < len(extra_args) else ""
+        if arg.startswith("--all2all-backend="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def selected_all2all_backend(args: argparse.Namespace) -> str | None:
+    return serve_extra_all2all_backend(args) or args.all2all_backend
+
+
+def serve_extra_has_cudagraph_mode(args: argparse.Namespace) -> bool:
+    extra_args = args.serve_extra_args or []
+    return any(arg.startswith("-O.cudagraph_mode") for arg in extra_args)
 
 
 def variant_tag(args: argparse.Namespace, max_candidates: int, m_choices: int) -> str:
@@ -155,9 +218,8 @@ def build_server_cmd(
     args: argparse.Namespace,
     model_path: str,
     served_model_name: str,
-    laser_config: dict[str, Any],
+    laser_config: dict[str, Any] | None,
 ) -> list[str]:
-    additional_config = json.dumps({"laser_configs": laser_config})
     cmd = [
         "vllm",
         "serve",
@@ -166,9 +228,10 @@ def build_server_cmd(
         str(args.port),
         "--data-parallel-size",
         str(args.data_parallel_size),
-        "--additional-config",
-        additional_config,
     ]
+    if laser_config is not None:
+        additional_config = json.dumps({"laser_configs": laser_config})
+        cmd += ["--additional-config", additional_config]
 
     if args.host:
         cmd += ["--host", args.host]
@@ -178,8 +241,16 @@ def build_server_cmd(
         cmd.append("--no-enable-prefix-caching")
     if args.enable_expert_parallel:
         cmd.append("--enable-expert-parallel")
+        if args.all2all_backend and serve_extra_all2all_backend(args) is None:
+            cmd += ["--all2all-backend", args.all2all_backend]
+    if args.cudagraph_mode and not serve_extra_has_cudagraph_mode(args):
+        cmd.append(f"-O.cudagraph_mode={args.cudagraph_mode.upper()}")
     if args.served_model_name:
         cmd += ["--served-model-name", served_model_name]
+    if args.model == "deepseek" or "deepseek-moe" in model_path:
+        cmd.append("--trust-remote-code")
+    if args.model == "llama4" or "Llama-4" in model_path:
+        cmd += ["--limit-mm-per-prompt", json.dumps({"image": 0})]
     if args.serve_extra_args:
         cmd += args.serve_extra_args
 
@@ -223,7 +294,7 @@ def start_server(
     args: argparse.Namespace,
     model_path: str,
     served_model_name: str,
-    laser_config: dict[str, Any],
+    laser_config: dict[str, Any] | None,
     log_path: Path,
 ) -> tuple[subprocess.Popen, Any]:
     cmd = build_server_cmd(args, model_path, served_model_name, laser_config)
@@ -268,8 +339,8 @@ def run_sweep(config_path: Path, result_dir: Path) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Start vLLM for each LASER m_choices value and run experiments/run_sweep.py "
-            "against the requested model and dataset."
+            "Start vLLM for a vanilla baseline and each LASER m_choices value, "
+            "then run experiments/run_sweep.py against the requested model and dataset."
         )
     )
     parser.add_argument("--model", required=True, help="Model alias or HF model id.")
@@ -311,6 +382,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-parallel-size", type=int, default=1)
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
     parser.add_argument(
+        "--all2all-backend",
+        choices=ALL2ALL_BACKEND_CHOICES,
+        default="deepep_low_latency",
+        help=(
+            "MoE all-to-all backend passed to vLLM serve when expert "
+            "parallelism is enabled. Defaults to deepep_low_latency for "
+            "LASER sweeps."
+        ),
+    )
+    parser.add_argument(
         "--enable-expert-parallel",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -319,6 +400,15 @@ def parse_args() -> argparse.Namespace:
         "--disable-prefix-caching",
         action=argparse.BooleanOptionalAction,
         default=True,
+    )
+    parser.add_argument(
+        "--cudagraph-mode",
+        choices=CUDAGRAPH_MODE_CHOICES,
+        default=None,
+        help=(
+            "Override vLLM compilation_config.cudagraph_mode, for example "
+            "'piecewise' to skip full decode CUDA graph capture."
+        ),
     )
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=8000)
@@ -344,13 +434,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--result-root",
         type=Path,
-        default=SCRIPT_DIR / "results",
+        default=SCRIPT_DIR / "new-results",
         help="Root directory for per-m result directories.",
     )
     parser.add_argument("--parallelism-label", default=None)
     parser.add_argument("--input-output", type=parse_int_pair, action="append")
     parser.add_argument("--concurrency-prompts", type=parse_int_pair, action="append")
-    parser.add_argument("--arrival-rates", nargs="+", type=int, default=None)
+    parser.add_argument("--arrival-rates", nargs="+", default=None)
     parser.add_argument(
         "--warmup-prompts",
         type=int,
@@ -362,6 +452,25 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=None,
         help="Measured duration in seconds for each finite-QPS run. Defaults to the template or 120.",
+    )
+    parser.add_argument(
+        "--include-vanilla",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Also run a vanilla/top-k baseline with no LASER additional_config. "
+            "Enabled by default."
+        ),
+    )
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help=(
+            "Number of measured sweep repetitions per server setting. "
+            "When greater than 1, results are written to repeat-N "
+            "subdirectories under each variant result directory."
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -379,6 +488,14 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     args.m_values = parse_int_items(args.m_values)
+    args.arrival_rates = parse_float_items(args.arrival_rates)
+    if args.cudagraph_mode and serve_extra_has_cudagraph_mode(args):
+        raise ValueError(
+            "Set CUDA graph mode with either --cudagraph-mode or "
+            "--serve-extra-args -O.cudagraph_mode=..., not both."
+        )
+    if args.repeats < 1:
+        raise ValueError("--repeats must be at least 1")
     if args.warmup_prompts is not None and args.warmup_prompts < 0:
         raise ValueError("--warmup-prompts must be non-negative")
     if args.request_duration is not None and args.request_duration <= 0:
@@ -396,16 +513,13 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="run-m-sweep-") as tmpdir:
         tmpdir_path = Path(tmpdir)
-        for m_choices in m_values:
-            run_tag = variant_tag(args, max_candidates, m_choices)
-            result_dir = result_root / (
-                f"{model_tag}-{run_tag}-{parallelism_label(args)}-results"
-            )
 
-            if result_dir.exists() and any(result_dir.iterdir()):
-                print(f"[Skip] Results for m={m_choices} already exist in {result_dir}. Skipping...")
-                continue
-
+        def run_setting(
+            setting_label: str,
+            result_dir: Path,
+            cfg_stem: str,
+            laser_config: dict[str, Any] | None,
+        ) -> None:
             result_dir.mkdir(parents=True, exist_ok=True)
 
             cfg = make_run_sweep_config(
@@ -416,22 +530,14 @@ def main() -> None:
                 dataset_entry,
                 args,
             )
-            cfg_path = tmpdir_path / f"combos_m{m_choices}.yaml"
+            cfg_path = tmpdir_path / f"{cfg_stem}.yaml"
             with cfg_path.open("w", encoding="utf-8") as f:
                 yaml.safe_dump(cfg, f, sort_keys=False)
 
-            laser_config = build_server_laser_config(
-                max_candidates=max_candidates,
-                m_choices=m_choices,
-                epsilon_high=args.epsilon_high,
-                t_fix=args.t_fix,
-                mode=args.mode,
-                locality_bias=args.locality_bias,
-            )
             server_log = result_dir / "server.log"
 
             if args.dry_run:
-                print(f"\n[m={m_choices}] result_dir={result_dir}")
+                print(f"\n[{setting_label}] result_dir={result_dir}")
                 print(
                     "server_cmd: "
                     + shlex.join(
@@ -444,8 +550,14 @@ def main() -> None:
                     )
                 )
                 print(yaml.safe_dump(cfg, sort_keys=False).strip())
-                print(json.dumps({"laser_configs": laser_config}, indent=2))
-                continue
+                if laser_config is None:
+                    print("additional_config: <none>")
+                else:
+                    print(json.dumps({"laser_configs": laser_config}, indent=2))
+                if args.repeats > 1:
+                    for repeat_idx in range(1, args.repeats + 1):
+                        print(f"repeat_result_dir: {result_dir / f'repeat-{repeat_idx}'}")
+                return
 
             proc, log_f = start_server(
                 args,
@@ -456,10 +568,51 @@ def main() -> None:
             )
             try:
                 wait_for_server(args.base_url, proc, args.startup_timeout, server_log)
-                run_sweep(cfg_path, result_dir)
+                for repeat_idx in range(1, args.repeats + 1):
+                    repeat_result_dir = (
+                        result_dir
+                        if args.repeats == 1
+                        else result_dir / f"repeat-{repeat_idx}"
+                    )
+                    print(
+                        f"[{setting_label}] repeat {repeat_idx}/{args.repeats}: "
+                        f"{repeat_result_dir}"
+                    )
+                    run_sweep(cfg_path, repeat_result_dir)
             finally:
                 stop_server(proc, log_f)
                 time.sleep(args.sleep_after_stop)
+
+        if args.include_vanilla:
+            vanilla_result_dir = result_root / (
+                f"{model_tag}-{parallelism_label(args)}-results"
+            )
+            run_setting(
+                setting_label="vanilla",
+                result_dir=vanilla_result_dir,
+                cfg_stem="combos_vanilla",
+                laser_config=None,
+            )
+
+        for m_choices in m_values:
+            run_tag = variant_tag(args, max_candidates, m_choices)
+            result_dir = result_root / (
+                f"{model_tag}-{run_tag}-{parallelism_label(args)}-results"
+            )
+            laser_config = build_server_laser_config(
+                max_candidates=max_candidates,
+                m_choices=m_choices,
+                epsilon_high=args.epsilon_high,
+                t_fix=args.t_fix,
+                mode=args.mode,
+                locality_bias=args.locality_bias,
+            )
+            run_setting(
+                setting_label=f"m={m_choices}",
+                result_dir=result_dir,
+                cfg_stem=f"combos_m{m_choices}",
+                laser_config=laser_config,
+            )
 
 
 if __name__ == "__main__":

@@ -8,8 +8,6 @@ import yaml
 # Path to benchmark_serving.py
 BENCHMARK_SCRIPT = "utils/benchmark_serving.py"
 CONFIG_FILE = "combos.yaml"
-DEFAULT_WARMUP_PROMPTS = 256
-DEFAULT_REQUEST_DURATION = 120.0
 
 
 def run_benchmark(common_args, result_dir, dataset, dataset_path,
@@ -99,7 +97,7 @@ def main():
         default=None,
         help=(
             "Override warmup requests sent before each benchmark. "
-            f"Default: config warmup_prompts or {DEFAULT_WARMUP_PROMPTS}."
+            f"Default: config warmup_prompts or 0."
         ),
     )
     parser.add_argument(
@@ -108,7 +106,7 @@ def main():
         default=None,
         help=(
             "Override measured request duration in seconds for finite-QPS runs. "
-            f"Default: config request_duration or {DEFAULT_REQUEST_DURATION}."
+            f"Default: config request_duration or None."
         ),
     )
     args = parser.parse_args()
@@ -127,8 +125,8 @@ def main():
     io_pairs = cfg.get("input_output", [])
     cp_pairs = cfg.get("concurrency_prompts", [])
     arrival_rates = cfg.get("arrival_rate", [0])
-    warmup_prompts = cfg.get("warmup_prompts", DEFAULT_WARMUP_PROMPTS)
-    request_duration = cfg.get("request_duration", DEFAULT_REQUEST_DURATION)
+    warmup_prompts = cfg.get("warmup_prompts", 0)
+    request_duration = cfg.get("request_duration", None)
 
     if args.warmup_prompts is not None:
         warmup_prompts = args.warmup_prompts

@@ -224,6 +224,31 @@ def _generate_configs(
     return jobs
 
 
+def _result_key_for_task(task_name: str) -> str:
+    if task_name == "humaneval":
+        return "humaneval_instruct"
+    return task_name
+
+
+def _missing_result_tasks(result_path: Path, tasks: list[str]) -> list[str]:
+    if not result_path.exists():
+        return list(tasks)
+
+    try:
+        with result_path.open("r", encoding="utf-8") as handle:
+            all_results = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return list(tasks)
+
+    if not isinstance(all_results, dict):
+        return list(tasks)
+
+    return [
+        task_name for task_name in tasks
+        if _result_key_for_task(task_name) not in all_results
+    ]
+
+
 def _run_eval(config_path: Path, continue_on_error: bool) -> None:
     cmd = [sys.executable, "run_lm_eval.py", str(config_path)]
     print(f"\nRunning: {' '.join(cmd)}")
@@ -637,11 +662,17 @@ def _run_sweep_for_base_config(
     if not args.generate_only and not args.plot_only:
         for job in jobs:
             if job["result_path"].exists():
-                print(f"[skip] existing result: {job['result_path']}")
-                continue
+                missing_tasks = _missing_result_tasks(job["result_path"], tasks)
+                if not missing_tasks:
+                    print(f"[skip] existing complete result: {job['result_path']}")
+                    continue
+                print(
+                    "[rerun] existing result is missing tasks "
+                    f"{missing_tasks}: {job['result_path']}"
+                )
 
             output_dir = lm_eval_dir.joinpath(job["output_path"])
-            if output_dir.exists():
+            if output_dir.exists() and not job["result_path"].exists():
                 print(
                     "[skip] output directory exists without results_all_tasks.json: "
                     f"{output_dir}"

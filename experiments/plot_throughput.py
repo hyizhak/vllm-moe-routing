@@ -35,6 +35,125 @@ from utils.plot_style import (
 # ------------------------------------------------------------
 # Configuration
 # ------------------------------------------------------------
+SYSTEM_METRICS = [
+    "throughput_vs_latency",
+    "latency",
+    "p99_latency",
+    "ttft",
+    "tpot",
+    "throughput",
+]
+DIAGNOSTIC_METRICS = [
+    "request_throughput",
+    "completion_rate",
+    "queue_time",
+    "prefill_time",
+    "decode_time",
+]
+METRIC_SPECS = {
+    "latency": {
+        "columns": ["e2el"],
+        "ylabel": "Mean E2E latency (ms)",
+        "title": "E2E Latency",
+        "suffix": "latency",
+    },
+    "p99_latency": {
+        "columns": ["p99_e2el"],
+        "ylabel": "P99 E2E latency (ms)",
+        "title": "P99 E2E Latency",
+        "suffix": "p99_latency",
+    },
+    "ttft": {
+        "columns": ["ttft"],
+        "ylabel": "Mean TTFT (ms)",
+        "title": "Time to First Token",
+        "suffix": "ttft",
+    },
+    "p99_ttft": {
+        "columns": ["p99_ttft"],
+        "ylabel": "P99 TTFT (ms)",
+        "title": "P99 Time to First Token",
+        "suffix": "p99_ttft",
+    },
+    "tpot": {
+        "columns": ["tpot", "itl"],
+        "ylabel": "Mean TPOT (ms/token)",
+        "title": "Time per Output Token",
+        "suffix": "tpot",
+    },
+    "p99_tpot": {
+        "columns": ["p99_tpot", "p99_itl"],
+        "ylabel": "P99 TPOT (ms/token)",
+        "title": "P99 Time per Output Token",
+        "suffix": "p99_tpot",
+    },
+    "throughput": {
+        "columns": ["total_token_throughput", "output_throughput"],
+        "ylabel": "Tokens / second",
+        "title": "Token Throughput",
+        "suffix": "throughput",
+    },
+    "output_throughput": {
+        "columns": ["output_throughput"],
+        "ylabel": "Output tokens / second",
+        "title": "Output Token Throughput",
+        "suffix": "output_throughput",
+    },
+    "total_throughput": {
+        "columns": ["total_token_throughput"],
+        "ylabel": "Total tokens / second",
+        "title": "Total Token Throughput",
+        "suffix": "total_throughput",
+    },
+    "request_throughput": {
+        "columns": ["request_throughput"],
+        "ylabel": "Completed requests / second",
+        "title": "Request Throughput",
+        "suffix": "request_throughput",
+    },
+    "completion_rate": {
+        "columns": ["completion_rate"],
+        "ylabel": "Completed / sent requests",
+        "title": "Completion Rate",
+        "suffix": "completion_rate",
+    },
+    "queue_time": {
+        "columns": ["queue_time"],
+        "ylabel": "Mean queue time (ms)",
+        "title": "Queue Time",
+        "suffix": "queue_time",
+    },
+    "prefill_time": {
+        "columns": ["prefill_time"],
+        "ylabel": "Mean prefill time (ms)",
+        "title": "Prefill Time",
+        "suffix": "prefill_time",
+    },
+    "decode_time": {
+        "columns": ["decode_time"],
+        "ylabel": "Mean decode time (ms)",
+        "title": "Decode Time",
+        "suffix": "decode_time",
+    },
+}
+TRADEOFF_SPECS = {
+    "throughput_vs_latency": {
+        "x_metric": "latency",
+        "y_metric": "throughput",
+        "xlabel": "Mean E2E latency (ms)",
+        "ylabel": "Tokens / second",
+        "suffix": "throughput_vs_latency",
+    },
+    "throughput_vs_p99_latency": {
+        "x_metric": "p99_latency",
+        "y_metric": "throughput",
+        "xlabel": "P99 E2E latency (ms)",
+        "ylabel": "Tokens / second",
+        "suffix": "throughput_vs_p99_latency",
+    },
+}
+
+
 def _set_plot_style():
     set_plot_style(plt, sns=sns, rc_params=THROUGHPUT_RCPARAMS)
 
@@ -50,25 +169,59 @@ def build_source(results_root: str, folder_stem: str):
     }
 
 
+def dedupe_sources(sources):
+    seen = set()
+    unique = []
+    for source in sources:
+        key = (source["analysis_csv"], source["raw_dir"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(source)
+    return unique
+
+
+def parallelism_candidates(p: str):
+    candidates = [p]
+    deepep_ll_suffix = "-deepep-ll"
+    if p.endswith(deepep_ll_suffix):
+        candidates.append(p[: -len(deepep_ll_suffix)])
+    elif p.startswith("dpep"):
+        candidates.append(f"{p}{deepep_ll_suffix}")
+    return candidates
+
+
 def build_paths(model: str, p: str, results_root: str, mode: str):
     if model not in MODEL_LASER_CM:
         raise ValueError(f"Unknown model '{model}'")
     if mode not in LASER_MODE_CONFIG:
         raise ValueError(f"Unknown LASER mode '{mode}'")
 
-    baseline_sources = [
-        build_source(results_root, f"{model}-topk-{p}"),
-        build_source(results_root, f"{model}-{p}"),
-    ]
+    p_candidates = parallelism_candidates(p)
+    baseline_sources = dedupe_sources(
+        [
+            build_source(results_root, f"{model}-topk-{p_candidate}")
+            for p_candidate in p_candidates
+        ]
+        + [
+            build_source(results_root, f"{model}-{p_candidate}")
+            for p_candidate in p_candidates
+        ]
+    )
 
     c = MODEL_LASER_CM[model]["c"]
     m_list = MODEL_LASER_CM[model]["m_list"]
     mode_config = LASER_MODE_CONFIG[mode]
 
     laser_sources = [
-        build_source(
-            results_root,
-            f"{model}-{mode_config['folder_prefix']}-{c}-{m}-{p}",
+        dedupe_sources(
+            [
+                build_source(
+                    results_root,
+                    f"{model}-{mode_config['folder_prefix']}-{c}-{m}-{p_candidate}",
+                )
+                for p_candidate in p_candidates
+            ]
         )
         for m in m_list
     ]
@@ -83,19 +236,65 @@ def build_paths(model: str, p: str, results_root: str, mode: str):
 def load_result_table(source):
     analysis_csv = source["analysis_csv"]
     raw_dir = source["raw_dir"]
+    raw_records = []
+
+    if os.path.isdir(raw_dir):
+        raw_records = load_records_from_result_tree(raw_dir)
+        if raw_records and has_repeat_dirs(raw_dir):
+            return pd.DataFrame(raw_records), raw_dir
 
     if os.path.exists(analysis_csv):
         return pd.read_csv(analysis_csv), analysis_csv
 
-    if os.path.isdir(raw_dir):
-        records = load_records_from_dir(raw_dir)
-        if records:
-            return pd.DataFrame(records), raw_dir
+    if raw_records:
+        return pd.DataFrame(raw_records), raw_dir
 
     raise FileNotFoundError(
         "No result table found. Tried "
         f"{analysis_csv} and raw JSON directory {raw_dir}"
     )
+
+
+def has_repeat_dirs(raw_dir: str):
+    return any(
+        name.startswith("repeat-")
+        and os.path.isdir(os.path.join(raw_dir, name))
+        for name in os.listdir(raw_dir)
+    )
+
+
+def repeat_sort_key(name: str):
+    suffix = name.removeprefix("repeat-")
+    try:
+        return (0, int(suffix))
+    except ValueError:
+        return (1, suffix)
+
+
+def tag_records(records, repeat_label: str):
+    tagged = []
+    for record in records:
+        record = dict(record)
+        record["repeat"] = repeat_label
+        tagged.append(record)
+    return tagged
+
+
+def load_records_from_result_tree(raw_dir: str):
+    records = tag_records(load_records_from_dir(raw_dir), "root")
+    repeat_dirs = [
+        name for name in os.listdir(raw_dir)
+        if name.startswith("repeat-")
+        and os.path.isdir(os.path.join(raw_dir, name))
+    ]
+    for repeat_dir in sorted(repeat_dirs, key=repeat_sort_key):
+        records.extend(
+            tag_records(
+                load_records_from_dir(os.path.join(raw_dir, repeat_dir)),
+                repeat_dir.removeprefix("repeat-"),
+            )
+        )
+    return records
 
 
 def load_first_available_result_table(sources, label: str):
@@ -116,10 +315,146 @@ def filter_result_table(df: pd.DataFrame, dataset: str):
     if "dataset" not in df.columns:
         raise KeyError("Required column 'dataset' not found")
 
-    return (
+    filtered = (
         df[df["arrival_rate"] > 0]
         .loc[lambda x: x["dataset"].astype(str).str.contains(dataset, na=False)]
         .sort_values("arrival_rate")
+    )
+    return add_derived_metrics(filtered)
+
+
+def add_derived_metrics(df: pd.DataFrame):
+    df = df.copy()
+    if "completion_rate" not in df.columns and "completed" in df.columns:
+        denominator = None
+        if "sent_requests" in df.columns:
+            denominator = df["sent_requests"]
+        elif "num_prompts" in df.columns:
+            denominator = df["num_prompts"]
+
+        if denominator is not None:
+            df["completion_rate"] = np.where(
+                denominator.astype(float) > 0,
+                df["completed"].astype(float) / denominator.astype(float),
+                np.nan,
+            )
+    return df
+
+
+def resolve_metric_names(metric_args):
+    if not metric_args:
+        return list(SYSTEM_METRICS)
+
+    requested = []
+    for item in metric_args:
+        requested.extend(part.strip() for part in item.split(",") if part.strip())
+
+    if "all" in requested:
+        names = [*TRADEOFF_SPECS, *METRIC_SPECS]
+    else:
+        names = []
+        for name in requested:
+            if name == "systems":
+                names.extend(SYSTEM_METRICS)
+            elif name == "diagnostics":
+                names.extend(DIAGNOSTIC_METRICS)
+            elif name in METRIC_SPECS or name in TRADEOFF_SPECS:
+                names.append(name)
+            else:
+                raise ValueError(
+                    f"Unknown metric '{name}'. Valid metrics: "
+                    f"{', '.join(sorted((*METRIC_SPECS, *TRADEOFF_SPECS)))}, "
+                    "systems, diagnostics, all"
+                )
+
+    out = []
+    seen = set()
+    for name in names:
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out
+
+
+def resolve_metric_column(df: pd.DataFrame, metric_name: str):
+    for column in METRIC_SPECS[metric_name]["columns"]:
+        if column in df.columns:
+            return column
+    return None
+
+
+def error_column(summary: pd.DataFrame, error_stat: str):
+    if error_stat == "none":
+        return pd.Series(np.zeros(len(summary)), index=summary.index)
+
+    count = summary["count"].astype(float)
+    std = summary["std"].fillna(0.0).astype(float)
+    if error_stat == "std":
+        err = std
+    else:
+        err = std / np.sqrt(count.clip(lower=1))
+        if error_stat == "ci95":
+            err = err * 1.96
+
+    return err.where(count > 1, 0.0)
+
+
+def summarize_metric(df: pd.DataFrame, metric_name: str, error_stat: str):
+    column = resolve_metric_column(df, metric_name)
+    if column is None:
+        return None, None
+
+    summary = (
+        df.groupby("arrival_rate", as_index=False)[column]
+        .agg(mean="mean", std="std", count="count")
+        .sort_values("arrival_rate")
+    )
+    summary["err"] = error_column(summary, error_stat)
+    return column, summary
+
+
+def plot_metric_band(ax, summary: pd.DataFrame, color, alpha: float = 0.14):
+    if summary["err"].le(0).all():
+        return
+    x = summary["arrival_rate"].to_numpy(dtype=float)
+    y = summary["mean"].to_numpy(dtype=float)
+    err = summary["err"].to_numpy(dtype=float)
+    ax.fill_between(x, y - err, y + err, color=color, alpha=alpha, linewidth=0)
+
+
+def summarize_tradeoff(
+    df: pd.DataFrame,
+    x_metric: str,
+    y_metric: str,
+    error_stat: str,
+):
+    x_col, x_summary = summarize_metric(df, x_metric, error_stat)
+    y_col, y_summary = summarize_metric(df, y_metric, error_stat)
+    if x_col is None or y_col is None:
+        return None, None, None
+
+    summary = x_summary.merge(
+        y_summary,
+        on="arrival_rate",
+        suffixes=("_x", "_y"),
+    )
+    return x_col, y_col, summary
+
+
+def plot_tradeoff_errors(ax, summary: pd.DataFrame, color):
+    if summary["err_x"].le(0).all() and summary["err_y"].le(0).all():
+        return
+    ax.errorbar(
+        summary["mean_x"],
+        summary["mean_y"],
+        xerr=summary["err_x"].to_numpy(dtype=float),
+        yerr=summary["err_y"].to_numpy(dtype=float),
+        fmt="none",
+        ecolor=color,
+        elinewidth=1.0,
+        capsize=2,
+        alpha=0.35,
+        zorder=1,
     )
 
 # ------------------------------------------------------------
@@ -146,8 +481,27 @@ def main():
     )
     parser.add_argument("--results-root", default="results")
     parser.add_argument("--outdir", default="plots")
-    # Removed outfile since we now generate two distinct files
+    parser.add_argument(
+        "--metrics",
+        nargs="+",
+        default=SYSTEM_METRICS,
+        help=(
+            "Metrics to plot. Use 'systems' for the paper default, "
+            "'diagnostics' for queue/prefill/decode, or 'all'. "
+            f"Available: {', '.join((*TRADEOFF_SPECS, *METRIC_SPECS))}"
+        ),
+    )
+    parser.add_argument(
+        "--error-stat",
+        choices=["none", "std", "sem", "ci95"],
+        default="ci95",
+        help=(
+            "Error statistic for repeated runs. Line plots use bands; "
+            "tradeoff plots use x/y error bars. Default: ci95."
+        ),
+    )
     args = parser.parse_args()
+    metric_names = resolve_metric_names(args.metrics)
 
     baseline_sources, laser_sources, laser_legends = build_paths(
         args.model, args.p, args.results_root, args.mode
@@ -165,9 +519,9 @@ def main():
         raise ValueError(f"No baseline rows matched dataset '{args.dataset}'")
 
     dfs_laser = []
-    for source in laser_sources:
+    for sources, legend in zip(laser_sources, laser_legends):
         try:
-            df, origin = load_result_table(source)
+            df, origin = load_first_available_result_table(sources, legend)
             print(f"Loaded LASER data: {origin}")
             dfs_laser.append(filter_result_table(df, args.dataset))
         except FileNotFoundError as exc:
@@ -181,24 +535,25 @@ def main():
         )
     )
 
-    # Throughput column resolution
-    def get_throughput_key(df):
-        if "total_token_throughput" in df.columns:
-            return "total_token_throughput"
-        if "output_throughput" in df.columns:
-            return "output_throughput"
-        return None
-
-    tkey_base = get_throughput_key(df_baseline)
-    if tkey_base is None:
-        raise KeyError("No throughput column found in baseline data")
-
     os.makedirs(args.outdir, exist_ok=True)
 
     # ------------------------------------------------------------
     # Generic Plotting Function
     # ------------------------------------------------------------
-    def plot_metric(metric_col, ylabel, title_suffix, filename_suffix):
+    def plot_metric(metric_name):
+        spec = METRIC_SPECS[metric_name]
+        _baseline_col, baseline_summary = summarize_metric(
+            df_baseline,
+            metric_name,
+            args.error_stat,
+        )
+        if baseline_summary is None:
+            print(
+                f"Warning: skipping metric '{metric_name}', none of "
+                f"{spec['columns']} found in baseline data"
+            )
+            return
+
         _set_plot_style()
         # Create a square figure (6x6 inches)
         fig, ax = plt.subplots(1, 1, figsize=PLOT_FIGSIZE, layout="tight")
@@ -210,8 +565,8 @@ def main():
 
         # 1. Plot Baseline
         ax.plot(
-            df_baseline["arrival_rate"],
-            df_baseline[metric_col],
+            baseline_summary["arrival_rate"],
+            baseline_summary["mean"],
             c=BASELINE_COLOR,
             marker="o",
             markersize=IAGG_MARKERSIZE,
@@ -221,6 +576,7 @@ def main():
             label="Top-k baseline",
             zorder=10,
         )
+        plot_metric_band(ax, baseline_summary, BASELINE_COLOR)
 
         # 2. Plot LASER variants
         for i, df in enumerate(dfs_laser):
@@ -231,17 +587,17 @@ def main():
             marker = next(markers)
             style = next(linestyles)
             label = laser_legends[i]
-            
-            # Determine column name for this specific dataframe
-            # (Mainly needed for throughput which might vary, Latency is usually consistent)
-            current_col = metric_col
-            if metric_col == tkey_base: # If we are plotting throughput
-                current_col = get_throughput_key(df)
-            
-            if current_col and current_col in df.columns:
+
+            _current_col, current_summary = summarize_metric(
+                df,
+                metric_name,
+                args.error_stat,
+            )
+
+            if current_summary is not None:
                 ax.plot(
-                    df["arrival_rate"],
-                    df[current_col],
+                    current_summary["arrival_rate"],
+                    current_summary["mean"],
                     marker=marker,
                     linestyle=style,
                     color=color,
@@ -251,12 +607,13 @@ def main():
                     markeredgecolor=MARKER_EDGECOLOR,
                     label=label,
                 )
+                plot_metric_band(ax, current_summary, color)
 
         # 3. Formatting
         # plt.title(f"{args.model} {args.p} {title_suffix}", fontsize=16, fontweight="bold")
         
         plt.xlabel("Request Rate (req/s)")
-        plt.ylabel(ylabel)
+        plt.ylabel(spec["ylabel"])
         
         plt.xticks(all_rates)
         # plt.legend(loc="best")
@@ -265,7 +622,98 @@ def main():
         filename_tag = LASER_MODE_CONFIG[args.mode]["filename_tag"]
         outname = (
             f"{args.model}_{args.p}_{args.dataset}"
-            f"{filename_tag}_{filename_suffix}.pdf"
+            f"{filename_tag}_{spec['suffix']}.pdf"
+        )
+        output_path = os.path.join(args.outdir, outname)
+        sns.despine(fig)
+        plt.savefig(
+            output_path,
+            dpi=300,
+            bbox_inches="tight",
+            pad_inches=0.02,
+        )
+        print(f"Saved: {output_path}")
+        plt.close(fig)
+
+    def plot_tradeoff(metric_name):
+        spec = TRADEOFF_SPECS[metric_name]
+        x_metric = spec["x_metric"]
+        y_metric = spec["y_metric"]
+        _baseline_x_col, _baseline_y_col, baseline_summary = summarize_tradeoff(
+            df_baseline,
+            x_metric,
+            y_metric,
+            args.error_stat,
+        )
+        if baseline_summary is None:
+            print(
+                f"Warning: skipping metric '{metric_name}', missing baseline "
+                f"columns for {x_metric} or {y_metric}"
+            )
+            return
+
+        _set_plot_style()
+        fig, ax = plt.subplots(1, 1, figsize=PLOT_FIGSIZE, layout="tight")
+
+        colors = plt.cm.tab10(np.linspace(0, 1, 10))
+        markers = itertools.cycle(MV_MARKERS)
+        linestyles = itertools.cycle(MV_LINESTYLES)
+
+        baseline_curve = baseline_summary.sort_values("arrival_rate")
+        ax.plot(
+            baseline_curve["mean_x"],
+            baseline_curve["mean_y"],
+            c=BASELINE_COLOR,
+            marker="o",
+            markersize=IAGG_MARKERSIZE,
+            linewidth=IAGG_LINEWIDTH,
+            markeredgewidth=MARKER_EDGEWIDTH,
+            markeredgecolor=MARKER_EDGECOLOR,
+            label="Top-k baseline",
+            zorder=10,
+        )
+        plot_tradeoff_errors(ax, baseline_curve, BASELINE_COLOR)
+
+        for i, df in enumerate(dfs_laser):
+            if df is None:
+                continue
+
+            _x_col, _y_col, summary = summarize_tradeoff(
+                df,
+                x_metric,
+                y_metric,
+                args.error_stat,
+            )
+            if summary is None:
+                print(
+                    f"Warning: skipping {laser_legends[i]} for '{metric_name}', "
+                    f"missing columns for {x_metric} or {y_metric}"
+                )
+                continue
+
+            curve = summary.sort_values("arrival_rate")
+            color = colors[i % len(colors)]
+            ax.plot(
+                curve["mean_x"],
+                curve["mean_y"],
+                marker=next(markers),
+                linestyle=next(linestyles),
+                color=color,
+                linewidth=IAGG_LINEWIDTH,
+                markersize=IAGG_MARKERSIZE,
+                markeredgewidth=MARKER_EDGEWIDTH,
+                markeredgecolor=MARKER_EDGECOLOR,
+                label=laser_legends[i],
+            )
+            plot_tradeoff_errors(ax, curve, color)
+
+        plt.xlabel(spec["xlabel"])
+        plt.ylabel(spec["ylabel"])
+
+        filename_tag = LASER_MODE_CONFIG[args.mode]["filename_tag"]
+        outname = (
+            f"{args.model}_{args.p}_{args.dataset}"
+            f"{filename_tag}_{spec['suffix']}.pdf"
         )
         output_path = os.path.join(args.outdir, outname)
         sns.despine(fig)
@@ -359,21 +807,11 @@ def main():
     # Generate Plots
     # ------------------------------------------------------------
     
-    # 1. End-to-End Latency
-    plot_metric(
-        metric_col="e2el", 
-        ylabel="Latency (ms)", 
-        title_suffix="E2E Latency", 
-        filename_suffix="latency"
-    )
-
-    # 2. Throughput
-    plot_metric(
-        metric_col=tkey_base, 
-        ylabel="Tokens / Second", 
-        title_suffix="Throughput", 
-        filename_suffix="throughput"
-    )
+    for metric_name in metric_names:
+        if metric_name in TRADEOFF_SPECS:
+            plot_tradeoff(metric_name)
+        else:
+            plot_metric(metric_name)
 
     save_legend_only()
 

@@ -232,6 +232,74 @@ def _create_lm_instance(eval_cfg, vllm_args, server_cfg, base_url, model_tag):
     return ModelClass.create_from_arg_obj(model_args, {})
 
 
+def _configure_chat_template(lm_instance, eval_cfg):
+    apply_chat_template = eval_cfg.get("apply_chat_template", True)
+    chat_template = eval_cfg.get("chat_template")
+
+    if isinstance(apply_chat_template, str) and not chat_template:
+        chat_template = apply_chat_template
+        apply_chat_template = True
+
+    if not chat_template:
+        return apply_chat_template
+
+    tokenizer = getattr(lm_instance, "tokenizer", None)
+    if tokenizer is None:
+        raise ValueError(
+            "evaluation.chat_template was set, but the lm-eval model has no tokenizer."
+        )
+
+    tokenizer.chat_template = chat_template
+    return True
+
+
+def _configure_code_eval_env(eval_cfg, tasks):
+    has_code_eval_task = any(
+        isinstance(task, str) and "humaneval" in task.lower() for task in tasks
+    )
+    if not has_code_eval_task:
+        return
+
+    allow_code_eval = eval_cfg.get(
+        "allow_code_eval", eval_cfg.get("confirm_run_unsafe_code", True)
+    )
+    if not allow_code_eval:
+        print(
+            "HumanEval task detected, but HF_ALLOW_CODE_EVAL was not set because "
+            "evaluation.allow_code_eval/confirm_run_unsafe_code is false."
+        )
+        return
+
+    os.environ["HF_ALLOW_CODE_EVAL"] = "1"
+    print("Enabled HF_ALLOW_CODE_EVAL=1 for HumanEval/code_eval.")
+
+
+def _result_key_for_task(task):
+    if task == "humaneval":
+        return "humaneval_instruct"
+    return task
+
+
+def _missing_result_tasks(output_path, tasks):
+    result_file = os.path.join(output_path, "results_all_tasks.json")
+    if not os.path.exists(result_file):
+        return list(tasks)
+
+    try:
+        with open(result_file, "r", encoding="utf-8") as f:
+            all_results = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return list(tasks)
+
+    if not isinstance(all_results, dict):
+        return list(tasks)
+
+    return [
+        task for task in tasks
+        if _result_key_for_task(task) not in all_results
+    ]
+
+
 def run_evaluation(config_path="eval_config.yaml"):
     print(f"Loading configuration from {config_path}...")
     try:
@@ -245,19 +313,26 @@ def run_evaluation(config_path="eval_config.yaml"):
     vllm_args = config.get("vllm_args", {})
     server_cfg = config.get("vllm_server", {})
 
+    # Resolve task list
+    tasks = eval_cfg.get("tasks", [])
+    if isinstance(tasks, str):
+        tasks = [task.strip() for task in tasks.split(",") if task.strip()]
+
     output_path = eval_cfg.get("output_path")
-    # skip if output_path already exists
     if output_path and os.path.exists(output_path):
-        print(f"[skip] output already exists: {output_path}")
-        return
+        missing_tasks = _missing_result_tasks(output_path, tasks)
+        if not missing_tasks:
+            print(f"[skip] complete output already exists: {output_path}")
+            return
+        print(
+            f"[rerun] output exists but is missing tasks {missing_tasks}: "
+            f"{output_path}"
+        )
 
     # Resolve batch size (default: "auto" for maximum vLLM throughput)
     batch_size = eval_cfg.get("batch_size", "auto")
 
-    # Resolve task list
-    tasks = eval_cfg.get("tasks", [])
-    if isinstance(tasks, str):
-        tasks = tasks.split(",")
+    _configure_code_eval_env(eval_cfg, tasks)
 
     # Default system prompt (used when a task does not define its own)
     default_system_prompt = eval_cfg.get("system_prompt", "")
@@ -267,6 +342,7 @@ def run_evaluation(config_path="eval_config.yaml"):
 
     # Store results for all tasks
     all_results = {}
+    failed_tasks = {}
 
     print("Starting per-task evaluation...")
 
@@ -300,6 +376,17 @@ def run_evaluation(config_path="eval_config.yaml"):
         return
 
     try:
+        apply_chat_template = _configure_chat_template(lm_instance, eval_cfg)
+    except Exception as e:
+        print(f"Failed to configure chat template: {e}")
+        traceback.print_exc()
+        if server_cfg.get("enabled", True):
+            _terminate_process(server_proc)
+        if server_log_handle is not None:
+            server_log_handle.close()
+        return
+
+    try:
         # -----------------------------------------------------------
         # Loop over tasks and evaluate one task at a time
         # -----------------------------------------------------------
@@ -318,7 +405,7 @@ def run_evaluation(config_path="eval_config.yaml"):
                     batch_size=batch_size,
                     limit=eval_cfg.get("limit"),
                     num_fewshot=eval_cfg.get("num_fewshot"),
-                    apply_chat_template=eval_cfg.get("apply_chat_template", True),
+                    apply_chat_template=apply_chat_template,
                     system_instruction=sys_prompt,
                     log_samples=eval_cfg.get("log_samples", False),
                     confirm_run_unsafe_code=eval_cfg.get("confirm_run_unsafe_code", True),
@@ -332,7 +419,12 @@ def run_evaluation(config_path="eval_config.yaml"):
 
             except Exception as e:
                 print(f"\nEvaluation failed for task '{task_name}': {e}")
-                traceback.print_exc()
+                task_traceback = traceback.format_exc()
+                print(task_traceback)
+                failed_tasks[task_name] = {
+                    "error": str(e),
+                    "traceback": task_traceback,
+                }
                 if server_cfg.get("enabled", True) and not _server_healthy(
                     base_url, server_proc
                 ):
@@ -357,7 +449,10 @@ def run_evaluation(config_path="eval_config.yaml"):
                 return str(obj)
 
             with open(out_file, "w", encoding="utf-8") as f:
-                json.dump(all_results, f, indent=2, default=json_default)
+                output_results = dict(all_results)
+                if failed_tasks:
+                    output_results["_failed_tasks"] = failed_tasks
+                json.dump(output_results, f, indent=2, default=json_default)
 
             print(f"\nAll task results saved to {out_file}")
     finally:

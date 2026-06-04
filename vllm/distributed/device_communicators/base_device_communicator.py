@@ -265,12 +265,9 @@ class DeviceCommunicatorBase:
         moe_modules = [
             module
             for module in model.modules()
-            # TODO(bnell): Should use isinstance but can't.  Maybe search for
-            # presence of quant_method.maybe_init_modular_kernel?
-            if (
-                module.__class__.__name__ == "FusedMoE"
-                or module.__class__.__name__ == "SharedFusedMoE"
-            )
+            # FusedMoE subclasses such as LaserMoE and SharedLaserMoE must
+            # initialize their modular communication kernels too.
+            if callable(getattr(module, "maybe_init_modular_kernel", None))
         ]
         for module in moe_modules:
             module.maybe_init_modular_kernel()

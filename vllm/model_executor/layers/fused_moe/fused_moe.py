@@ -94,6 +94,7 @@ def _laser_routing_kernel(
     comm_cost_only: tl.constexpr,
     use_token_locality: tl.constexpr,
     is_random_mode: tl.constexpr, # 0 for TOP, 1 for RANDOM
+    scoring_func: tl.constexpr, # 0 for softmax, 1 for sigmoid
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
@@ -103,15 +104,18 @@ def _laser_routing_kernel(
     logits_row = logits_ptr + pid * stride_logits_m
     loads_ptr_base = loads_ptr
     
-    # 1. Safe Load & Softmax
+    # 1. Safe Load & Router Scores
     # Init with -inf to ensure masked-out elements don't affect Max/Sum
     logits = tl.load(logits_row + off_e * stride_logits_e, mask=mask_e, other=-float('inf'))
-    
-    logits_max = tl.max(logits, axis=0)
-    logits_stabilized = logits - logits_max
-    numerator = tl.exp(logits_stabilized)
-    denominator = tl.sum(numerator, axis=0)
-    probs = numerator / denominator
+
+    if scoring_func == 1:
+        probs = 1.0 / (1.0 + tl.exp(-logits))
+    else:
+        logits_max = tl.max(logits, axis=0)
+        logits_stabilized = logits - logits_max
+        numerator = tl.exp(logits_stabilized)
+        denominator = tl.sum(numerator, axis=0)
+        probs = numerator / denominator
     
     # Force invalid probs to -1.0 so they are never picked by max()
     probs = tl.where(mask_e, probs, -1.0)

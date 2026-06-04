@@ -22,6 +22,7 @@ from utils.laser_common import (
 
 MAX_NUM_PROMPTS = 1000
 TENSOR_PARALLEL_SIZE = 1
+DEFAULT_ALL2ALL_BACKEND = "deepep_low_latency"
 
 # ================= Prompt Formatting Helpers =================
 
@@ -143,6 +144,8 @@ def build_llm_kwargs(model_cfg: dict,
         "additional_config": additional_config,
         "max_model_len": 8192,
     }
+    if "Llama-4" in model_cfg["model_path"]:
+        llm_kwargs["limit_mm_per_prompt"] = {"image": 0}
     if enable_expert_parallel:
         llm_kwargs["enable_expert_parallel"] = True
     if all2all_backend:
@@ -386,7 +389,10 @@ def parse_args() -> argparse.Namespace:
         type=str,
         required=True,
         choices=list(MODEL_CONFIGS.keys()),
-        help="Which model configuration to use (e.g. 'mixtral', 'deepseek', 'qwen').",
+        help=(
+            "Which model configuration to use "
+            "(e.g. 'mixtral', 'deepseek', 'qwen', 'llama4')."
+        ),
     )
     parser.add_argument(
         "--dataset",
@@ -429,7 +435,10 @@ def parse_args() -> argparse.Namespace:
         "--all2all-backend",
         type=str,
         default=None,
-        help="vLLM MoE all-to-all backend, e.g. deepep_low_latency.",
+        help=(
+            "vLLM MoE all-to-all backend. Defaults to "
+            f"{DEFAULT_ALL2ALL_BACKEND} when expert parallelism is enabled."
+        ),
     )
     return parser.parse_args()
 
@@ -451,6 +460,8 @@ def main() -> None:
         enable_expert_parallel = True
     elif data_parallel_size is None:
         data_parallel_size = 1
+    if enable_expert_parallel and args.all2all_backend is None:
+        args.all2all_backend = DEFAULT_ALL2ALL_BACKEND
 
     effective_ep_size = (
         TENSOR_PARALLEL_SIZE * data_parallel_size

@@ -16,7 +16,8 @@ void laser_routing(torch::Tensor& topk_weights, torch::Tensor& topk_indices,
                    int64_t max_candidates, int64_t m_choices,
                    double epsilon_high, double t_fix,
                    double load_scale_factor, double locality_penalty_scale,
-                   bool is_random_mode, bool use_token_locality);
+                   bool is_random_mode, bool use_token_locality,
+                   int64_t scoring_func);
 
 void moe_sum(torch::Tensor& input, torch::Tensor& output);
 

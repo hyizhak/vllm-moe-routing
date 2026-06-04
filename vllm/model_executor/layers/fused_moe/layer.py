@@ -2102,6 +2102,15 @@ class LaserRoutingMixin:
         Call this BEFORE super().__init__ to inject the routing logic.
         """
         self.laser_config = laser_config if laser_config else LaserConfig()
+        self.laser_scoring_func = kwargs.get("scoring_func", "softmax")
+        if self.laser_scoring_func not in ("softmax", "sigmoid"):
+            raise ValueError(
+                "LASER only supports softmax and sigmoid scoring functions, "
+                f"got {self.laser_scoring_func}."
+            )
+        self.laser_scoring_func_id = (
+            1 if self.laser_scoring_func == "sigmoid" else 0
+        )
         # Inject the bound method 'self.laser_routing' into kwargs
         kwargs["custom_routing_function"] = self.laser_routing
 
@@ -2115,6 +2124,8 @@ class LaserRoutingMixin:
             pass
         kwargs["e_score_correction_bias"] = None
 
+        # Keep parent FusedMoE construction valid after disabling grouped top-k.
+        # LASER uses self.laser_scoring_func_id inside its custom router.
         kwargs["scoring_func"] = "softmax"
 
     def _init_laser_state(self):
@@ -2433,6 +2444,7 @@ class LaserRoutingMixin:
         # gating_output corresponds to router_logits [batch_size, num_experts]
         M, E = gating_output.shape
         gating_output = gating_output
+        scoring_func_id = getattr(self, "laser_scoring_func_id", 0)
 
         if self.laser_config.log_metrics:
             # Reset per-call candidate stats so we don't log stale data.
@@ -2627,6 +2639,7 @@ class LaserRoutingMixin:
                         expert_locality_ranks=expert_locality_ranks,
                         token_owner_ranks=s_token_owner_ranks,
                         use_token_locality=bool(use_token_locality),
+                        scoring_func=scoring_func_id,
                     )
 
                     if end_idx < M:
@@ -2711,6 +2724,7 @@ class LaserRoutingMixin:
                         comm_cost_only=comm_cost_only,
                         use_token_locality=int(use_token_locality),
                         is_random_mode=int(is_random_mode),
+                        scoring_func=scoring_func_id,
                         BLOCK_SIZE=BLOCK_SIZE,
                     )
 
@@ -2732,8 +2746,11 @@ class LaserRoutingMixin:
         
         if use_fallback:
             gating_output = gating_output.float()
-            
-            probs = F.softmax(gating_output, dim=-1)
+
+            if scoring_func_id == 1:
+                probs = torch.sigmoid(gating_output)
+            else:
+                probs = F.softmax(gating_output, dim=-1)
 
             if not comm_cost_only:
                 self.working_loads.zero_()

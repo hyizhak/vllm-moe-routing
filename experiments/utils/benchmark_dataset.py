@@ -37,7 +37,7 @@ from vllm.lora.utils import get_adapter_absolute_path
 from vllm.multimodal import MultiModalDataDict
 from vllm.transformers_utils.tokenizer import AnyTokenizer, get_tokenizer
 
-from dataset_utils import format_gsm8k_prompt, format_humaneval_prompt
+from dataset_utils import format_gsm8k_prompt, format_gsm8k_8shot_prompt, format_humaneval_prompt
 
 logger = logging.getLogger(__name__)
 
