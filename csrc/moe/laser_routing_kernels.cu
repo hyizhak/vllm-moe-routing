@@ -182,12 +182,11 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     const int warp_base_row = cta_base_row + threadIdx.y * ROWS_PER_WARP;
     const int thread_row_in_warp = threadIdx.x / THREADS_PER_ROW;
     const int thread_row = warp_base_row + thread_row_in_warp;
-    if (thread_row >= num_rows) {
-        return;
-    }
+    const bool row_valid = thread_row < num_rows;
+    const int safe_thread_row = row_valid ? thread_row : 0;
 
     const int thread_group_idx = threadIdx.x % THREADS_PER_ROW;
-    const InputType* thread_row_ptr = input + thread_row * ELTS_PER_ROW;
+    const InputType* thread_row_ptr = input + safe_thread_row * ELTS_PER_ROW;
     const int first_elt_read_by_thread = thread_group_idx * ELTS_PER_LDG;
     const InputType* thread_read_ptr = thread_row_ptr + first_elt_read_by_thread;
 
@@ -299,11 +298,11 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         needs_laser = topk_mass < epsilon_high;
     }
 
-    float* out_w_row = output + thread_row * top_k;
-    IndType* out_i_row = indices + thread_row * top_k;
+    float* out_w_row = output + safe_thread_row * top_k;
+    IndType* out_i_row = indices + safe_thread_row * top_k;
 
     if (!needs_laser) {
-        if (thread_group_idx == 0) {
+        if (row_valid && thread_group_idx == 0) {
             for (int k_idx = 0; k_idx < top_k; ++k_idx) {
                 const int idx = baseline_idx[k_idx];
                 const float val = baseline_val[k_idx];
@@ -322,7 +321,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     float row_loads[VPT];
     float row_locality_costs[VPT];
     const int token_owner_rank =
-        use_token_locality ? token_owner_ranks[thread_row] : -1;
+        (row_valid && use_token_locality) ? token_owner_ranks[safe_thread_row] : -1;
     if (use_token_locality) {
 #pragma unroll
         for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
@@ -375,7 +374,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     // Optional selection noise load (for random mode).
     float row_sel[VPT];
     if (is_random_mode) {
-        const InputType* sel_row_ptr = select_noise + thread_row * ELTS_PER_ROW;
+        const InputType* sel_row_ptr = select_noise + safe_thread_row * ELTS_PER_ROW;
         const InputType* sel_thread_ptr = sel_row_ptr + first_elt_read_by_thread;
         load_row_chunk<VPT, ELTS_PER_LDG, LDG_PER_THREAD, THREADS_PER_ROW, InputType>(sel_thread_ptr, row_sel);
     } else {
@@ -469,7 +468,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     } else {
         // Subsample m_choices using subsample_noise on candidate set.
         float cand_scores[kMaxCandidatesSupported];
-        const InputType* sub_row_ptr = subsample_noise + thread_row * ELTS_PER_ROW;
+        const InputType* sub_row_ptr = subsample_noise + safe_thread_row * ELTS_PER_ROW;
 #pragma unroll
         for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
             if (c_idx < max_candidates) {
@@ -568,7 +567,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
             }
         }
 
-        if (thread_group_idx == 0) {
+        if (row_valid && thread_group_idx == 0) {
             out_w_row[k_idx] = picked_prob;
             out_i_row[k_idx] = static_cast<IndType>(expert);
             if constexpr (!COMM_ONLY) {
