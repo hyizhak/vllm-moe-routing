@@ -452,22 +452,47 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         use_all_candidates = candidate_count <= m_choices;
     }
 
-    uint32_t subset_local_mask = 0u;
+    const bool preserve_baseline_subset = t_fix <= 0.0f;
+    int subset_start = preserve_baseline_subset ? top_k : 0;
+    uint32_t subset_local_mask =
+        preserve_baseline_subset ? baseline_local_mask : 0u;
     if (use_all_candidates) {
+        int subset_fill = subset_start;
 #pragma unroll
-        for (int s_idx = 0; s_idx < kMaxMChoicesSupported; ++s_idx) {
-            if (s_idx >= m_choices) break;
-            const int idx = candidate_idx[s_idx];
-            baseline_idx[s_idx] = idx;
+        for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
+            if (c_idx >= max_candidates || subset_fill >= m_choices) break;
+            const int idx = candidate_idx[c_idx];
             if (idx < 0) {
                 continue;
             }
+            bool already_selected = false;
+            if (preserve_baseline_subset) {
+#pragma unroll 1
+                for (int j = 0; j < top_k; ++j) {
+                    if (baseline_safe_idx[j] == idx) {
+                        already_selected = true;
+                        break;
+                    }
+                }
+            }
+            if (already_selected) {
+                continue;
+            }
+            baseline_idx[subset_fill] = idx;
             const int owner_thread = (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
             if (thread_group_idx == owner_thread) {
                 const int ldg = idx / COLS_PER_GROUP_LDG;
                 const int offset = idx % ELTS_PER_LDG;
                 const int local_idx = ldg * ELTS_PER_LDG + offset;
                 subset_local_mask |= (1u << local_idx);
+            }
+            ++subset_fill;
+        }
+#pragma unroll
+        for (int s_idx = 0; s_idx < kMaxMChoicesSupported; ++s_idx) {
+            if (s_idx >= m_choices) break;
+            if (s_idx >= subset_fill) {
+                baseline_idx[s_idx] = -1;
             }
         }
     } else {
@@ -478,15 +503,27 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
             if (c_idx < max_candidates) {
                 const int idx = candidate_idx[c_idx];
-                cand_scores[c_idx] = (idx >= 0) ? toFloat(sub_row_ptr[idx]) : kNegInf;
+                bool already_selected = false;
+                if (preserve_baseline_subset && idx >= 0) {
+#pragma unroll 1
+                    for (int j = 0; j < top_k; ++j) {
+                        if (baseline_safe_idx[j] == idx) {
+                            already_selected = true;
+                            break;
+                        }
+                    }
+                }
+                cand_scores[c_idx] =
+                    (idx >= 0 && !already_selected) ? toFloat(sub_row_ptr[idx]) : kNegInf;
             } else {
                 cand_scores[c_idx] = kNegInf;
             }
         }
 
-        // Reuse baseline_idx as subset indices.
+        // Reuse baseline_idx as subset indices. For t_fix <= 0, keep the
+        // baseline top-k in the subset and only sample the extra slots.
 #pragma unroll 1
-        for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
+        for (int s_idx = subset_start; s_idx < m_choices; ++s_idx) {
             float best_val = kNegInf;
             int best_pos = -1;
 #pragma unroll
@@ -507,7 +544,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         }
 
 #pragma unroll 1
-        for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
+        for (int s_idx = subset_start; s_idx < m_choices; ++s_idx) {
             const int idx = baseline_idx[s_idx];
             if (idx < 0) {
                 continue;
@@ -812,13 +849,34 @@ void laserRoutingGeneric(
     }
 
     if (threadIdx.x == 0) {
+        const bool preserve_baseline_subset = t_fix <= 0.0f;
+        int subset_start = 0;
+        if (preserve_baseline_subset) {
+            for (int s_idx = 0; s_idx < top_k; ++s_idx) {
+                subset_idx[s_idx] = baseline_idx[s_idx];
+            }
+            subset_start = top_k;
+        }
+
         // Subsample m_choices from candidate list using subsample_noise.
-        for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
+        for (int s_idx = subset_start; s_idx < m_choices; ++s_idx) {
             float best_val = kNegInf;
             int best_pos = -1;
             for (int c_idx = 0; c_idx < max_candidates; ++c_idx) {
                 const int idx = cand_idx[c_idx];
                 if (idx < 0) {
+                    continue;
+                }
+                bool already_selected = false;
+                if (preserve_baseline_subset) {
+                    for (int j = 0; j < top_k; ++j) {
+                        if (baseline_idx[j] == idx) {
+                            already_selected = true;
+                            break;
+                        }
+                    }
+                }
+                if (already_selected) {
                     continue;
                 }
                 const float val = toFloat(sub_row_ptr[idx]);

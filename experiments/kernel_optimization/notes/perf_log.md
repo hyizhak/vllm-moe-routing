@@ -389,3 +389,17 @@ Fresh log started on 2026-05-28.
 - Decision: Rejected and reverted.
 - Commit: None.
 - Notes: Even for no-LASER all-experts cases, the current warp path is materially faster than the generic fallback on these small expert counts, despite doing more apparent LASER-side work. Keep the narrower Round 23 guard only for 2- and 4-expert all-experts cases.
+
+### Round 25
+- Date: 2026-06-08
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Fix DeepSeek `t_fix=0` comm-only quality collapse by preserving baseline top-k in the LASER subset.
+- Sweep evidence: `lm-eval/tfix-sweeps/deepseek-laser-comm-only-e06-t03-12-7/tfix-0-eps1-results/results_all_tasks.json` was produced at commit `86d52bb5d` with `epsilon_high=1.0`, `t_fix=0.0`, `max_candidates=12`, `m_choices=7`, `comm_cost_only=true`. Completed task scores collapsed versus the local DeepSeek baseline: GSM8K flexible extract `0.0500379` versus `0.438969`, ARC-Easy accuracy `0.392677` versus `0.672559`, and ARC-Challenge accuracy `0.267918` versus `0.419795`. MMLU failed because the local API server stopped accepting connections (`ConnectionRefusedError`), which is separate from routing quality.
+- Root cause: For `t_fix=0`, the threshold admits all experts, candidate selection keeps the top `C` experts by probability, and the existing subsample can randomly drop baseline top-k experts. DeepSeek uses `top_k=6` and `m_choices=7`, so one unlucky omitted baseline expert leaves only one extra slot and can heavily perturb routing.
+- Single change made: When `t_fix <= 0.0f`, seed the final subset with the baseline top-k experts first, then use `subsample_noise` only to fill the remaining `m_choices - top_k` slots. The change was applied to both the warp-specialized CUDA path and the generic CUDA fallback. Positive `t_fix` paths keep the previous subset semantics.
+- Correctness check: A custom DeepSeek `t_fix=0` CUDA/JIT check against the new baseline-preserving reference passed for static locality and token-locality with `weights_match=true`, `ids_match=true`, and max absolute weight difference `5.960464477539063e-08`. A non-comm-only `t_fix=0` CUDA/JIT check also passed with `weights_match=true`, `ids_match=true`, `counts_match=true`, and max absolute weight difference `4.470348358154297e-08`.
+- Regression check: The unchanged DeepSeek `t_fix=0.4` strict float32 stock-reference check passed with `weights_match=true`, `ids_match=true`, `counts_match=true`.
+- Target benchmark result: Fixed DeepSeek `t_fix=0` bf16 JIT timing reported `avg_ms=0.028339168`, `p50_ms=0.028000001`, and `p90_ms=0.028928000`. The stock runner's correctness flags are stale for this exact `t_fix=0` semantic change and still compare against the old unsafe subset reference.
+- Decision: Accepted.
+- Commit: This commit.
+- Plot: Not updated; this is a correctness/quality fix for the `t_fix=0` edge rather than a performance optimization round.
