@@ -1364,6 +1364,10 @@ void laser_routing(
     TORCH_CHECK(counts.size(0) == num_experts,
                 "counts must have shape [num_experts]");
 
+    if (num_rows == 0) {
+        return;
+    }
+
     const at::cuda::OptionalCUDAGuard device_guard(device_of(gating_output));
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     const bool comm_cost_only = static_cast<float>(load_scale_factor) == 0.0f;

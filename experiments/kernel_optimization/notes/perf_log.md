@@ -389,3 +389,16 @@ Fresh log started on 2026-05-28.
 - Decision: Rejected and reverted.
 - Commit: None.
 - Notes: Even for no-LASER all-experts cases, the current warp path is materially faster than the generic fallback on these small expert counts, despite doing more apparent LASER-side work. Keep the narrower Round 23 guard only for 2- and 4-expert all-experts cases.
+
+### Round 25
+- Date: 2026-06-08
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Fix a zero-row routing crash seen as intermittent sweep task failures.
+- Single change made: Added an early return in the C++ LASER wrapper after tensor shape validation when `num_rows == 0`, avoiding a zero-block CUDA launch.
+- Failure evidence: The installed kernel failed on a DeepSeek-shaped zero-row token-locality call with `CUDA error: invalid argument` using `./.venv/bin/python experiments/kernel_optimization/run.py --check-only --backends installed --num-tokens 0 --num-experts 64 --top-k 6 --max-candidates 12 --m-choices 7 --epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --use-token-locality --num-ranks 2 --dtype bfloat16`.
+- Correctness check: Patched JIT source passed the same zero-row bfloat16 token-locality check with `weights_match=true`, `ids_match=true`, `counts_match=true`.
+- Regression checks: Patched JIT source passed DeepSeek token-locality float32 `t_fix=0.4`, DeepSeek static-locality float32 `t_fix=0.0`, and the default 128-expert float32 check with all match flags true.
+- Installed-extension check: Rebuilt and installed `_moe_C`; the installed kernel then passed the zero-row bfloat16 token-locality repro and the normal DeepSeek token-locality float32 check.
+- Performance before/after: Not benchmarked; this is a no-token guard outside the non-empty hot path.
+- Decision: Accepted.
+- Commit: This commit.
