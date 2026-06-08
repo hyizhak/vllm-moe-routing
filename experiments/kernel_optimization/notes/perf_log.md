@@ -283,3 +283,109 @@ Fresh log started on 2026-05-28.
 - Decision: Accepted.
 - Commit: This commit.
 - Plot: `experiments/kernel_optimization/notes/plots/laser_routing_qwen_memory_layout_2026-05-28.svg`
+
+### Round 18
+- Date: 2026-06-08
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Fuse subset mask construction in the warp-specialized subsampling path for DeepSeek's 64-expert comm-only shape.
+- Starting state note: The worktree already contained partial-warp and exhausted-subset fallback changes on top of `HEAD`; this round preserved those and tested only direct subset-mask construction.
+- Single change made: Built `subset_local_mask` as each sampled candidate was selected, leaving `baseline_idx` as the baseline fallback and removing the extra `baseline_safe_idx` stack array.
+- Target config: `--num-experts 64 --top-k 6 --max-candidates 12 --m-choices 7 --epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --dtype bfloat16`.
+- Correctness check: Strict target float32 non-sandbox JIT run passed with `weights_match=true`, `ids_match=true`, `counts_match=true`. Optimized default, random-mode, and token-locality checks also passed with all three match flags true. Target bf16 timings reported `weights_match=true`, `counts_match=true`, and `ids_match=false` due known equal-weight tie swaps.
+- Baseline benchmark command: Non-sandbox JIT benchmark against a temporary `HEAD` kernel copy with the target config and `--warmup 100 --iters 1000`.
+- Baseline benchmark result: three cached/compiled runs reported `avg_ms=0.028570272`, `0.028581408`, and `0.027734400`.
+- Optimized benchmark command: `./.venv/bin/python experiments/kernel_optimization/run.py --backends jit --num-experts 64 --top-k 6 --max-candidates 12 --m-choices 7 --epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --dtype bfloat16 --warmup 100 --iters 1000`
+- Optimized benchmark result: four runs reported `avg_ms=0.030102816`, `0.027716224`, `0.027877792`, and `0.029584896`; an additional optimized run reported `0.027475040` but the later slow run made the gain non-reproducible.
+- Delta vs baseline: No stable improvement. Cached optimized samples ranged from faster than baseline to slower than baseline under concurrent build noise.
+- Decision: Rejected and reverted.
+- Commit: None
+- Notes: The fused-mask path reduced one local array and one mask-building scan, but the measured latency did not separate cleanly from noise on the target workload.
+
+### Round 19
+- Date: 2026-06-08
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Measure and enable the existing warp-specialized path for Llama4-style 16-expert comm-only rows.
+- Starting state note: The worktree already contained partial-warp and exhausted-subset fallback changes on top of `HEAD`; this round preserved those and changed only the launch eligibility gate.
+- Single change made: Added `num_experts == 16` to `use_warp_kernel`, making the already-present `LAUNCH_LASER(16, ...)` switch case reachable. `num_experts == 32` remains on the generic path pending separate measurement.
+- Target config: `--num-experts 16 --top-k 1 --max-candidates 8 --m-choices {2,3,4} --epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --scoring-func sigmoid --dtype bfloat16`.
+- Baseline benchmark result: current generic path reported `avg_ms=0.055658272`, `0.057788352`, and `0.062432000` for `m_choices=2`, `3`, and `4`; mean `avg_ms=0.058626208`.
+- Correctness check: Strict 16-expert sigmoid target float32 passed for `m_choices=2` and `m_choices=4`, strict 16-expert sigmoid random-mode float32 passed, strict 16-expert sigmoid token-locality float32 passed, and a broader 16-expert `top_k=2` softmax float32 check passed. The generic-path bf16 baseline reported weight/id mismatches on the sigmoid shape, so bf16 timing checks were treated as performance samples and strict float32 was used for correctness.
+- Target benchmark result: final cached sweep reported `avg_ms=0.023131008`, `0.023053920`, and `0.021050784` for `m_choices=2`, `3`, and `4`; mean `avg_ms=0.022411904`. An earlier first `m_choices=2` sample reported `0.032838624` with high p90 noise and was repeated.
+- Delta vs target baseline: `-0.036214304 ms` (`-61.8%`, faster) versus mean `avg_ms=0.058626208`.
+- 128-expert target sanity benchmark: one unchanged-path run reported `avg_ms=0.036668448`; bf16 still reported `ids_match=false` from known equal-weight/tie sensitivity while `weights_match=true` and `counts_match=true`.
+- Decision: Accepted.
+- Commit: This commit.
+- Plot: `experiments/kernel_optimization/notes/plots/laser_routing_small_expert_warp_2026-06-08.svg`
+
+### Round 20
+- Date: 2026-06-08
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Measure and enable the existing warp-specialized path for the remaining 32-expert small-expert row shape.
+- Starting state note: Round 19 had already enabled `num_experts == 16`; this round changed only the launch eligibility gate for `num_experts == 32`.
+- Single change made: Added `num_experts == 32` to `use_warp_kernel`, making the already-present `LAUNCH_LASER(32, ...)` switch case reachable.
+- Target config: Synthetic comm-only midpoint shape `--num-experts 32 --top-k 4 --max-candidates 8 --m-choices {5,6,7} --epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --dtype bfloat16`.
+- Baseline benchmark result: current generic path reported `avg_ms=0.078627583`, `0.081470911`, and `0.083290272` for `m_choices=5`, `6`, and `7`; mean `avg_ms=0.081129589`.
+- Correctness check: Strict 32-expert target float32 passed for `m_choices=5` and `m_choices=7`, strict 32-expert random-mode float32 passed, and strict 32-expert token-locality float32 passed. Final current-module sanity checks also passed for the 16-expert sigmoid target and the default 128-expert float32 configuration.
+- Target benchmark result: final cached sweep reported `avg_ms=0.024284736`, `0.024467744`, and `0.024112640` for `m_choices=5`, `6`, and `7`; mean `avg_ms=0.024288373`.
+- Delta vs target baseline: `-0.056841216 ms` (`-70.1%`, faster) versus mean `avg_ms=0.081129589`.
+- Decision: Accepted.
+- Commit: This commit.
+- Plot: `experiments/kernel_optimization/notes/plots/laser_routing_small_expert_warp_2026-06-08.svg`
+
+### Round 21
+- Date: 2026-06-08
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Remove deterministic `row_sel` staging in the warp-specialized candidate-mask setup for the 128-expert comm-only target.
+- Bottleneck evidence: Nsight Compute was attempted on the current 128-expert target but failed with `ERR_NVGPUCTRPERM` due unavailable GPU performance-counter permissions. `cuobjdump --dump-resource-usage` on the JIT module showed the active 128-expert bf16/int32 comm-only epsilon-one specialization at `REG:40`, `STACK:208`, `SHARED:1024`, so this round targeted instruction/control-flow overhead rather than occupancy or shared memory.
+- Starting state note: Rounds 19 and 20 had already enabled measured 16- and 32-expert warp paths; this round preserved those launch-gate changes.
+- Single change made: Split the candidate-mask setup so random mode still loaded `select_noise` into `row_sel[VPT]`, while deterministic mode wrote candidate scores directly from `row_probs` instead of first copying `row_probs` into `row_sel`.
+- Target config: `--num-experts 128 --top-k 8 --max-candidates 16 --m-choices 12 --epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --dtype bfloat16`.
+- Baseline benchmark result: current code reported `avg_ms=0.034614272`, `0.034188704`, and `0.034290304`; mean `avg_ms=0.034364426`.
+- Correctness check: Strict 128-expert target float32 passed, and strict 128-expert random-mode float32 passed.
+- Resource check: The edited module's active 128-expert bf16/int32 comm-only epsilon-one specialization remained `REG:40`, `STACK:208`, `SHARED:1024`.
+- Target benchmark result: edited code reported `avg_ms=0.034276768`, `0.034194048`, and `0.034860448`; mean `avg_ms=0.034443755`.
+- Delta vs target baseline: `+0.000079329 ms` (`+0.2%`, slower/noise) versus mean `avg_ms=0.034364426`.
+- Decision: Rejected and reverted.
+- Commit: None.
+- Notes: Removing the deterministic copy did not reduce reported resources and did not produce a stable latency win.
+
+### Round 22
+- Date: 2026-06-08
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Replace the comm-only valid-candidate count scan with a sentinel check.
+- Single change made: Replaced the `candidate_count` loop with `m_choices >= max_candidates || candidate_idx[m_choices] < 0`, relying on candidate extraction producing valid candidates first and `-1` entries at the tail.
+- Target config: `--num-experts 128 --top-k 8 --max-candidates 16 --m-choices 12 --epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --dtype bfloat16`.
+- Baseline benchmark result: Reused Round 21 current-code baseline: `avg_ms=0.034614272`, `0.034188704`, and `0.034290304`; mean `avg_ms=0.034364426`.
+- Correctness check: Strict 128-expert target float32 passed, and the edge case `m_choices == max_candidates` with `--m-choices 16` passed.
+- Target benchmark result: edited code reported `avg_ms=0.035260928`, `0.036363552`, and `0.034015328`; mean `avg_ms=0.035213303`.
+- Delta vs target baseline: `+0.000848877 ms` (`+2.5%`, slower) versus mean `avg_ms=0.034364426`.
+- Decision: Rejected and reverted.
+- Commit: None.
+- Notes: The sentinel check reduced the obvious loop work but was slower/noisier, likely because the extra indexed dependency on `candidate_idx[m_choices]` was not better than the compiler's current unrolled scan.
+
+### Round 23
+- Date: 2026-06-08
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Measure and enable the remaining useful tiny-expert warp-specialized launch cases.
+- Single change made: Added `num_experts == 2` and `num_experts == 4` to `use_warp_kernel` only when `top_k < num_experts`, keeping the all-experts no-LASER case on the generic fallback.
+- Target configs: Synthetic tiny-expert comm-only shapes `--num-experts 2 --top-k 1 --max-candidates 2 --m-choices 1` and `--num-experts 4 --top-k 1 --max-candidates 4 --m-choices 2`, both with `--epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --dtype bfloat16`.
+- Baseline benchmark result: current generic path reported `avg_ms=0.032645984` for the 2-expert target and `avg_ms=0.044479488` for the 4-expert target.
+- Correctness check: Strict 2-expert and 4-expert target float32 checks passed. Strict 4-expert random-mode and token-locality float32 checks passed. The final 128-expert target float32 sanity check passed. A guarded 4-expert `top_k == num_experts` check routed to the generic fallback and reported a mismatch, so it was not counted as validation of the newly enabled warp path.
+- Target benchmark result: 2-expert warp path reported `avg_ms=0.020043552`. 4-expert warp path reported `avg_ms=0.022998208` and `0.022656448`; mean `avg_ms=0.022827104`.
+- Delta vs target baseline: 2 experts improved by `-0.012602432 ms` (`-38.6%`, faster). 4 experts improved by `-0.021652384 ms` (`-48.7%`, faster) versus `avg_ms=0.044479488`.
+- Decision: Accepted.
+- Commit: This commit.
+- Plot: `experiments/kernel_optimization/notes/plots/laser_routing_small_expert_warp_2026-06-08.svg`
+
+### Round 24
+- Date: 2026-06-08
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Avoid the warp-specialized path for all-experts no-LASER rows.
+- Single change made: Temporarily changed `use_warp_kernel` to require `top_k < num_experts` for all warp-specialized expert counts, not only the newly enabled 2- and 4-expert cases.
+- Baseline benchmark result: Current warp path all-experts runs reported `avg_ms=0.020540768` for `--num-experts 8 --top-k 8 --max-candidates 8 --m-choices 8` and `avg_ms=0.027294176` for `--num-experts 16 --top-k 16 --max-candidates 16 --m-choices 16`, both with `--epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 0.0 --locality-penalty-scale 0.25 --locality-remote-fraction 0.5 --dtype bfloat16`.
+- Correctness check: Normal strict float32 LASER checks still passed for the 8-expert, 16-expert sigmoid, and 128-expert targets. For all-experts rows, the stock runner reports `weights_match=false` and `ids_match=false` because CUDA `torch.topk(..., k=num_experts)` returns a different full-expert permutation than the kernel's sorted baseline order; an order-insensitive debug check verified that 8- and 16-expert all-experts outputs were full permutations and every reported weight matched the softmax probability for its reported expert with max absolute error `1.1920928955078125e-07`.
+- Target benchmark result: Edited fallback-to-generic gate reported `avg_ms=0.046896288` for the 8-expert all-experts shape and `avg_ms=0.081367839` for the 16-expert all-experts shape.
+- Delta vs baseline: 8 experts slowed by `+0.026355520 ms` (`+128.3%`). 16 experts slowed by `+0.054073663 ms` (`+198.1%`).
+- Decision: Rejected and reverted.
+- Commit: None.
+- Notes: Even for no-LASER all-experts cases, the current warp path is materially faster than the generic fallback on these small expert counts, despite doing more apparent LASER-side work. Keep the narrower Round 23 guard only for 2- and 4-expert all-experts cases.

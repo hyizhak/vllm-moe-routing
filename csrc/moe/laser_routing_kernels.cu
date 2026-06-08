@@ -235,6 +235,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     }
 
     LocalIndexType baseline_idx[kMaxTopKSupported];
+    LocalIndexType baseline_safe_idx[kMaxTopKSupported];
     float baseline_val[kMaxTopKSupported];
     float topk_mass = 0.f;
     float baseline_max = kNegInf;
@@ -269,6 +270,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         }
 
         baseline_idx[k_idx] = expert;
+        baseline_safe_idx[k_idx] = expert;
         baseline_val[k_idx] = max_val;
         if (k_idx == 0) {
             baseline_max = max_val;
@@ -301,22 +303,25 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     float* out_w_row = output + safe_thread_row * top_k;
     IndType* out_i_row = indices + safe_thread_row * top_k;
 
-    if (!needs_laser) {
-        if (row_valid && thread_group_idx == 0) {
-            for (int k_idx = 0; k_idx < top_k; ++k_idx) {
-                const int idx = baseline_idx[k_idx];
-                const float val = baseline_val[k_idx];
-                out_w_row[k_idx] = val;
-                out_i_row[k_idx] = static_cast<IndType>(idx);
-                if constexpr (!COMM_ONLY) {
-                    if (idx >= 0) {
-                        atomicAdd(counts + idx, 1.0f);
-                    }
+    const bool row_needs_laser = needs_laser;
+    if (!row_needs_laser && row_valid && thread_group_idx == 0) {
+        for (int k_idx = 0; k_idx < top_k; ++k_idx) {
+            const int raw_idx = baseline_idx[k_idx];
+            const int idx = raw_idx >= 0 ? raw_idx : 0;
+            const float val = raw_idx >= 0 ? baseline_val[k_idx] : 0.0f;
+            out_w_row[k_idx] = val;
+            out_i_row[k_idx] = static_cast<IndType>(idx);
+            if constexpr (!COMM_ONLY) {
+                if (idx >= 0) {
+                    atomicAdd(counts + idx, 1.0f);
                 }
             }
         }
-        return;
     }
+
+    // Other row groups in this warp may still need LASER and use full-mask
+    // shuffles below. Keep every lane participating and suppress the LASER
+    // write for non-LASER rows at the end.
 
     float row_loads[VPT];
     float row_locality_costs[VPT];
@@ -567,7 +572,13 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
             }
         }
 
-        if (row_valid && thread_group_idx == 0) {
+        if (expert < 0) {
+            const int safe_idx = baseline_safe_idx[k_idx];
+            expert = safe_idx >= 0 ? safe_idx : 0;
+            picked_prob = safe_idx >= 0 ? baseline_val[k_idx] : 0.0f;
+        }
+
+        if (row_valid && row_needs_laser && thread_group_idx == 0) {
             out_w_row[k_idx] = picked_prob;
             out_i_row[k_idx] = static_cast<IndType>(expert);
             if constexpr (!COMM_ONLY) {
@@ -744,8 +755,9 @@ void laserRoutingGeneric(
     if (!needs_laser) {
         if (threadIdx.x == 0) {
             for (int k_idx = 0; k_idx < top_k; ++k_idx) {
-                const int idx = baseline_idx[k_idx];
-                const float val = probs[idx];
+                const int raw_idx = baseline_idx[k_idx];
+                const int idx = raw_idx >= 0 ? raw_idx : 0;
+                const float val = raw_idx >= 0 ? probs[raw_idx] : 0.0f;
                 out_w_row[k_idx] = val;
                 out_i_row[k_idx] = static_cast<IndType>(idx);
                 if constexpr (!COMM_ONLY) {
@@ -847,8 +859,13 @@ void laserRoutingGeneric(
                     best_pos = s_idx;
                 }
             }
-            const int expert = (best_pos >= 0) ? subset_idx[best_pos] : -1;
-            const float prob = (expert >= 0) ? probs[expert] : 0.f;
+            int expert = (best_pos >= 0) ? subset_idx[best_pos] : -1;
+            float prob = (expert >= 0) ? probs[expert] : 0.f;
+            if (expert < 0) {
+                const int safe_idx = baseline_idx[k_idx];
+                expert = safe_idx >= 0 ? safe_idx : 0;
+                prob = safe_idx >= 0 ? probs[safe_idx] : 0.f;
+            }
             out_w_row[k_idx] = prob;
             out_i_row[k_idx] = static_cast<IndType>(expert);
             if constexpr (!COMM_ONLY) {
@@ -988,11 +1005,12 @@ void laserRoutingKernelLauncherImpl(
         (std::is_same_v<InputType, __nv_bfloat16> || std::is_same_v<InputType, __half>) ? 4 : 8;
 #endif
 
-    // Use the register-backed warp layout for Mixtral's 8-expert rows and the
-    // larger-expert regimes. The intermediate small-expert cases stay on the
-    // generic path until they have separate measurements.
+    // Use the register-backed warp layout for measured small-expert rows and
+    // the larger-expert regimes.
     const bool use_warp_kernel =
-        (num_experts == 8 || num_experts >= 64) &&
+        (((num_experts == 2 || num_experts == 4) && top_k < num_experts) ||
+         num_experts == 8 || num_experts == 16 || num_experts == 32 ||
+         num_experts >= 64) &&
         (top_k <= kMaxTopKSupported) &&
         (max_candidates <= kMaxCandidatesSupported) &&
         (m_choices <= kMaxMChoicesSupported);
