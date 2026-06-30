@@ -191,7 +191,14 @@ def parallelism_candidates(p: str):
     return candidates
 
 
-def build_paths(model: str, p: str, results_root: str, mode: str):
+def build_paths(
+    model: str,
+    p: str,
+    results_root: str,
+    mode: str,
+    max_candidates: int | None = None,
+    m_list: list[int] | None = None,
+):
     if model not in MODEL_LASER_CM:
         raise ValueError(f"Unknown model '{model}'")
     if mode not in LASER_MODE_CONFIG:
@@ -209,8 +216,8 @@ def build_paths(model: str, p: str, results_root: str, mode: str):
         ]
     )
 
-    c = MODEL_LASER_CM[model]["c"]
-    m_list = MODEL_LASER_CM[model]["m_list"]
+    c = max_candidates if max_candidates is not None else MODEL_LASER_CM[model]["c"]
+    m_list = m_list if m_list is not None else MODEL_LASER_CM[model]["m_list"]
     mode_config = LASER_MODE_CONFIG[mode]
 
     laser_sources = [
@@ -231,6 +238,18 @@ def build_paths(model: str, p: str, results_root: str, mode: str):
     ]
 
     return baseline_sources, laser_sources, laser_legends
+
+
+def parse_int_items(items: list[str] | None) -> list[int] | None:
+    if items is None:
+        return None
+    values: list[int] = []
+    for item in items:
+        for part in item.split(","):
+            part = part.strip()
+            if part:
+                values.append(int(part))
+    return values
 
 
 def load_result_table(source):
@@ -482,6 +501,18 @@ def main():
     parser.add_argument("--results-root", default="results")
     parser.add_argument("--outdir", default="plots")
     parser.add_argument(
+        "--max-candidates",
+        type=int,
+        default=None,
+        help="Override the model default LASER candidate count for result paths.",
+    )
+    parser.add_argument(
+        "--m-values",
+        nargs="+",
+        default=None,
+        help="Override the model default LASER m values for result paths.",
+    )
+    parser.add_argument(
         "--metrics",
         nargs="+",
         default=SYSTEM_METRICS,
@@ -502,9 +533,15 @@ def main():
     )
     args = parser.parse_args()
     metric_names = resolve_metric_names(args.metrics)
+    m_values = parse_int_items(args.m_values)
 
     baseline_sources, laser_sources, laser_legends = build_paths(
-        args.model, args.p, args.results_root, args.mode
+        args.model,
+        args.p,
+        args.results_root,
+        args.mode,
+        max_candidates=args.max_candidates,
+        m_list=m_values,
     )
 
     # ------------------------------------------------------------

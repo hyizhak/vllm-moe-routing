@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
+import os
 
 import torch
 
+from vllm import envs
 from vllm.distributed import (
     get_ep_group,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -30,6 +32,8 @@ if current_platform.is_cuda_alike():
             DEEPEP_QUANT_BLOCK_SHAPE,
             DeepEPLLPrepareAndFinalize,
         )
+
+logger = init_logger(__name__)
 
 
 def maybe_roundup_layer_hidden_size(
@@ -110,7 +114,10 @@ def maybe_make_prepare_finalize(
         )
 
         # Intranode pplx a2a takes a group name while internode does not.
-        if not all2all_manager.internode:
+        if (
+            not all2all_manager.internode
+            and os.environ.get("VLLM_PPLX_USE_DEFAULT_GROUP") != "1"
+        ):
             all_to_all_args["group_name"] = all2all_manager.cpu_group.group_name
 
         handle = all2all_manager.get_handle(all_to_all_args)
@@ -154,9 +161,17 @@ def maybe_make_prepare_finalize(
         # Note: We may want to use FP8 dispatch just to reduce
         # data movement.
         use_fp8_dispatch = (
-            quant_config.quant_dtype == current_platform.fp8_dtype()
-            and quant_config.block_shape == DEEPEP_QUANT_BLOCK_SHAPE
+            envs.VLLM_DEEPEP_LOW_LATENCY_FORCE_FP8_DISPATCH
+            or (
+                quant_config.quant_dtype == current_platform.fp8_dtype()
+                and quant_config.block_shape == DEEPEP_QUANT_BLOCK_SHAPE
+            )
         )
+        if envs.VLLM_DEEPEP_LOW_LATENCY_FORCE_FP8_DISPATCH:
+            logger.info_once(
+                "Forcing DeepEP low-latency FP8 dispatch. BF16 expert paths "
+                "will dequantize dispatched activations before expert compute."
+            )
 
         prepare_finalize = DeepEPLLPrepareAndFinalize(
             handle,

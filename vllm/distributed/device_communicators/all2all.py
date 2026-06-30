@@ -268,8 +268,102 @@ class DeepEPHTAll2AllManager(DeepEPAll2AllManagerBase):
     All2All communication based on DeepEP High-Throughput kernels.
     """
 
+    # DeepEP's SM90 high-throughput intranode dispatch kernel requests this
+    # much dynamic shared memory for TMA staging:
+    # kNumTMABytesPerWarp * (kNumThreads / warp_size) = 8192 * (768 / 32).
+    _SM90_DISPATCH_DYNAMIC_SMEM_BYTES = 196_608
+
     def __init__(self, cpu_group):
         super().__init__(cpu_group)
+        self._check_runtime_support()
+
+    def _get_dispatch_dynamic_smem_bytes(self, deep_ep: Any) -> int:
+        get_smem_size = getattr(
+            deep_ep.Buffer, "get_intranode_dispatch_tma_smem_size", None
+        )
+        if get_smem_size is None:
+            return self._SM90_DISPATCH_DYNAMIC_SMEM_BYTES
+
+        smem_size = int(get_smem_size())
+        if smem_size < 0:
+            return self._SM90_DISPATCH_DYNAMIC_SMEM_BYTES
+        return smem_size
+
+    def _check_runtime_support(self) -> None:
+        if envs.VLLM_DEEPEP_HIGH_THROUGHPUT_SKIP_COMPAT_CHECK:
+            logger.warning_once(
+                "Skipping DeepEP high-throughput compatibility checks. Set "
+                "VLLM_DEEPEP_HIGH_THROUGHPUT_SKIP_COMPAT_CHECK=0 to re-enable "
+                "strict device/build/NVLink checks."
+            )
+            return
+
+        import deep_ep  # type: ignore[import-not-found]
+
+        if not torch.cuda.is_available():
+            return
+        if not deep_ep.Buffer.is_sm90_compiled():
+            self._check_intranode_nvlink()
+            return
+
+        device = torch.cuda.current_device()
+        props = torch.cuda.get_device_properties(device)
+        max_dynamic_smem = getattr(
+            props,
+            "shared_memory_per_block_optin",
+            getattr(props, "shared_memory_per_block", 0),
+        )
+        required_dynamic_smem = self._get_dispatch_dynamic_smem_bytes(deep_ep)
+        if max_dynamic_smem >= required_dynamic_smem:
+            self._check_intranode_nvlink()
+            return
+
+        capability = torch.cuda.get_device_capability(device)
+        raise RuntimeError(
+            "DeepEP high-throughput is not compatible with this runtime: "
+            f"device={props.name!r}, compute_capability={capability[0]}.{capability[1]}, "
+            f"max_dynamic_shared_memory_per_block={max_dynamic_smem} bytes, "
+            f"required={required_dynamic_smem} bytes. "
+            "The installed DeepEP package was built with SM90 high-throughput "
+            "features, whose intranode dispatch kernel fails later in "
+            "cudaFuncSetAttribute(cudaFuncAttributeMaxDynamicSharedMemorySize) "
+            "on this device. Use --all2all-backend=deepep_low_latency for this "
+            "machine, or rebuild DeepEP for an architecture/runtime that supports "
+            "this HT kernel. Set "
+            "VLLM_DEEPEP_HIGH_THROUGHPUT_SKIP_COMPAT_CHECK=1 to bypass this "
+            "check."
+        )
+
+    def _check_intranode_nvlink(self) -> None:
+        if self.internode or self.world_size <= 1:
+            return
+
+        from vllm.platforms import current_platform
+
+        physical_device_id = current_platform.device_id_to_physical_device_id(
+            torch.cuda.current_device()
+        )
+        physical_device_ids: list[int | None] = [None] * self.world_size
+        dist.all_gather_object(
+            physical_device_ids,
+            physical_device_id,
+            group=self.cpu_group,
+        )
+        device_ids = [
+            device_id
+            for device_id in physical_device_ids
+            if device_id is not None
+        ]
+        if current_platform.is_fully_connected(device_ids):
+            return
+
+        raise RuntimeError(
+            "DeepEP high-throughput intranode kernels require the EP ranks to "
+            f"be connected by NVLink, but the selected physical GPUs are not "
+            f"fully NVLink-connected: {device_ids}. Use "
+            "--all2all-backend=deepep_low_latency or allgather_reducescatter "
+            "on this machine."
+        )
 
     def _make_all2all_kwargs(self) -> dict[Any, Any]:
         # Defaults for internode and intranode are taken from DeepEP tests.

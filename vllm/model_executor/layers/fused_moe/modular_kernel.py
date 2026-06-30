@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from math import prod
+import os
 from typing import final
 
 import torch
@@ -30,6 +31,46 @@ from vllm.v1.worker.ubatching import (
 )
 
 logger = init_logger(__name__)
+
+
+def _pplx_clone_chunks_enabled() -> bool:
+    return os.environ.get("VLLM_PPLX_CLONE_CHUNKS") == "1"
+
+
+def _pplx_align_chunks_enabled() -> bool:
+    return os.environ.get("VLLM_PPLX_ALIGN_CHUNKS", "1") != "0"
+
+
+def _pplx_torch_combine_enabled() -> bool:
+    return os.environ.get("VLLM_PPLX_TORCH_COMBINE") == "1"
+
+
+def _max_chunks_across_ep(num_chunks: int, device: torch.device) -> int:
+    if not _pplx_align_chunks_enabled():
+        return num_chunks
+    try:
+        from vllm.distributed import get_ep_group
+
+        ep_group = get_ep_group()
+        world_size = ep_group.world_size
+        group = ep_group.device_group
+    except AssertionError:
+        world_size = torch.distributed.get_world_size()
+        group = torch.distributed.group.WORLD
+    if world_size == 1:
+        return num_chunks
+    # CUDA graph capture cannot include this temporary CUDA allocation,
+    # all-reduce, or host read. vLLM pads DP ranks to equal token counts when
+    # CUDA graphs are enabled, so the local chunk count is already aligned.
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return num_chunks
+    num_chunks_tensor = torch.tensor([num_chunks], dtype=torch.int32, device=device)
+    torch.distributed.all_reduce(
+        num_chunks_tensor,
+        op=torch.distributed.ReduceOp.MAX,
+        group=group,
+    )
+    return int(num_chunks_tensor.item())
 
 #
 # This file defines a set of base classes used to make MoE kernels more modular.
@@ -1151,6 +1192,7 @@ class FusedMoEModularKernel(torch.nn.Module):
         apply_router_weight_on_input: bool,
         hidden_states_clone: torch.Tensor | None = None,
         use_shared_experts_stream: bool = False,
+        run_shared_experts: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         The _finalize method is a wrapper around self.prepare_finalize.finalize
@@ -1158,7 +1200,7 @@ class FusedMoEModularKernel(torch.nn.Module):
         """
 
         def maybe_run_shared_experts() -> torch.Tensor | None:
-            if self.shared_experts is None:
+            if self.shared_experts is None or not run_shared_experts:
                 return None
 
             if (
@@ -1221,7 +1263,7 @@ class FusedMoEModularKernel(torch.nn.Module):
 
         self._wait_for_shared_experts_stream(hidden_states, use_shared_experts_stream)
 
-        if self.shared_experts is None:
+        if self.shared_experts is None or not run_shared_experts:
             return output
         else:
             assert shared_output is not None
@@ -1294,6 +1336,181 @@ class FusedMoEModularKernel(torch.nn.Module):
         local_num_experts = w1.size(0)
         if global_num_experts == -1:
             global_num_experts = local_num_experts
+
+        max_tokens_per_rank = self.prepare_finalize.max_num_tokens_per_rank()
+        local_num_chunks = 0
+        num_collective_chunks = 0
+        if max_tokens_per_rank is not None:
+            local_num_chunks = cdiv(hidden_states.size(0), max_tokens_per_rank)
+            num_collective_chunks = _max_chunks_across_ep(
+                local_num_chunks, hidden_states.device
+            )
+        if max_tokens_per_rank is not None and (
+            num_collective_chunks > 1
+            or (_pplx_torch_combine_enabled() and num_collective_chunks > 0)
+        ):
+            clone_chunks = _pplx_clone_chunks_enabled()
+            pad_full_chunks = _pplx_torch_combine_enabled()
+            shared_output: torch.Tensor | None = None
+            if self.shared_experts is not None:
+                shared_output = self.shared_experts(hidden_states)
+            shared_output_chunks: list[torch.Tensor] = []
+            for chunk_idx in range(num_collective_chunks):
+                start = chunk_idx * max_tokens_per_rank
+                end = min(start + max_tokens_per_rank, hidden_states.size(0))
+                has_real_chunk = start < hidden_states.size(0)
+                if _pplx_clone_chunks_enabled():
+                    logger.info(
+                        "PPLX chunk start: idx=%d/%d local_chunks=%d "
+                        "tokens=%d has_real=%s",
+                        chunk_idx,
+                        num_collective_chunks,
+                        local_num_chunks,
+                        max(0, end - start),
+                        has_real_chunk,
+                    )
+                if has_real_chunk:
+                    hidden_states_chunk = hidden_states[start:end]
+                    topk_weights_chunk = topk_weights[start:end]
+                    topk_ids_chunk = topk_ids[start:end]
+                    real_chunk_tokens = end - start
+                    if pad_full_chunks and real_chunk_tokens < max_tokens_per_rank:
+                        pad_tokens = max_tokens_per_rank - real_chunk_tokens
+                        hidden_states_chunk = torch.cat(
+                            (
+                                hidden_states_chunk,
+                                hidden_states.new_zeros(
+                                    (pad_tokens, hidden_states.size(1))
+                                ),
+                            ),
+                            dim=0,
+                        )
+                        topk_weights_chunk = torch.cat(
+                            (
+                                topk_weights_chunk,
+                                topk_weights.new_zeros(
+                                    (pad_tokens, topk_weights.size(1))
+                                ),
+                            ),
+                            dim=0,
+                        )
+                        topk_ids_chunk = torch.cat(
+                            (
+                                topk_ids_chunk,
+                                topk_ids.new_zeros((pad_tokens, topk_ids.size(1))),
+                            ),
+                            dim=0,
+                        )
+                else:
+                    real_chunk_tokens = 0
+                    dummy_tokens = max_tokens_per_rank if pad_full_chunks else 1
+                    hidden_states_chunk = hidden_states.new_zeros(
+                        (dummy_tokens, hidden_states.size(1))
+                    )
+                    topk_weights_chunk = topk_weights.new_zeros(
+                        (dummy_tokens, topk_weights.size(1))
+                    )
+                    topk_ids_chunk = topk_ids.new_zeros(
+                        (dummy_tokens, topk_ids.size(1))
+                    )
+                if clone_chunks:
+                    hidden_states_chunk = hidden_states_chunk.clone()
+                    topk_weights_chunk = topk_weights_chunk.clone()
+                    topk_ids_chunk = topk_ids_chunk.clone()
+                if hidden_states_clone is None:
+                    hidden_states_clone_chunk = None
+                elif has_real_chunk:
+                    hidden_states_clone_chunk = hidden_states_clone[start:end]
+                    if (
+                        pad_full_chunks
+                        and hidden_states_clone_chunk.size(0) < max_tokens_per_rank
+                    ):
+                        pad_tokens = (
+                            max_tokens_per_rank - hidden_states_clone_chunk.size(0)
+                        )
+                        hidden_states_clone_chunk = torch.cat(
+                            (
+                                hidden_states_clone_chunk,
+                                hidden_states_clone.new_zeros(
+                                    (pad_tokens, hidden_states_clone.size(1))
+                                ),
+                            ),
+                            dim=0,
+                        )
+                else:
+                    hidden_states_clone_chunk = hidden_states_chunk
+                if clone_chunks and hidden_states_clone_chunk is not None:
+                    hidden_states_clone_chunk = hidden_states_clone_chunk.clone()
+                output_chunk_target = output[start:end] if has_real_chunk else None
+                output_chunk = (
+                    torch.empty_like(hidden_states_chunk)
+                    if clone_chunks or not has_real_chunk or pad_full_chunks
+                    else output_chunk_target
+                )
+                assert output_chunk is not None
+
+                (
+                    a1q,
+                    a1q_scale,
+                    expert_tokens_meta,
+                    prepared_topk_ids,
+                    prepared_topk_weights,
+                ) = self._prepare(
+                    hidden_states_chunk,
+                    topk_weights_chunk,
+                    topk_ids_chunk,
+                    global_num_experts,
+                    expert_map,
+                    apply_router_weight_on_input,
+                )
+
+                fused_out = self._fused_experts(
+                    in_dtype=hidden_states.dtype,
+                    a1q=a1q,
+                    a1q_scale=a1q_scale,
+                    w1=w1,
+                    w2=w2,
+                    topk_weights=prepared_topk_weights,
+                    topk_ids=prepared_topk_ids,
+                    activation=activation,
+                    global_num_experts=global_num_experts,
+                    local_num_experts=local_num_experts,
+                    expert_map=expert_map,
+                    apply_router_weight_on_input=apply_router_weight_on_input,
+                    expert_tokens_meta=expert_tokens_meta,
+                )
+
+                finalized = self._finalize(
+                    output_chunk,
+                    fused_out,
+                    hidden_states_chunk,
+                    prepared_topk_weights,
+                    prepared_topk_ids,
+                    apply_router_weight_on_input,
+                    hidden_states_clone=hidden_states_clone_chunk,
+                    use_shared_experts_stream=use_shared_experts_stream,
+                    run_shared_experts=shared_output is None,
+                )
+                if isinstance(finalized, tuple) and has_real_chunk:
+                    shared_output_chunks.append(finalized[0][:real_chunk_tokens])
+                if (
+                    clone_chunks or not has_real_chunk or pad_full_chunks
+                ) and has_real_chunk:
+                    assert output_chunk_target is not None
+                    output_chunk_target.copy_(output_chunk[:real_chunk_tokens])
+                if clone_chunks:
+                    logger.info(
+                        "PPLX chunk complete: idx=%d/%d has_real=%s",
+                        chunk_idx,
+                        num_collective_chunks,
+                        has_real_chunk,
+                    )
+
+            if self.shared_experts is None:
+                return output
+            if shared_output is not None:
+                return shared_output, output
+            return torch.cat(shared_output_chunks, dim=0), output
 
         a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
             hidden_states,

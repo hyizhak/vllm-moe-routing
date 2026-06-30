@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
+import os
 
 import pplx_kernels as pplx
 import torch
@@ -18,6 +19,112 @@ from vllm.model_executor.layers.fused_moe.utils import (
 from vllm.utils.math_utils import cdiv, round_up
 
 logger = init_logger(__name__)
+
+
+def _pplx_debug_shapes_enabled() -> bool:
+    return os.environ.get("VLLM_PPLX_DEBUG_SHAPES") == "1"
+
+
+def _pplx_sync_after_op_enabled() -> bool:
+    return os.environ.get("VLLM_PPLX_SYNC_AFTER_OP") == "1"
+
+
+def _pplx_sync_before_combine_enabled() -> bool:
+    return os.environ.get("VLLM_PPLX_SYNC_BEFORE_COMBINE") == "1"
+
+
+def _pplx_sync_before_dispatch_enabled() -> bool:
+    return os.environ.get("VLLM_PPLX_SYNC_BEFORE_DISPATCH") == "1"
+
+
+def _pplx_clone_expert_y_enabled() -> bool:
+    return os.environ.get("VLLM_PPLX_CLONE_EXPERT_Y") == "1"
+
+
+def _pplx_torch_combine_enabled() -> bool:
+    return os.environ.get("VLLM_PPLX_TORCH_COMBINE") == "1"
+
+
+def _pplx_split_ops_enabled() -> bool:
+    return os.environ.get("VLLM_PPLX_SPLIT_OPS", "1") != "0"
+
+
+def _pplx_bound_m_enabled() -> bool:
+    return os.environ.get("VLLM_PPLX_BOUND_M", "1") != "0"
+
+
+def _pplx_validate_inputs_enabled() -> bool:
+    return os.environ.get("VLLM_PPLX_VALIDATE_INPUTS") == "1"
+
+
+def _make_bound_m(num_tokens: int, device: torch.device) -> torch.Tensor | None:
+    if not _pplx_bound_m_enabled():
+        return None
+    return torch.tensor([num_tokens], dtype=torch.uint32, device=device)
+
+
+def _maybe_sync_pplx_op(device: torch.device) -> None:
+    if _pplx_sync_after_op_enabled() and device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def _pplx_dist_group() -> tuple[object, int, int]:
+    try:
+        from vllm.distributed import get_ep_group
+
+        ep_group = get_ep_group()
+        group = ep_group.device_group
+        return group, ep_group.world_size, ep_group.rank_in_group
+    except AssertionError:
+        group = torch.distributed.group.WORLD
+        return (
+            group,
+            torch.distributed.get_world_size(group),
+            torch.distributed.get_rank(group),
+        )
+
+
+def _torch_combine_pplx_order(
+    output: torch.Tensor,
+    fused_expert_output: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_local_experts: int,
+) -> None:
+    group, world_size, rank = _pplx_dist_group()
+    topk_ids_i64 = topk_ids.to(torch.int64)
+    gathered_ids = [torch.empty_like(topk_ids_i64) for _ in range(world_size)]
+    gathered_weights = [torch.empty_like(topk_weights) for _ in range(world_size)]
+    torch.distributed.all_gather(gathered_ids, topk_ids_i64, group=group)
+    torch.distributed.all_gather(gathered_weights, topk_weights, group=group)
+    if output.device.type == "cuda":
+        torch.cuda.synchronize(output.device)
+
+    all_outputs = torch.zeros(
+        (world_size, output.size(0), output.size(1)),
+        dtype=output.dtype,
+        device=output.device,
+    )
+    for local_expert_id in range(num_local_experts):
+        global_expert_id = rank * num_local_experts + local_expert_id
+        expert_token_idx = 0
+        for src_rank, (src_ids, src_weights) in enumerate(
+            zip(gathered_ids, gathered_weights, strict=True)
+        ):
+            token_slots = (src_ids == global_expert_id).nonzero(as_tuple=False)
+            for token_idx, slot_idx in token_slots.tolist():
+                all_outputs[src_rank, token_idx].add_(
+                    fused_expert_output[local_expert_id, expert_token_idx].to(
+                        output.dtype
+                    )
+                    * src_weights[token_idx, slot_idx].to(output.dtype)
+                )
+                expert_token_idx += 1
+
+    torch.distributed.all_reduce(all_outputs, group=group)
+    if output.device.type == "cuda":
+        torch.cuda.synchronize(output.device)
+    output.copy_(all_outputs[rank])
 
 
 def pplx_hidden_dim_scale_bytes(
@@ -83,6 +190,9 @@ class PplxPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         return mk.FusedMoEActivationFormat.BatchedExperts
 
     def max_num_tokens_per_rank(self) -> int | None:
+        chunk_size = os.environ.get("VLLM_PPLX_CHUNK_SIZE")
+        if chunk_size:
+            return min(self.max_num_tokens, int(chunk_size))
         return self.max_num_tokens
 
     def topk_indices_dtype(self) -> torch.dtype | None:
@@ -111,6 +221,27 @@ class PplxPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         hidden_dim = a1.size(-1)  # K
 
         assert topk_ids.size(0) == num_tokens
+        if num_tokens > self.max_num_tokens:
+            raise RuntimeError(
+                "PPLX all-to-all received more tokens than its per-rank "
+                f"buffer supports: num_tokens={num_tokens}, "
+                f"max_num_tokens={self.max_num_tokens}, "
+                f"hidden_dim={hidden_dim}, topk={topk_ids.size(1)}, "
+                f"num_local_experts={self.num_local_experts}, "
+                f"num_dispatchers={self.num_dispatchers()}."
+            )
+        if _pplx_debug_shapes_enabled():
+            logger.info(
+                "PPLX prepare: num_tokens=%d max_num_tokens=%d hidden_dim=%d "
+                "topk=%d dtype=%s split_ops=%s bound_m=%s",
+                num_tokens,
+                self.max_num_tokens,
+                hidden_dim,
+                topk_ids.size(1),
+                a1.dtype,
+                _pplx_split_ops_enabled(),
+                _pplx_bound_m_enabled(),
+            )
         # expert_map should be None because with expert map, -1 id is used for
         # non-local token; this causes error when casting ids to the
         # topk_indices_dtype() int32
@@ -147,6 +278,9 @@ class PplxPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         _validate_scale_shape(
             a1q, a1q_scale, quant_config.per_act_token_quant, quant_config.block_shape
         )
+        a1q = a1q.contiguous()
+        topk_ids = topk_ids.contiguous()
+        topk_weights = topk_weights.contiguous()
 
         orig_a_scale_block_shape: int | None = None
 
@@ -163,6 +297,43 @@ class PplxPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
             if not quant_config.is_block_quantized:
                 # TODO (bnell): use group_broadcast instead?
                 a1q_scale = a1q_scale.repeat(repeat_rows, repeat_cols)
+            a1q_scale = a1q_scale.contiguous()
+
+        if _pplx_debug_shapes_enabled() or _pplx_validate_inputs_enabled():
+            ids_i64 = topk_ids.to(torch.int64)
+            min_id = int(ids_i64.min().item()) if ids_i64.numel() else 0
+            max_id = int(ids_i64.max().item()) if ids_i64.numel() else -1
+            min_weight = (
+                float(topk_weights.min().item()) if topk_weights.numel() else 0.0
+            )
+            max_weight = (
+                float(topk_weights.max().item()) if topk_weights.numel() else 0.0
+            )
+            if _pplx_debug_shapes_enabled():
+                logger.info(
+                    "PPLX prepare inputs: num_experts=%d ids_dtype=%s "
+                    "ids_contiguous=%s ids_min=%d ids_max=%d "
+                    "weights_contiguous=%s weights_min=%f weights_max=%f "
+                    "a1q_contiguous=%s",
+                    num_experts,
+                    topk_ids.dtype,
+                    topk_ids.is_contiguous(),
+                    min_id,
+                    max_id,
+                    topk_weights.is_contiguous(),
+                    min_weight,
+                    max_weight,
+                    a1q.is_contiguous(),
+                )
+            if _pplx_validate_inputs_enabled():
+                if min_id < 0 or max_id >= num_experts:
+                    raise RuntimeError(
+                        "PPLX dispatch received out-of-range expert ids: "
+                        f"min={min_id}, max={max_id}, num_experts={num_experts}, "
+                        f"shape={tuple(topk_ids.shape)}, dtype={topk_ids.dtype}"
+                    )
+                if not bool(torch.isfinite(topk_weights).all().item()):
+                    raise RuntimeError("PPLX dispatch received non-finite weights")
 
         assert a1q_scale is None or a1q_scale.ndim == 2, (
             f"{0 if a1q_scale is None else (a1q_scale.ndim, a1q_scale.shape)}"
@@ -210,33 +381,54 @@ class PplxPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
                 device=expert_x.device,
             )
 
-        # This argument is optional, defaults to indices.size(0)
-        # There's not much point setting this unless it is != indices.size(0)
-        bound_m: torch.Tensor | None = None
+        bound_m = _make_bound_m(num_tokens, device)
 
-        self.a2a.dispatch(
-            out_expert_num_tokens=expert_num_tokens,
-            out_expert_x=expert_x,
-            out_expert_x_scale=expert_x_scale,
-            dp_x=a1q,
-            dp_x_scale=a1q_scale,
-            indices=topk_ids,
-            bound_m=bound_m,
-            do_send=True,
-            do_recv=False,
-        )
+        if _pplx_sync_before_dispatch_enabled():
+            torch.cuda.synchronize(device)
 
-        hook = lambda: self.a2a.dispatch(
-            out_expert_num_tokens=expert_num_tokens,
-            out_expert_x=expert_x,
-            out_expert_x_scale=expert_x_scale,
-            dp_x=a1q,
-            dp_x_scale=a1q_scale,
-            indices=topk_ids,
-            bound_m=bound_m,
-            do_send=False,
-            do_recv=True,
-        )
+        split_ops = _pplx_split_ops_enabled()
+        if split_ops:
+            self.a2a.dispatch(
+                out_expert_num_tokens=expert_num_tokens,
+                out_expert_x=expert_x,
+                out_expert_x_scale=expert_x_scale,
+                dp_x=a1q,
+                dp_x_scale=a1q_scale,
+                indices=topk_ids,
+                bound_m=bound_m,
+                do_send=True,
+                do_recv=False,
+            )
+        else:
+            self.a2a.dispatch(
+                out_expert_num_tokens=expert_num_tokens,
+                out_expert_x=expert_x,
+                out_expert_x_scale=expert_x_scale,
+                dp_x=a1q,
+                dp_x_scale=a1q_scale,
+                indices=topk_ids,
+                bound_m=bound_m,
+            )
+            _maybe_sync_pplx_op(device)
+            if _pplx_debug_shapes_enabled():
+                logger.info("PPLX prepare complete: num_tokens=%d", num_tokens)
+
+        def hook() -> None:
+            if split_ops:
+                self.a2a.dispatch(
+                    out_expert_num_tokens=expert_num_tokens,
+                    out_expert_x=expert_x,
+                    out_expert_x_scale=expert_x_scale,
+                    dp_x=a1q,
+                    dp_x_scale=a1q_scale,
+                    indices=topk_ids,
+                    bound_m=bound_m,
+                    do_send=False,
+                    do_recv=True,
+                )
+                _maybe_sync_pplx_op(device)
+                if _pplx_debug_shapes_enabled():
+                    logger.info("PPLX prepare complete: num_tokens=%d", num_tokens)
 
         return (
             hook,
@@ -300,9 +492,7 @@ class PplxPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
             "Weight application and reduction happens in the combine kernel."
         )
 
-        # This argument is optional
-        # There's not much point setting this unless it is != topk_ids.size(0)
-        bound_m: torch.Tensor | None = None
+        bound_m = _make_bound_m(output.size(0), output.device)
 
         # TODO (bnell): fails in test_pplx_moe.py, figure out what's going on
         # num_tokens = output.size(0)  # M
@@ -311,6 +501,17 @@ class PplxPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         assert topk_ids.size() == topk_weights.size(), (
             f"{topk_ids.size()} == {topk_weights.size()}"
         )
+        if _pplx_debug_shapes_enabled():
+            logger.info(
+                "PPLX finalize: output_tokens=%d max_num_tokens=%d "
+                "hidden_dim=%d topk=%d split_ops=%s bound_m=%s",
+                output.size(0),
+                self.max_num_tokens,
+                output.size(1),
+                topk_ids.size(1),
+                _pplx_split_ops_enabled(),
+                _pplx_bound_m_enabled(),
+            )
         assert output.size(0) <= self.max_num_tokens, (
             f"{output.size(0)} <= {self.max_num_tokens}"
         )
@@ -320,27 +521,83 @@ class PplxPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         if apply_router_weight_on_input:
             topk_weights = torch.ones_like(topk_weights)
 
+        if _pplx_clone_expert_y_enabled():
+            fused_expert_output = fused_expert_output.clone(
+                memory_format=torch.contiguous_format
+            )
+
+        if _pplx_sync_before_combine_enabled():
+            torch.cuda.synchronize(output.device)
+
+        if _pplx_torch_combine_enabled():
+            _torch_combine_pplx_order(
+                output,
+                fused_expert_output,
+                topk_weights,
+                topk_ids,
+                self.num_local_experts,
+            )
+            reset = getattr(self.a2a, "reset", None)
+            if reset is None:
+                logger.warning_once(
+                    "PPLX torch combine fallback could not reset internal "
+                    "PPLX dispatch state because the installed pplx_kernels "
+                    "package does not expose AllToAll.reset()."
+                )
+            else:
+                reset()
+            _maybe_sync_pplx_op(output.device)
+            if _pplx_debug_shapes_enabled():
+                logger.info(
+                    "PPLX torch finalize complete: output_tokens=%d", output.size(0)
+                )
+            return lambda: None
+
         topk_ids_u32 = topk_ids.view(dtype=torch.uint32)
 
-        self.a2a.combine(
-            out_tokens=output,
-            indices=topk_ids_u32,
-            weights=topk_weights,
-            expert_y=fused_expert_output,
-            bound_m=bound_m,
-            do_send=True,
-            do_recv=False,
-        )
+        split_ops = _pplx_split_ops_enabled()
+        if split_ops:
+            self.a2a.combine(
+                out_tokens=output,
+                indices=topk_ids_u32,
+                weights=topk_weights,
+                expert_y=fused_expert_output,
+                bound_m=bound_m,
+                do_send=True,
+                do_recv=False,
+            )
+        else:
+            self.a2a.combine(
+                out_tokens=output,
+                indices=topk_ids_u32,
+                weights=topk_weights,
+                expert_y=fused_expert_output,
+                bound_m=bound_m,
+            )
+            _maybe_sync_pplx_op(output.device)
+            if _pplx_debug_shapes_enabled():
+                logger.info(
+                    "PPLX finalize complete: output_tokens=%d", output.size(0)
+                )
 
-        return lambda: self.a2a.combine(
-            out_tokens=output,
-            indices=topk_ids_u32,
-            weights=topk_weights,
-            expert_y=fused_expert_output,
-            bound_m=bound_m,
-            do_send=False,
-            do_recv=True,
-        )
+        def hook() -> None:
+            if split_ops:
+                self.a2a.combine(
+                    out_tokens=output,
+                    indices=topk_ids_u32,
+                    weights=topk_weights,
+                    expert_y=fused_expert_output,
+                    bound_m=bound_m,
+                    do_send=False,
+                    do_recv=True,
+                )
+                _maybe_sync_pplx_op(output.device)
+                if _pplx_debug_shapes_enabled():
+                    logger.info(
+                        "PPLX finalize complete: output_tokens=%d", output.size(0)
+                    )
+
+        return hook
 
     def finalize(
         self,

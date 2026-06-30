@@ -437,7 +437,7 @@ def _plot_summary(path: Path, legend_path: Path, rows: list[dict]) -> None:
         })
 
     ax.set_xlabel(r"$t_{\mathrm{fix}}$")
-    ax.set_ylabel("Accuracy")
+    ax.set_ylabel("Score")
     if x_values:
         start = floor(x_values[0] * 10)
         stop = ceil(x_values[-1] * 10)

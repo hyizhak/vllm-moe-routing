@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <type_traits>
+#include <atomic>
 #include <cfloat>
 #include <cstdint>
 #include <torch/all.h>
@@ -56,6 +57,34 @@ constexpr int kMaxMChoicesSupported = 16;
 constexpr int kLaserScoringSoftmax = 0;
 constexpr int kLaserScoringSigmoid = 1;
 static_assert(kMaxMChoicesSupported <= kMaxCandidatesSupported, "m_choices must be <= max_candidates");
+
+__device__ __forceinline__ uint32_t laser_mix32(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return static_cast<uint32_t>(x);
+}
+
+__device__ __forceinline__ float laser_generated_subsample_noise(
+    uint64_t seed,
+    int row,
+    int candidate_pos) {
+    uint64_t x = seed;
+    x ^= (static_cast<uint64_t>(row) + 0x9e3779b97f4a7c15ULL);
+    x ^= (static_cast<uint64_t>(candidate_pos) + 0xbf58476d1ce4e5b9ULL)
+         * 0x94d049bb133111ebULL;
+    const uint32_t bits = laser_mix32(x) >> 8;
+    return static_cast<float>(bits) * 0x1.0p-24f;
+}
+
+template <typename InputType>
+__device__ __forceinline__ unsigned long long* laser_seed_counter_ptr(
+    const InputType* ptr) {
+    return reinterpret_cast<unsigned long long*>(
+        const_cast<InputType*>(ptr));
+}
 
 __device__ __forceinline__ float laser_sigmoid_accurate(float x) {
     return 1.0f / (1.0f + expf(-x));
@@ -146,6 +175,10 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         const float locality_penalty_scale,
         const bool is_random_mode,
         const bool use_token_locality,
+        const bool subsample_noise_is_compact,
+        const bool subsample_noise_is_generated,
+        const bool subsample_noise_is_device_counter,
+        const uint64_t subsample_seed,
         const int scoring_func)
 {
     static_assert(std::is_same_v<InputType, float> || std::is_same_v<InputType, __nv_bfloat16> ||
@@ -189,6 +222,23 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     const InputType* thread_row_ptr = input + safe_thread_row * ELTS_PER_ROW;
     const int first_elt_read_by_thread = thread_group_idx * ELTS_PER_LDG;
     const InputType* thread_read_ptr = thread_row_ptr + first_elt_read_by_thread;
+    unsigned long long generated_row_seed =
+        static_cast<unsigned long long>(subsample_seed);
+    __shared__ unsigned long long generated_row_seeds[ROWS_PER_CTA];
+    if (subsample_noise_is_generated && subsample_noise_is_device_counter) {
+        const int row_slot =
+            threadIdx.y * ROWS_PER_WARP + thread_row_in_warp;
+        if (thread_group_idx == 0) {
+            generated_row_seeds[row_slot] =
+                row_valid
+                    ? atomicAdd(
+                          laser_seed_counter_ptr(subsample_noise),
+                          1ULL) + 0x9e3779b97f4a7c15ULL
+                    : 0ULL;
+        }
+        __syncthreads();
+        generated_row_seed = generated_row_seeds[row_slot];
+    }
 
     float row_probs[VPT];
     load_row_chunk<VPT, ELTS_PER_LDG, LDG_PER_THREAD, THREADS_PER_ROW, InputType>(thread_read_ptr, row_probs);
@@ -224,6 +274,284 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
 #pragma unroll
         for (int ii = 0; ii < VPT; ++ii) {
             row_probs[ii] = row_probs[ii] * reciprocal_row_sum;
+        }
+    }
+
+    if constexpr (COMM_ONLY && EPSILON_HIGH_IS_ONE) {
+        if (!is_random_mode && top_k < NUM_EXPERTS) {
+            float row_work[VPT];
+#pragma unroll
+            for (int ii = 0; ii < VPT; ++ii) {
+                row_work[ii] = row_probs[ii];
+            }
+
+            LocalIndexType candidate_idx[kMaxCandidatesSupported];
+            LocalIndexType subset_idx[kMaxMChoicesSupported];
+            float candidate_val[kMaxCandidatesSupported];
+            const int fast_start_col = first_elt_read_by_thread;
+            static constexpr int FAST_COLS_PER_GROUP_LDG =
+                ELTS_PER_LDG * THREADS_PER_ROW;
+
+#pragma unroll 1
+            for (int c_idx = 0; c_idx < max_candidates; ++c_idx) {
+                float max_val = kNegInf;
+                int expert = -1;
+#pragma unroll
+                for (int ldg = 0, col = fast_start_col; ldg < LDG_PER_THREAD;
+                     ++ldg, col += FAST_COLS_PER_GROUP_LDG) {
+#pragma unroll
+                    for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+                        float val = row_work[ldg * ELTS_PER_LDG + ii];
+                        int idx = col + ii;
+                        if (val > max_val || (val == max_val && idx < expert)) {
+                            max_val = val;
+                            expert = idx;
+                        }
+                    }
+                }
+#pragma unroll
+                for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+                    float other_max = VLLM_SHFL_XOR_SYNC_WIDTH(
+                        max_val, mask, THREADS_PER_ROW);
+                    int other_expert = VLLM_SHFL_XOR_SYNC_WIDTH(
+                        expert, mask, THREADS_PER_ROW);
+                    if (other_max > max_val ||
+                        (other_max == max_val && other_expert < expert)) {
+                        max_val = other_max;
+                        expert = other_expert;
+                    }
+                }
+
+                const bool valid = max_val > kNegInf * 0.5f;
+                candidate_idx[c_idx] = valid ? expert : -1;
+                candidate_val[c_idx] = valid ? max_val : kNegInf;
+                if (c_idx + 1 < max_candidates && valid) {
+                    const int ldg_group_for_expert =
+                        expert / FAST_COLS_PER_GROUP_LDG;
+                    const int thread_to_clear_in_group =
+                        (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
+                    if (thread_group_idx == thread_to_clear_in_group) {
+                        const int offset_for_expert = expert % ELTS_PER_LDG;
+                        row_work[ldg_group_for_expert * ELTS_PER_LDG +
+                                 offset_for_expert] = kNegInf;
+                    }
+                }
+            }
+
+            const float threshold = candidate_val[0] * t_fix;
+            int candidate_count = 0;
+#pragma unroll
+            for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
+                if (c_idx >= max_candidates) {
+                    break;
+                }
+                const bool valid =
+                    candidate_idx[c_idx] >= 0 &&
+                    (c_idx < top_k || candidate_val[c_idx] >= threshold);
+                if (valid) {
+                    candidate_count += 1;
+                } else {
+                    candidate_idx[c_idx] = -1;
+                }
+            }
+
+            const bool use_all_candidates =
+                m_choices >= max_candidates || candidate_count <= m_choices;
+            uint32_t subset_local_mask = 0u;
+            if (use_all_candidates) {
+#pragma unroll
+                for (int s_idx = 0; s_idx < kMaxMChoicesSupported; ++s_idx) {
+                    if (s_idx >= m_choices) break;
+                    const int idx = candidate_idx[s_idx];
+                    subset_idx[s_idx] = idx;
+                    if (idx < 0) {
+                        continue;
+                    }
+                    const int owner_thread =
+                        (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
+                    if (thread_group_idx == owner_thread) {
+                        const int ldg = idx / FAST_COLS_PER_GROUP_LDG;
+                        const int offset = idx % ELTS_PER_LDG;
+                        const int local_idx = ldg * ELTS_PER_LDG + offset;
+                        subset_local_mask |= (1u << local_idx);
+                    }
+                }
+            } else {
+                float cand_scores[kMaxCandidatesSupported];
+                const int sub_row_stride =
+                    subsample_noise_is_compact ? max_candidates : ELTS_PER_ROW;
+                const InputType* sub_row_ptr =
+                    subsample_noise_is_generated
+                        ? nullptr
+                        : subsample_noise + safe_thread_row * sub_row_stride;
+#pragma unroll
+                for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
+                    if (c_idx < max_candidates) {
+                        const int idx = candidate_idx[c_idx];
+                        const int sub_idx =
+                            subsample_noise_is_compact ? c_idx : idx;
+                        cand_scores[c_idx] =
+                            (idx >= 0)
+                                ? (subsample_noise_is_generated
+                                       ? laser_generated_subsample_noise(
+                                             generated_row_seed,
+                                             safe_thread_row,
+                                             c_idx)
+                                       : toFloat(sub_row_ptr[sub_idx]))
+                                : kNegInf;
+                    } else {
+                        cand_scores[c_idx] = kNegInf;
+                    }
+                }
+
+#pragma unroll 1
+                for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
+                    float best_val = kNegInf;
+                    int best_pos = -1;
+#pragma unroll
+                    for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
+                        if (c_idx >= max_candidates) break;
+                        float val = cand_scores[c_idx];
+                        if (val > best_val ||
+                            (val == best_val && c_idx < best_pos)) {
+                            best_val = val;
+                            best_pos = c_idx;
+                        }
+                    }
+                    if (best_pos >= 0 && best_val > kNegInf * 0.5f) {
+                        subset_idx[s_idx] = candidate_idx[best_pos];
+                        cand_scores[best_pos] = kNegInf;
+                    } else {
+                        subset_idx[s_idx] = -1;
+                    }
+                }
+
+#pragma unroll 1
+                for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
+                    const int idx = subset_idx[s_idx];
+                    if (idx < 0) {
+                        continue;
+                    }
+                    const int owner_thread =
+                        (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
+                    if (thread_group_idx == owner_thread) {
+                        const int ldg = idx / FAST_COLS_PER_GROUP_LDG;
+                        const int offset = idx % ELTS_PER_LDG;
+                        const int local_idx = ldg * ELTS_PER_LDG + offset;
+                        subset_local_mask |= (1u << local_idx);
+                    }
+                }
+            }
+
+            float row_locality_costs[VPT];
+            const int token_owner_rank =
+                (row_valid && use_token_locality)
+                    ? token_owner_ranks[safe_thread_row]
+                    : -1;
+            if (use_token_locality) {
+#pragma unroll
+                for (int ldg = 0, col = fast_start_col; ldg < LDG_PER_THREAD;
+                     ++ldg, col += FAST_COLS_PER_GROUP_LDG) {
+#pragma unroll
+                    for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+                        const int local_idx = ldg * ELTS_PER_LDG + ii;
+                        row_locality_costs[local_idx] =
+                            expert_locality_ranks[col + ii] == token_owner_rank
+                                ? 0.0f
+                                : 1.0f;
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int ldg = 0, col = fast_start_col; ldg < LDG_PER_THREAD;
+                     ++ldg, col += FAST_COLS_PER_GROUP_LDG) {
+#pragma unroll
+                    for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+                        const int local_idx = ldg * ELTS_PER_LDG + ii;
+                        row_locality_costs[local_idx] = locality_costs[col + ii];
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int ldg = 0, col = fast_start_col; ldg < LDG_PER_THREAD;
+                 ++ldg, col += FAST_COLS_PER_GROUP_LDG) {
+#pragma unroll
+                for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+                    const int local_idx = ldg * ELTS_PER_LDG + ii;
+                    const bool in_subset =
+                        ((subset_local_mask >> local_idx) & 1u) != 0u;
+                    row_work[ldg * ELTS_PER_LDG + ii] =
+                        in_subset
+                            ? row_probs[local_idx] -
+                                  row_locality_costs[local_idx] *
+                                      locality_penalty_scale
+                            : kNegInf;
+                }
+            }
+
+            float* out_w_row = output + safe_thread_row * top_k;
+            IndType* out_i_row = indices + safe_thread_row * top_k;
+#pragma unroll 1
+            for (int k_idx = 0; k_idx < top_k; ++k_idx) {
+                float max_val = kNegInf;
+                int expert = -1;
+                float picked_prob = 0.0f;
+#pragma unroll
+                for (int ldg = 0, col = fast_start_col; ldg < LDG_PER_THREAD;
+                     ++ldg, col += FAST_COLS_PER_GROUP_LDG) {
+#pragma unroll
+                    for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+                        float val = row_work[ldg * ELTS_PER_LDG + ii];
+                        int idx = col + ii;
+                        if (val > max_val || (val == max_val && idx < expert)) {
+                            max_val = val;
+                            expert = idx;
+                            picked_prob = row_probs[ldg * ELTS_PER_LDG + ii];
+                        }
+                    }
+                }
+#pragma unroll
+                for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+                    float other_max = VLLM_SHFL_XOR_SYNC_WIDTH(
+                        max_val, mask, THREADS_PER_ROW);
+                    int other_expert = VLLM_SHFL_XOR_SYNC_WIDTH(
+                        expert, mask, THREADS_PER_ROW);
+                    float other_prob = VLLM_SHFL_XOR_SYNC_WIDTH(
+                        picked_prob, mask, THREADS_PER_ROW);
+                    if (other_max > max_val ||
+                        (other_max == max_val && other_expert < expert)) {
+                        max_val = other_max;
+                        expert = other_expert;
+                        picked_prob = other_prob;
+                    }
+                }
+
+                if (expert < 0) {
+                    const int safe_idx = candidate_idx[k_idx];
+                    expert = safe_idx >= 0 ? safe_idx : 0;
+                    picked_prob =
+                        safe_idx >= 0 ? candidate_val[k_idx] : 0.0f;
+                }
+
+                if (row_valid && thread_group_idx == 0) {
+                    out_w_row[k_idx] = picked_prob;
+                    out_i_row[k_idx] = static_cast<IndType>(expert);
+                }
+
+                if (k_idx + 1 < top_k && expert >= 0) {
+                    const int ldg_group_for_expert =
+                        expert / FAST_COLS_PER_GROUP_LDG;
+                    const int thread_to_clear_in_group =
+                        (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
+                    if (thread_group_idx == thread_to_clear_in_group) {
+                        const int offset_for_expert = expert % ELTS_PER_LDG;
+                        row_work[ldg_group_for_expert * ELTS_PER_LDG +
+                                 offset_for_expert] = kNegInf;
+                    }
+                }
+            }
+            return;
         }
     }
 
@@ -404,6 +732,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     }
 
     LocalIndexType candidate_idx[kMaxCandidatesSupported];
+    LocalIndexType subset_idx[kMaxMChoicesSupported];
 #pragma unroll 1
     for (int c_idx = 0; c_idx < max_candidates; ++c_idx) {
         float max_val = kNegInf;
@@ -443,13 +772,15 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
 
     bool use_all_candidates = false;
     if constexpr (COMM_ONLY) {
+        use_all_candidates = m_choices >= max_candidates;
         int candidate_count = 0;
 #pragma unroll
         for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
+            if (use_all_candidates) break;
             if (c_idx >= max_candidates) break;
             candidate_count += candidate_idx[c_idx] >= 0 ? 1 : 0;
         }
-        use_all_candidates = candidate_count <= m_choices;
+        use_all_candidates = use_all_candidates || candidate_count <= m_choices;
     }
 
     uint32_t subset_local_mask = 0u;
@@ -458,7 +789,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         for (int s_idx = 0; s_idx < kMaxMChoicesSupported; ++s_idx) {
             if (s_idx >= m_choices) break;
             const int idx = candidate_idx[s_idx];
-            baseline_idx[s_idx] = idx;
+            subset_idx[s_idx] = idx;
             if (idx < 0) {
                 continue;
             }
@@ -473,18 +804,32 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     } else {
         // Subsample m_choices using subsample_noise on candidate set.
         float cand_scores[kMaxCandidatesSupported];
-        const InputType* sub_row_ptr = subsample_noise + safe_thread_row * ELTS_PER_ROW;
+        const int sub_row_stride =
+            subsample_noise_is_compact ? max_candidates : ELTS_PER_ROW;
+        const InputType* sub_row_ptr =
+            subsample_noise_is_generated
+                ? nullptr
+                : subsample_noise + safe_thread_row * sub_row_stride;
 #pragma unroll
         for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
             if (c_idx < max_candidates) {
                 const int idx = candidate_idx[c_idx];
-                cand_scores[c_idx] = (idx >= 0) ? toFloat(sub_row_ptr[idx]) : kNegInf;
+                const int sub_idx =
+                    subsample_noise_is_compact ? c_idx : idx;
+                cand_scores[c_idx] =
+                    (idx >= 0)
+                        ? (subsample_noise_is_generated
+                               ? laser_generated_subsample_noise(
+                                     generated_row_seed,
+                                     safe_thread_row,
+                                     c_idx)
+                               : toFloat(sub_row_ptr[sub_idx]))
+                        : kNegInf;
             } else {
                 cand_scores[c_idx] = kNegInf;
             }
         }
 
-        // Reuse baseline_idx as subset indices.
 #pragma unroll 1
         for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
             float best_val = kNegInf;
@@ -499,16 +844,16 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                 }
             }
             if (best_pos >= 0 && best_val > kNegInf * 0.5f) {
-                baseline_idx[s_idx] = candidate_idx[best_pos];
+                subset_idx[s_idx] = candidate_idx[best_pos];
                 cand_scores[best_pos] = kNegInf;
             } else {
-                baseline_idx[s_idx] = -1;
+                subset_idx[s_idx] = -1;
             }
         }
 
 #pragma unroll 1
         for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
-            const int idx = baseline_idx[s_idx];
+            const int idx = subset_idx[s_idx];
             if (idx < 0) {
                 continue;
             }
@@ -626,6 +971,10 @@ void laserRoutingGeneric(
     const float locality_penalty_scale,
     const bool is_random_mode,
     const bool use_token_locality,
+    const bool subsample_noise_is_compact,
+    const bool subsample_noise_is_generated,
+    const bool subsample_noise_is_device_counter,
+    const uint64_t subsample_seed,
     const int scoring_func)
 {
     const int row = blockIdx.x;
@@ -641,6 +990,7 @@ void laserRoutingGeneric(
     __shared__ float row_max;
     __shared__ float row_sum;
     __shared__ float baseline_max;
+    __shared__ unsigned long long generated_row_seed_shared;
     __shared__ int needs_laser;
 
     extern __shared__ unsigned char smem[];
@@ -658,7 +1008,24 @@ void laserRoutingGeneric(
 
     const InputType* row_ptr = input + row * num_experts;
     const InputType* sel_row_ptr = select_noise + row * num_experts;
-    const InputType* sub_row_ptr = subsample_noise + row * num_experts;
+    const int sub_row_stride =
+        subsample_noise_is_compact ? max_candidates : num_experts;
+    const InputType* sub_row_ptr =
+        subsample_noise_is_generated
+            ? nullptr
+            : subsample_noise + row * sub_row_stride;
+    unsigned long long generated_row_seed =
+        static_cast<unsigned long long>(subsample_seed);
+    if (subsample_noise_is_generated && subsample_noise_is_device_counter) {
+        if (threadIdx.x == 0) {
+            generated_row_seed_shared =
+                atomicAdd(
+                    laser_seed_counter_ptr(subsample_noise),
+                    1ULL) + 0x9e3779b97f4a7c15ULL;
+        }
+        __syncthreads();
+        generated_row_seed = generated_row_seed_shared;
+    }
     const int token_owner_rank = use_token_locality ? token_owner_ranks[row] : -1;
 
     if (scoring_func == kLaserScoringSigmoid) {
@@ -821,7 +1188,15 @@ void laserRoutingGeneric(
                 if (idx < 0) {
                     continue;
                 }
-                const float val = toFloat(sub_row_ptr[idx]);
+                const int sub_idx =
+                    subsample_noise_is_compact ? c_idx : idx;
+                const float val =
+                    subsample_noise_is_generated
+                        ? laser_generated_subsample_noise(
+                              generated_row_seed,
+                              row,
+                              c_idx)
+                        : toFloat(sub_row_ptr[sub_idx]);
                 if (val > best_val || (val == best_val && (best_pos < 0 || idx < cand_idx[best_pos]))) {
                     best_val = val;
                     best_pos = c_idx;
@@ -918,6 +1293,10 @@ void laserRoutingLauncherHelper(
     const float locality_penalty_scale,
     const bool is_random_mode,
     const bool use_token_locality,
+    const bool subsample_noise_is_compact,
+    const bool subsample_noise_is_generated,
+    const bool subsample_noise_is_device_counter,
+    const uint64_t subsample_seed,
     const int scoring_func,
     cudaStream_t stream)
 {
@@ -938,7 +1317,8 @@ void laserRoutingLauncherHelper(
             output, indices, counts, num_rows, top_k, max_candidates,
             m_choices, epsilon_high, t_fix, load_scale_factor,
             locality_penalty_scale, is_random_mode, use_token_locality,
-            scoring_func);
+            subsample_noise_is_compact, subsample_noise_is_generated,
+            subsample_noise_is_device_counter, subsample_seed, scoring_func);
 }
 
 #ifndef USE_ROCM
@@ -950,7 +1330,9 @@ void laserRoutingLauncherHelper(
         expert_locality_ranks, token_owner_ranks, output,                          \
         indices, counts, num_rows, top_k, max_candidates, m_choices, epsilon_high,  \
         t_fix, load_scale_factor, locality_penalty_scale, is_random_mode,           \
-        use_token_locality, scoring_func, stream);
+        use_token_locality, subsample_noise_is_compact,                             \
+        subsample_noise_is_generated, subsample_noise_is_device_counter,            \
+        subsample_seed, scoring_func, stream);
 #else
 #define LAUNCH_LASER(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)                             \
     if (WARP_SIZE == 64) {                                                             \
@@ -959,14 +1341,18 @@ void laserRoutingLauncherHelper(
             expert_locality_ranks, token_owner_ranks, output,                        \
             indices, counts, num_rows, top_k, max_candidates, m_choices,              \
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,           \
-            is_random_mode, use_token_locality, scoring_func, stream);                \
+            is_random_mode, use_token_locality, subsample_noise_is_compact,            \
+            subsample_noise_is_generated, subsample_noise_is_device_counter,            \
+            subsample_seed, scoring_func, stream);                                      \
     } else if (WARP_SIZE == 32) {                                                      \
         laserRoutingLauncherHelper<COMM_ONLY, EPSILON_HIGH_IS_ONE, NUM_EXPERTS, WARPS_PER_TB, 32, MAX_BYTES>( \
             input, select_noise, subsample_noise, loads, locality_costs,             \
             expert_locality_ranks, token_owner_ranks, output,                        \
             indices, counts, num_rows, top_k, max_candidates, m_choices,              \
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,           \
-            is_random_mode, use_token_locality, scoring_func, stream);                \
+            is_random_mode, use_token_locality, subsample_noise_is_compact,            \
+            subsample_noise_is_generated, subsample_noise_is_device_counter,            \
+            subsample_seed, scoring_func, stream);                                      \
     } else {                                                                           \
         assert(false && "Unsupported warp size. Only 32 and 64 are supported");       \
     }
@@ -995,6 +1381,10 @@ void laserRoutingKernelLauncherImpl(
     const float locality_penalty_scale,
     const bool is_random_mode,
     const bool use_token_locality,
+    const bool subsample_noise_is_compact,
+    const bool subsample_noise_is_generated,
+    const bool subsample_noise_is_device_counter,
+    const uint64_t subsample_seed,
     const int scoring_func,
     cudaStream_t stream)
 {
@@ -1081,7 +1471,9 @@ void laserRoutingKernelLauncherImpl(
         expert_locality_ranks, token_owner_ranks,
         output, indices, counts, num_rows,
         num_experts, top_k, max_candidates, m_choices, epsilon_high, t_fix, load_scale_factor,
-        locality_penalty_scale, is_random_mode, use_token_locality, scoring_func);
+        locality_penalty_scale, is_random_mode, use_token_locality,
+        subsample_noise_is_compact, subsample_noise_is_generated,
+        subsample_noise_is_device_counter, subsample_seed, scoring_func);
 }
 
 template <bool COMM_ONLY, typename IndType, typename InputType>
@@ -1107,6 +1499,10 @@ void laserRoutingKernelLauncher(
     const float locality_penalty_scale,
     const bool is_random_mode,
     const bool use_token_locality,
+    const bool subsample_noise_is_compact,
+    const bool subsample_noise_is_generated,
+    const bool subsample_noise_is_device_counter,
+    const uint64_t subsample_seed,
     const int scoring_func,
     cudaStream_t stream)
 {
@@ -1116,19 +1512,36 @@ void laserRoutingKernelLauncher(
             expert_locality_ranks, token_owner_ranks, output, indices, counts,
             num_rows, num_experts, top_k, max_candidates, m_choices,
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-            is_random_mode, use_token_locality, scoring_func, stream);
+            is_random_mode, use_token_locality, subsample_noise_is_compact,
+            subsample_noise_is_generated, subsample_noise_is_device_counter,
+            subsample_seed, scoring_func, stream);
     } else {
         laserRoutingKernelLauncherImpl<COMM_ONLY, false, IndType, InputType>(
             input, select_noise, subsample_noise, loads, locality_costs,
             expert_locality_ranks, token_owner_ranks, output, indices, counts,
             num_rows, num_experts, top_k, max_candidates, m_choices,
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-            is_random_mode, use_token_locality, scoring_func, stream);
+            is_random_mode, use_token_locality, subsample_noise_is_compact,
+            subsample_noise_is_generated, subsample_noise_is_device_counter,
+            subsample_seed, scoring_func, stream);
     }
 }
 
 } // namespace moe
 } // namespace vllm
+
+namespace {
+
+std::atomic<uint64_t> g_laser_subsample_seed_counter{0};
+
+uint64_t next_laser_subsample_seed() {
+    return g_laser_subsample_seed_counter.fetch_add(
+               1,
+               std::memory_order_relaxed) +
+           0x9e3779b97f4a7c15ULL;
+}
+
+} // namespace
 
 // C++ bindings
 
@@ -1156,6 +1569,10 @@ void dispatch_laser_routing_launch(
     bool is_random_mode,
     bool use_token_locality,
     bool comm_cost_only,
+    bool subsample_noise_is_compact,
+    bool subsample_noise_is_generated,
+    bool subsample_noise_is_device_counter,
+    uint64_t subsample_seed,
     int scoring_func,
     cudaStream_t stream)
 {
@@ -1174,7 +1591,9 @@ void dispatch_laser_routing_launch(
                 counts.data_ptr<float>(),
                 num_rows, num_experts, top_k, max_candidates, m_choices,
                 epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-                is_random_mode, use_token_locality, scoring_func, stream);
+                is_random_mode, use_token_locality, subsample_noise_is_compact,
+                subsample_noise_is_generated, subsample_noise_is_device_counter,
+                subsample_seed, scoring_func, stream);
             return;
         }
         vllm::moe::laserRoutingKernelLauncher<false, int, ComputeType>(
@@ -1190,7 +1609,9 @@ void dispatch_laser_routing_launch(
             counts.data_ptr<float>(),
             num_rows, num_experts, top_k, max_candidates, m_choices,
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-            is_random_mode, use_token_locality, scoring_func, stream);
+            is_random_mode, use_token_locality, subsample_noise_is_compact,
+            subsample_noise_is_generated, subsample_noise_is_device_counter,
+            subsample_seed, scoring_func, stream);
     } else if (topk_indices.scalar_type() == at::ScalarType::UInt32) {
         if (comm_cost_only) {
             vllm::moe::laserRoutingKernelLauncher<true, uint32_t, ComputeType>(
@@ -1206,7 +1627,9 @@ void dispatch_laser_routing_launch(
                 counts.data_ptr<float>(),
                 num_rows, num_experts, top_k, max_candidates, m_choices,
                 epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-                is_random_mode, use_token_locality, scoring_func, stream);
+                is_random_mode, use_token_locality, subsample_noise_is_compact,
+                subsample_noise_is_generated, subsample_noise_is_device_counter,
+                subsample_seed, scoring_func, stream);
             return;
         }
         vllm::moe::laserRoutingKernelLauncher<false, uint32_t, ComputeType>(
@@ -1222,7 +1645,9 @@ void dispatch_laser_routing_launch(
             counts.data_ptr<float>(),
             num_rows, num_experts, top_k, max_candidates, m_choices,
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-            is_random_mode, use_token_locality, scoring_func, stream);
+            is_random_mode, use_token_locality, subsample_noise_is_compact,
+            subsample_noise_is_generated, subsample_noise_is_device_counter,
+            subsample_seed, scoring_func, stream);
     } else {
         TORCH_CHECK(topk_indices.scalar_type() == at::ScalarType::Long);
         if (comm_cost_only) {
@@ -1239,7 +1664,9 @@ void dispatch_laser_routing_launch(
                 counts.data_ptr<float>(),
                 num_rows, num_experts, top_k, max_candidates, m_choices,
                 epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-                is_random_mode, use_token_locality, scoring_func, stream);
+                is_random_mode, use_token_locality, subsample_noise_is_compact,
+                subsample_noise_is_generated, subsample_noise_is_device_counter,
+                subsample_seed, scoring_func, stream);
             return;
         }
         vllm::moe::laserRoutingKernelLauncher<false, int64_t, ComputeType>(
@@ -1255,7 +1682,9 @@ void dispatch_laser_routing_launch(
             counts.data_ptr<float>(),
             num_rows, num_experts, top_k, max_candidates, m_choices,
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-            is_random_mode, use_token_locality, scoring_func, stream);
+            is_random_mode, use_token_locality, subsample_noise_is_compact,
+            subsample_noise_is_generated, subsample_noise_is_device_counter,
+            subsample_seed, scoring_func, stream);
     }
 }
 
@@ -1269,7 +1698,7 @@ void laser_routing(
     torch::Tensor& expert_locality_ranks,   // [num_experts]
     torch::Tensor& token_owner_ranks,        // [num_rows]
     torch::Tensor& select_noise,            // [num_rows, num_experts]
-    torch::Tensor& subsample_noise,         // [num_rows, num_experts]
+    torch::Tensor& subsample_noise,         // [num_rows, num_experts], [num_rows, max_candidates], [num_rows, 0], or int64[1]
     int64_t top_k,
     int64_t max_candidates,
     int64_t m_choices,
@@ -1314,8 +1743,15 @@ void laser_routing(
     }
     TORCH_CHECK(select_noise.sizes() == gating_output.sizes(),
                 "select_noise must match gating_output shape");
-    TORCH_CHECK(subsample_noise.sizes() == gating_output.sizes(),
-                "subsample_noise must match gating_output shape");
+    const bool subsample_noise_is_device_counter =
+        subsample_noise.dim() == 1 &&
+        subsample_noise.numel() == 1 &&
+        subsample_noise.scalar_type() == at::ScalarType::Long;
+    TORCH_CHECK(
+        subsample_noise_is_device_counter ||
+            (subsample_noise.dim() == 2 && subsample_noise.size(0) == num_rows),
+                "subsample_noise must have shape [num_rows, num_experts], "
+                "[num_rows, max_candidates], [num_rows, 0], or int64[1]");
 
     int safe_top_k = static_cast<int>(top_k);
     int safe_max_candidates = static_cast<int>(max_candidates);
@@ -1328,6 +1764,26 @@ void laser_routing(
     safe_max_candidates = MIN(safe_max_candidates, num_experts);
     safe_m_choices = MAX(safe_m_choices, safe_top_k);
     safe_m_choices = MIN(safe_m_choices, safe_max_candidates);
+    const int subsample_noise_cols =
+        subsample_noise_is_device_counter
+            ? 0
+            : static_cast<int>(subsample_noise.size(1));
+    const bool subsample_noise_is_generated =
+        subsample_noise_is_device_counter || subsample_noise_cols == 0;
+    const bool subsample_noise_is_compact =
+        subsample_noise_cols != num_experts &&
+        subsample_noise_cols == safe_max_candidates;
+    TORCH_CHECK(
+        subsample_noise_cols == num_experts || subsample_noise_is_compact ||
+            subsample_noise_is_generated,
+        "subsample_noise must have second dimension num_experts (",
+        num_experts, ") or clamped max_candidates (", safe_max_candidates,
+        ") or 0/int64[1] for generated subsample noise, got ",
+        subsample_noise_cols);
+    const uint64_t subsample_seed =
+        subsample_noise_is_generated && !subsample_noise_is_device_counter
+            ? next_laser_subsample_seed()
+            : 0;
 
     TORCH_CHECK(topk_weights.scalar_type() == at::ScalarType::Float,
                 "topk_weights must be float32");
@@ -1386,7 +1842,9 @@ void laser_routing(
             static_cast<float>(epsilon_high), static_cast<float>(t_fix),
             static_cast<float>(load_scale_factor),
             static_cast<float>(locality_penalty_scale), is_random_mode,
-            use_token_locality, comm_cost_only, safe_scoring_func, stream);
+            use_token_locality, comm_cost_only, subsample_noise_is_compact,
+            subsample_noise_is_generated, subsample_noise_is_device_counter,
+            subsample_seed, safe_scoring_func, stream);
     } else if (gating_output.scalar_type() == at::ScalarType::Half) {
         dispatch_laser_routing_launch<__half>(
             topk_weights, topk_indices, counts, gating_output, loads,
@@ -1396,7 +1854,9 @@ void laser_routing(
             static_cast<float>(epsilon_high), static_cast<float>(t_fix),
             static_cast<float>(load_scale_factor),
             static_cast<float>(locality_penalty_scale), is_random_mode,
-            use_token_locality, comm_cost_only, safe_scoring_func, stream);
+            use_token_locality, comm_cost_only, subsample_noise_is_compact,
+            subsample_noise_is_generated, subsample_noise_is_device_counter,
+            subsample_seed, safe_scoring_func, stream);
     } else if (gating_output.scalar_type() == at::ScalarType::BFloat16) {
         dispatch_laser_routing_launch<__nv_bfloat16>(
             topk_weights, topk_indices, counts, gating_output, loads,
@@ -1406,7 +1866,9 @@ void laser_routing(
             static_cast<float>(epsilon_high), static_cast<float>(t_fix),
             static_cast<float>(load_scale_factor),
             static_cast<float>(locality_penalty_scale), is_random_mode,
-            use_token_locality, comm_cost_only, safe_scoring_func, stream);
+            use_token_locality, comm_cost_only, subsample_noise_is_compact,
+            subsample_noise_is_generated, subsample_noise_is_device_counter,
+            subsample_seed, safe_scoring_func, stream);
     } else {
         TORCH_CHECK(false, "Unsupported gating_output data type: ", gating_output.scalar_type());
     }

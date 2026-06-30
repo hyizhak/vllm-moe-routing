@@ -25,6 +25,7 @@ from utils.laser_common import (
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 RUN_SWEEP_SCRIPT = SCRIPT_DIR / "run_sweep.py"
+SUMMARY_SCRIPT = SCRIPT_DIR / "summarize_laser_wins.py"
 DEFAULT_CONFIG_TEMPLATE = SCRIPT_DIR / "combos.yaml"
 
 DEFAULT_WORKLOAD = {
@@ -336,6 +337,44 @@ def run_sweep(config_path: Path, result_dir: Path) -> None:
     subprocess.run(cmd, cwd=SCRIPT_DIR, check=True)
 
 
+def run_win_summary(
+    args: argparse.Namespace,
+    *,
+    model_tag: str,
+    max_candidates: int,
+    m_values: list[int],
+) -> None:
+    if not args.include_vanilla:
+        print("Skipping LASER win summary because --include-vanilla is disabled.")
+        return
+
+    summary_mode = "laser" if args.mode == "load" else args.mode
+    cmd = [
+        sys.executable,
+        SUMMARY_SCRIPT.name,
+        "--model",
+        args.model,
+        "--model-tag",
+        model_tag,
+        "--result-root",
+        str(args.result_root),
+        "--parallelism-label",
+        parallelism_label(args),
+        "--mode",
+        summary_mode,
+        "--max-candidates",
+        str(max_candidates),
+        "--m-values",
+        ",".join(str(value) for value in m_values),
+        "--dataset",
+        args.dataset,
+        "--output-dir",
+        str(args.result_root / "summaries"),
+    ]
+    print(f"Summarizing LASER wins: {shlex.join(cmd)}")
+    subprocess.run(cmd, cwd=SCRIPT_DIR, check=True)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -379,6 +418,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epsilon-high", type=float, default=1.0)
     parser.add_argument("--t-fix", type=float, default=0.4)
     parser.add_argument("--locality-bias", type=float, default=5.0)
+    parser.add_argument(
+        "--laser-chunk-size",
+        type=int,
+        default=None,
+        help=(
+            "Optional LASER chunk_size override for serving additional_config. "
+            "Defaults to the router/model default when omitted."
+        ),
+    )
     parser.add_argument("--data-parallel-size", type=int, default=1)
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
     parser.add_argument(
@@ -478,6 +526,15 @@ def parse_args() -> argparse.Namespace:
         help="Print generated commands/configs without starting servers.",
     )
     parser.add_argument(
+        "--summarize-wins",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "After measured runs, write relative LASER-vs-vanilla "
+            "serving summaries under RESULT_ROOT/summaries. Enabled by default."
+        ),
+    )
+    parser.add_argument(
         "--serve-extra-args",
         nargs=argparse.REMAINDER,
         help="Extra args appended to vllm serve. Put this option last.",
@@ -496,6 +553,8 @@ def main() -> None:
         )
     if args.repeats < 1:
         raise ValueError("--repeats must be at least 1")
+    if args.laser_chunk_size is not None and args.laser_chunk_size <= 0:
+        raise ValueError("--laser-chunk-size must be positive")
     if args.warmup_prompts is not None and args.warmup_prompts < 0:
         raise ValueError("--warmup-prompts must be non-negative")
     if args.request_duration is not None and args.request_duration <= 0:
@@ -508,7 +567,8 @@ def main() -> None:
     tokenizer = args.tokenizer or model_path
     template_path = None if args.no_config_template else args.config_template
     template = load_template(template_path)
-    result_root = args.result_root
+    result_root = args.result_root.resolve()
+    args.result_root = result_root
     result_root.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="run-m-sweep-") as tmpdir:
@@ -606,12 +666,21 @@ def main() -> None:
                 t_fix=args.t_fix,
                 mode=args.mode,
                 locality_bias=args.locality_bias,
+                chunk_size=args.laser_chunk_size,
             )
             run_setting(
                 setting_label=f"m={m_choices}",
                 result_dir=result_dir,
                 cfg_stem=f"combos_m{m_choices}",
                 laser_config=laser_config,
+            )
+
+        if args.summarize_wins and not args.dry_run:
+            run_win_summary(
+                args,
+                model_tag=model_tag,
+                max_candidates=max_candidates,
+                m_values=m_values,
             )
 
 

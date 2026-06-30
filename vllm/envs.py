@@ -218,6 +218,8 @@ if TYPE_CHECKING:
     VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME: str = "VLLM_OBJECT_STORAGE_SHM_BUFFER"
     VLLM_DEEPEP_BUFFER_SIZE_MB: int = 1024
     VLLM_DEEPEP_HIGH_THROUGHPUT_FORCE_INTRA_NODE: bool = False
+    VLLM_DEEPEP_HIGH_THROUGHPUT_SKIP_COMPAT_CHECK: bool = True
+    VLLM_DEEPEP_LOW_LATENCY_FORCE_FP8_DISPATCH: bool = False
     VLLM_DEEPEP_LOW_LATENCY_USE_MNNVL: bool = False
     VLLM_DBO_COMM_SMS: int = 20
     VLLM_PATTERN_MATCH_DEBUG: str | None = None
@@ -1469,6 +1471,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # on system supports multi-node nvlink (e.g GB200).
     "VLLM_DEEPEP_HIGH_THROUGHPUT_FORCE_INTRA_NODE": lambda: bool(
         int(os.getenv("VLLM_DEEPEP_HIGH_THROUGHPUT_FORCE_INTRA_NODE", "0"))
+    ),
+    # Skip runtime compatibility checks for DeepEP high-throughput kernels.
+    # Enabled by default to match the forced HT benchmarking path; set to 0
+    # to restore strict device/build/NVLink compatibility checks.
+    "VLLM_DEEPEP_HIGH_THROUGHPUT_SKIP_COMPAT_CHECK": lambda: bool(
+        int(os.getenv("VLLM_DEEPEP_HIGH_THROUGHPUT_SKIP_COMPAT_CHECK", "1"))
+    ),
+    # Force DeepEP low-latency dispatch to send FP8 activations. For BF16
+    # experts this reduces dispatch payload but adds a dequantization step
+    # before expert compute, so keep it opt-in for benchmarking.
+    "VLLM_DEEPEP_LOW_LATENCY_FORCE_FP8_DISPATCH": lambda: bool(
+        int(os.getenv("VLLM_DEEPEP_LOW_LATENCY_FORCE_FP8_DISPATCH", "0"))
     ),
     # Allow DeepEP to use MNNVL (multi-node nvlink) for internode_ll kernel,
     # turn this for better latency on GB200 like system

@@ -300,6 +300,44 @@ def _missing_result_tasks(output_path, tasks):
     ]
 
 
+def _load_existing_results(output_path):
+    result_file = os.path.join(output_path, "results_all_tasks.json")
+    if not os.path.exists(result_file):
+        return {}
+
+    try:
+        with open(result_file, "r", encoding="utf-8") as f:
+            all_results = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+    if not isinstance(all_results, dict):
+        return {}
+
+    all_results.pop("_failed_tasks", None)
+    return all_results
+
+
+def _save_all_task_results(output_path, all_results, failed_tasks):
+    if not output_path:
+        return
+
+    os.makedirs(output_path, exist_ok=True)
+    out_file = os.path.join(output_path, "results_all_tasks.json")
+
+    def json_default(obj):
+        """Fallback serializer for non-JSON-serializable objects."""
+        return str(obj)
+
+    with open(out_file, "w", encoding="utf-8") as f:
+        output_results = dict(all_results)
+        if failed_tasks:
+            output_results["_failed_tasks"] = failed_tasks
+        json.dump(output_results, f, indent=2, default=json_default)
+
+    print(f"\nAll task results saved to {out_file}")
+
+
 def run_evaluation(config_path="eval_config.yaml"):
     print(f"Loading configuration from {config_path}...")
     try:
@@ -340,8 +378,9 @@ def run_evaluation(config_path="eval_config.yaml"):
     # Per-task system prompts (optional)
     task_system_prompts = eval_cfg.get("task_system_prompts", {})
 
-    # Store results for all tasks
-    all_results = {}
+    # Store results for all tasks. Existing partial output is reused so a
+    # restart after a long task does not discard already completed tasks.
+    all_results = _load_existing_results(output_path) if output_path else {}
     failed_tasks = {}
 
     print("Starting per-task evaluation...")
@@ -373,7 +412,7 @@ def run_evaluation(config_path="eval_config.yaml"):
             _terminate_process(server_proc)
         if server_log_handle is not None:
             server_log_handle.close()
-        return
+        raise
 
     try:
         apply_chat_template = _configure_chat_template(lm_instance, eval_cfg)
@@ -384,13 +423,18 @@ def run_evaluation(config_path="eval_config.yaml"):
             _terminate_process(server_proc)
         if server_log_handle is not None:
             server_log_handle.close()
-        return
+        raise
 
     try:
         # -----------------------------------------------------------
         # Loop over tasks and evaluate one task at a time
         # -----------------------------------------------------------
         for task_name in tasks:
+            result_key = _result_key_for_task(task_name)
+            if result_key in all_results:
+                print(f"\n[skip] existing task result: {task_name}")
+                continue
+
             # Select the system prompt for the current task, falling back to default
             sys_prompt = task_system_prompts.get(task_name, default_system_prompt)
 
@@ -415,7 +459,8 @@ def run_evaluation(config_path="eval_config.yaml"):
                     continue
 
                 # Save results into the aggregated dictionary
-                all_results[task_name] = results
+                all_results[result_key] = results
+                _save_all_task_results(output_path, all_results, failed_tasks)
 
             except Exception as e:
                 print(f"\nEvaluation failed for task '{task_name}': {e}")
@@ -437,24 +482,7 @@ def run_evaluation(config_path="eval_config.yaml"):
             table = make_table(results)
             print(table)
 
-        # -----------------------------------------------------------
-        # Save all-task results to a JSON file
-        # -----------------------------------------------------------
-        if output_path:
-            os.makedirs(output_path, exist_ok=True)
-            out_file = os.path.join(output_path, "results_all_tasks.json")
-
-            def json_default(obj):
-                """Fallback serializer for non-JSON-serializable objects."""
-                return str(obj)
-
-            with open(out_file, "w", encoding="utf-8") as f:
-                output_results = dict(all_results)
-                if failed_tasks:
-                    output_results["_failed_tasks"] = failed_tasks
-                json.dump(output_results, f, indent=2, default=json_default)
-
-            print(f"\nAll task results saved to {out_file}")
+        _save_all_task_results(output_path, all_results, failed_tasks)
     finally:
         if server_cfg.get("enabled", True):
             print("Stopping vLLM server...")

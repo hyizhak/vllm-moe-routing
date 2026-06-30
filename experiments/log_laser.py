@@ -22,7 +22,7 @@ from utils.laser_common import (
 
 MAX_NUM_PROMPTS = 1000
 TENSOR_PARALLEL_SIZE = 1
-DEFAULT_ALL2ALL_BACKEND = "deepep_low_latency"
+DEFAULT_ALL2ALL_BACKEND = "allgather_reducescatter"
 
 # ================= Prompt Formatting Helpers =================
 
@@ -142,10 +142,12 @@ def build_llm_kwargs(model_cfg: dict,
         "trust_remote_code": True,
         "enforce_eager": True,
         "additional_config": additional_config,
-        "max_model_len": 8192,
+        "max_model_len": 4096,
     }
     if "Llama-4" in model_cfg["model_path"]:
         llm_kwargs["limit_mm_per_prompt"] = {"image": 0}
+    if "deepseek" in model_cfg["model_path"]:
+        llm_kwargs["trust_remote_code"] = True
     if enable_expert_parallel:
         llm_kwargs["enable_expert_parallel"] = True
     if all2all_backend:

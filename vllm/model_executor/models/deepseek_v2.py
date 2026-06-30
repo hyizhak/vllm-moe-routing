@@ -230,6 +230,10 @@ class DeepseekV2MLP(nn.Module):
         return x
 
 
+class DeepseekSharedFusedMoE(SharedFusedMoE):
+    disable_shared_experts_stream = True
+
+
 class DeepseekV2MoE(nn.Module):
     def __init__(
         self,
@@ -348,7 +352,7 @@ class DeepseekV2MoE(nn.Module):
                 laser_config=self.laser_config,
             )
         else:
-            self.experts = SharedFusedMoE(
+            self.experts = DeepseekSharedFusedMoE(
                 shared_experts=self.shared_experts,
                 gate=self.gate,
                 num_experts=config.n_routed_experts,

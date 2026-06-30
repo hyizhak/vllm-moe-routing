@@ -290,6 +290,7 @@ def build_server_laser_config(
     t_fix: float = 0.4,
     mode: str = "comm-only",
     locality_bias: float = 5.0,
+    chunk_size: int | None = None,
 ) -> dict[str, Any]:
     laser_config: dict[str, Any] = {
         stage: {"epsilon_high": epsilon_high, "t_fix": t_fix}
@@ -299,6 +300,8 @@ def build_server_laser_config(
         "max_candidates": max_candidates,
         "m_choices": m_choices,
     })
+    if chunk_size is not None:
+        laser_config["chunk_size"] = chunk_size
 
     if mode in {"comm", "comm-only"}:
         laser_config["enable_locality"] = True

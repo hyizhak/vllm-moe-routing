@@ -1,0 +1,53 @@
+evaluation:
+  model: vllm
+  tasks:
+    - gsm8k
+    - arc_easy
+    - arc_challenge
+    - mmlu
+    - humaneval_instruct
+  batch_size: auto
+  limit: null
+  num_fewshot: 0
+  system_prompt: |
+    You are a highly knowledgeable assistant. When answering multiple-choice questions,
+    only output the final answer as a single capital letter (A, B, C, or D).
+    For math word problems, output only the final numeric answer.
+  task_system_prompts:
+    gsm8k: |
+      You are a helpful assistant. Solve the following problem step-by-step and you must provide the final answer in the end.
+      Reminder: only include the final numeric answer on the last line
+    arc_easy: |
+      You are a highly knowledgeable assistant. Please choose the best answer to the following question.
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+    arc_challenge: |
+      You are a highly knowledgeable assistant. Please choose the best answer to the following question.
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+    mmlu: |
+      You are a highly knowledgeable assistant. Please choose the best answer to the following question.
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+    humaneval_instruct: |
+      You are an intelligent programming assistant. Complete the python function provided. Return only the code logic inside the function. Do not include any explanations.
+  output_path: lm-eval/debug-runs/deepseek-upstream-vllm-five-tasks-streamcheck-results
+
+vllm_args:
+  pretrained: deepseek-ai/deepseek-moe-16b-chat
+  tensor_parallel_size: 1
+  data_parallel_size: 2
+  enable_expert_parallel: true
+  dtype: auto
+  gpu_memory_utilization: 0.9
+  trust_remote_code: true
+  max_model_len: 4096
+
+vllm_server:
+  enabled: true
+  port: 8075
+  client_host: 127.0.0.1
+  cwd: /home/hyizhan/vllm
+  log_file: lm-eval/debug-runs/deepseek-upstream-vllm-five-tasks-streamcheck-server.log
+  wait_timeout: 1800
+  poll_interval: 5
+  request_timeout: 300
+  env:
+    TORCH_SHOW_CPP_STACKTRACES: "1"
