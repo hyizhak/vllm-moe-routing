@@ -1149,3 +1149,49 @@ Fresh log started on 2026-05-28.
 - Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
 - Notes: The harness gained an `--ab` mode (interleaved same-process graph-replay A/B) for resolving sub-3% deltas; cross-process runs of identical SASS showed ~2% variance, so standalone numbers alone cannot resolve small deltas. Full-source confirmation is batched with the next NCU re-profile since stripped and full builds were verified to produce byte-identical SASS.
 - Next hypothesis: Apply the same dead-tie-removal plus tree treatment to the subsample selection scan over `cand_scores` (the scan visits candidate positions in ascending order under strict compare, so its tie clause is equally dead; Round 13's rollback removed only the tie clause and measured on the noisier old harness).
+
+### H200 Round 18
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `f801fc60e` (H200 Round 17).
+- Optimisation hypothesis: The subsample selection scan visits candidate positions in ascending order under a strict compare, so its tie clause is dead and the serial 12-element scan (run m_choices=7 times) should benefit from the same fixed-width argmax tree that won Round 17.
+- Bottleneck targeted: Dependency-chain stalls in the fast-path subsample selection scan.
+- Exact change: Replaced the bounded serial scan over `cand_scores` with `laser_argmax_tree<kMaxCandidatesSupported>` (tail slots are kNegInf, so the fixed 16-wide tree matches the bounded scan) and dropped the dead tie clause.
+- Correctness result: Strict float32 static- and token-locality checks passed; dense bf16 old-vs-new against Round 17 reported identical ids and `max_weight_abs_diff=0.0`; generated-counter outputs valid and graph replay stochastic.
+- Baseline runtime: Round 17 same-process A/B reference graph replay `avg_ms=0.009535`.
+- Previous best runtime: Round 17 graph replay `avg_ms=0.009646` (A/B) / `0.009559` (standalone).
+- New runtime: Same-process A/B graph replay `avg_ms=0.013784`; standalone graph replay `avg_ms=0.013786`, direct op `avg_ms=0.014744`.
+- Speedup vs baseline: `+44.6%` (slower).
+- Speedup vs previous best: `+44.6%` (slower).
+- Resource changes:
+  - registers per thread: unchanged at `REG:40`.
+  - stack: increased from `STACK:416` to `STACK:528`.
+  - shared memory per block: unchanged.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: Unlike `row_work` (register-resident), `cand_scores` and `candidate_idx` are local-memory arrays because of runtime-indexed writes (`cand_scores[best_pos] = kNegInf`). The tree materializes 16-wide register copies from local memory every selection round, which is strictly worse than the serial scan that streams one element at a time. This confirms the Round 10 lesson from a second direction: the subsample path's local-memory candidate state is the underlying cost, not the scan structure.
+- Next hypothesis: Attack the local-memory state itself. First fuse the use-all subset-mask construction into the candidate extraction loop (the owner lane already computes the winner's local slot for the clear; setting the mask bit there removes the separate mask-build loop and one consumer of `candidate_idx`), then consider register-resident candidate state via predicated unrolled access.
+
+### H200 Round 19
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `f801fc60e` (H200 Round 17; Round 18 was rolled back).
+- Optimisation hypothesis: The use-all subset-mask loop re-derives each kept candidate's owner lane and local slot from the local-memory `candidate_idx` array (runtime-indexed loads), but the extraction loop's owner lane already computes exactly that slot for the winner clear. Setting the subset bit there (when `keep_candidate && c_idx < m_choices`) makes the whole use-all mask-build loop unnecessary: kept candidates below the threshold form a suffix, so the first-m_choices-kept-candidates set equals the bits set under that condition.
+- Bottleneck targeted: Local-memory latency and instruction count in the use-all subset-mask construction (~5% of stall samples), which runs for ~69% of target rows.
+- Exact change: Merged the winner clear and subset-bit set into one owner-lane block inside the extraction loop (`subset_local_mask |= 1u << local_idx` when `keep_candidate && c_idx < m_choices`), removed the separate use-all mask-build loop, and reset the mask only when entering the subsample branch.
+- Correctness result: Strict float32 static- and token-locality checks passed (`max_weight_diff=5.96e-08`). Dense bf16 old-vs-new against the kept Round 17 JIT reported identical ids and `max_weight_abs_diff=0.0` for both locality modes. Generated-counter outputs valid; graph replay stochastic.
+- Baseline runtime: Round 17 same-process A/B reference graph replay `avg_ms=0.009687`.
+- Previous best runtime: Round 17 graph replay `avg_ms=0.009646` (A/B).
+- New runtime: Same-process interleaved A/B graph replay `avg_ms=0.009438`; standalone stripped graph replay `avg_ms=0.009637`, direct op `avg_ms=0.010712`.
+- Speedup vs baseline: `-2.57%` graph replay in interleaved A/B.
+- Speedup vs previous best: `-2.57%`.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40`.
+  - stack: unchanged at `STACK:416`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+- Decision:
+  - keep
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: The extraction-loop clear predicate widened from `c_idx + 1 < max_candidates && has_candidate` to `has_candidate` with the bound check moved inside the owner block, so the merged block also covers the last candidate's mask bit.
+- Next hypothesis: Remove the now-dead final-selection fallback and the `candidate_topk_val` staging array: after Round 17 the reduced `expert` is always >= 0, and the subset always contains at least top_k valid experts in the fast path, so the fallback cannot trigger for finite inputs.

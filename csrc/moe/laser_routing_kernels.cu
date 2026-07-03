@@ -364,6 +364,10 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                 ELTS_PER_LDG * THREADS_PER_ROW;
             float threshold = kNegInf;
             int candidate_count = 0;
+            // Built during extraction: bits of the first m_choices kept
+            // candidates on their owner lanes. This IS the use-all subset
+            // mask; the subsample branch rebuilds its own mask instead.
+            uint32_t subset_local_mask = 0u;
 
 #pragma unroll 1
             for (int c_idx = 0; c_idx < max_candidates; ++c_idx) {
@@ -401,40 +405,29 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                 if (keep_candidate) {
                     candidate_count += 1;
                 }
-                if (c_idx + 1 < max_candidates && has_candidate) {
+                if (has_candidate) {
                     const int ldg_group_for_expert =
                         expert / FAST_COLS_PER_GROUP_LDG;
-                    const int thread_to_clear_in_group =
+                    const int thread_owner =
                         (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
-                    if (thread_group_idx == thread_to_clear_in_group) {
-                        const int offset_for_expert = expert % ELTS_PER_LDG;
-                        row_work[ldg_group_for_expert * ELTS_PER_LDG +
-                                 offset_for_expert] = kNegInf;
+                    if (thread_group_idx == thread_owner) {
+                        const int local_idx =
+                            ldg_group_for_expert * ELTS_PER_LDG +
+                            expert % ELTS_PER_LDG;
+                        if (keep_candidate && c_idx < m_choices) {
+                            subset_local_mask |= (1u << local_idx);
+                        }
+                        if (c_idx + 1 < max_candidates) {
+                            row_work[local_idx] = kNegInf;
+                        }
                     }
                 }
             }
 
             const bool use_all_candidates =
                 m_choices >= max_candidates || candidate_count <= m_choices;
-            uint32_t subset_local_mask = 0u;
-            if (use_all_candidates) {
-#pragma unroll
-                for (int s_idx = 0; s_idx < kMaxMChoicesSupported; ++s_idx) {
-                    if (s_idx >= m_choices) break;
-                    const int idx = candidate_idx[s_idx];
-                    if (idx < 0) {
-                        continue;
-                    }
-                    const int owner_thread =
-                        (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
-                    if (thread_group_idx == owner_thread) {
-                        const int ldg = idx / FAST_COLS_PER_GROUP_LDG;
-                        const int offset = idx % ELTS_PER_LDG;
-                        const int local_idx = ldg * ELTS_PER_LDG + offset;
-                        subset_local_mask |= (1u << local_idx);
-                    }
-                }
-            } else {
+            if (!use_all_candidates) {
+                subset_local_mask = 0u;
                 float cand_scores[kMaxCandidatesSupported];
                 if (subsample_noise_is_generated) {
 #pragma unroll
