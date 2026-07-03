@@ -1217,3 +1217,32 @@ Fresh log started on 2026-05-28.
   - keep
 - Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
 - Next hypothesis: Re-profile the kept source to re-rank; remaining known regions are the butterfly shuffle reductions, the subsample path's local-memory candidate state, the generated-noise hash, output stores, and the CTA seed-reservation barrier.
+
+### H200 Round 21
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `36872534e` (H200 Round 20).
+- Optimisation hypothesis: The CTA seed reservation issues one counter atomic and immediately waits on a CTA-wide barrier at kernel entry (~6.7% of stall samples at those lines), so splitting it into an early atomic issue by thread (0,0) and a late `__syncthreads()`-plus-shared-read just before the seed's first use should hide the atomic's L2 round trip behind the row load, softmax, and candidate extraction.
+- Bottleneck targeted: Atomic latency exposed by the seed-reservation barrier at kernel entry.
+- Exact change: Moved the barrier and shared-memory read into a `laser_consume_generated_seed` lambda invoked from converged CTA-uniform points just before the subsample branches in the fast path and the generic tail; the atomic itself stayed at kernel entry without a barrier.
+- Correctness result: Strict float32 static- and token-locality checks passed; dense bf16 old-vs-new against Round 20 reported identical ids and `max_weight_abs_diff=0.0`; generated-counter outputs valid, unique per row, counter advanced 4096 per launch, graph replay stochastic.
+- Baseline runtime: Round 20 same-process A/B reference graph replay `avg_ms=0.009573`.
+- Previous best runtime: Round 20 A/B graph replay `avg_ms=0.009225`.
+- New runtime: Same-process interleaved A/B graph replay `avg_ms=0.009605`; standalone stripped graph replay `avg_ms=0.009603`, direct op `avg_ms=0.010618`.
+- Speedup vs baseline: `+0.33%` (slower, within noise).
+- Speedup vs previous best: no improvement.
+- Resource changes: registers, stack, and shared memory unchanged (`REG:40 STACK:336 SHARED:1040`).
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: Deferring the barrier moves it to a point where the CTA's warps have drifted apart in the extraction loop, so the sync itself gets more expensive and cancels the hidden atomic latency. The source has been reverted to the Round 20 accepted code.
+- Next hypothesis: The largest remaining profiled region is the subsample path's local-memory candidate state (scan, fill, and gather around 20% of stall samples, warp-gated for ~76% of warps). A register-resident redesign (a taken-bitmask instead of the runtime-indexed kNegInf clear, and candidate ids packed into two 64-bit registers instead of the `candidate_idx` local array) is the next structural candidate, followed by a ballot-based butterfly (reduce max via FMNMX-only shuffles, then identify the winner lane by ballot).
+
+## H200 Session Confirmation (Rounds 16-21)
+- Date: 2026-07-03
+- Kept source state: `59bdc488b` history plus H200 Rounds 1, 7-9, 11 (committed as `e7ae4f3d0`) plus Rounds 16 (`b27b8f75e`), 17 (`f801fc60e`), 19 (`e82082b93`), and 20 (`36872534e`). Rounds 18 and 21 were rolled back.
+- Full-source confirmation: JIT module `laser_routing_eval_136c996dee3c` built from the kept source. Dense bf16 static- and token-locality outputs are bit-identical to the session-start Round 11 source (ids equal, `max_weight_abs_diff=0.0`); strict float32 checks vs the torch reference pass; generated-counter outputs valid and graph replay stochastic.
+- Single-process interleaved A/B, kept state vs Round 11 source: graph replay `0.011213 -> 0.009610 ms`, i.e. `-14.29%` (1.167x). Standalone kept-state numbers: graph replay `avg_ms=0.009614`, direct op `avg_ms=0.010567`.
+- Versus the installed serving-style baseline measured at session start of the H200 work (`0.014042 ms` graph replay on the prior harness), the kept source is approximately `1.38x` faster end to end on this microbenchmark (1.1816x through Round 11, times 1.167x this session).
+- Measurement note: chaining each round's separate-process A/B ratios overestimates the total (-21% vs the directly measured -14.3%); cross-process clock/thermal drift makes only single-process comparisons trustworthy at this scale. Per-round keep decisions all used single-process interleaved A/B, so each individual decision stands; only the chained total was corrected here.
+- Remaining hypotheses (profiled on the Round 20 source): subsample-path local-memory candidate state (~20% of stall samples, register-resident redesign with a taken-bitmask and packed candidate ids), ballot-based butterfly reductions (FMNMX-only max shuffles plus winner-lane ballot), vectorized output stores, and the count_T ballot classification for skipping extraction entirely on threshold-small rows (needs width-8 masked shuffles or warp-uniform bounds to avoid the full-mask shuffle convergence constraint).
