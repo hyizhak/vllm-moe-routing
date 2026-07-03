@@ -224,20 +224,27 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     const InputType* thread_read_ptr = thread_row_ptr + first_elt_read_by_thread;
     unsigned long long generated_row_seed =
         static_cast<unsigned long long>(subsample_seed);
-    __shared__ unsigned long long generated_row_seeds[ROWS_PER_CTA];
+    __shared__ unsigned long long generated_cta_seed_base;
     if (subsample_noise_is_generated && subsample_noise_is_device_counter) {
         const int row_slot =
             threadIdx.y * ROWS_PER_WARP + thread_row_in_warp;
-        if (thread_group_idx == 0) {
-            generated_row_seeds[row_slot] =
-                row_valid
-                    ? atomicAdd(
-                          laser_seed_counter_ptr(subsample_noise),
-                          1ULL) + 0x9e3779b97f4a7c15ULL
-                    : 0ULL;
+        if (threadIdx.x == 0 && threadIdx.y == 0) {
+            const int rows_left = num_rows - cta_base_row;
+            const int rows_to_reserve =
+                rows_left >= ROWS_PER_CTA ? ROWS_PER_CTA
+                                          : max(rows_left, 0);
+            generated_cta_seed_base =
+                atomicAdd(
+                    laser_seed_counter_ptr(subsample_noise),
+                    static_cast<unsigned long long>(rows_to_reserve)) +
+                0x9e3779b97f4a7c15ULL;
         }
         __syncthreads();
-        generated_row_seed = generated_row_seeds[row_slot];
+        generated_row_seed =
+            row_valid
+                ? generated_cta_seed_base +
+                      static_cast<unsigned long long>(row_slot)
+                : 0ULL;
     }
 
     float row_probs[VPT];
@@ -286,11 +293,12 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
             }
 
             LocalIndexType candidate_idx[kMaxCandidatesSupported];
-            LocalIndexType subset_idx[kMaxMChoicesSupported];
-            float candidate_val[kMaxCandidatesSupported];
+            float candidate_topk_val[kMaxTopKSupported];
             const int fast_start_col = first_elt_read_by_thread;
             static constexpr int FAST_COLS_PER_GROUP_LDG =
                 ELTS_PER_LDG * THREADS_PER_ROW;
+            float threshold = kNegInf;
+            int candidate_count = 0;
 
 #pragma unroll 1
             for (int c_idx = 0; c_idx < max_candidates; ++c_idx) {
@@ -322,10 +330,21 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                     }
                 }
 
-                const bool valid = max_val > kNegInf * 0.5f;
-                candidate_idx[c_idx] = valid ? expert : -1;
-                candidate_val[c_idx] = valid ? max_val : kNegInf;
-                if (c_idx + 1 < max_candidates && valid) {
+                const bool has_candidate = max_val > kNegInf * 0.5f;
+                if (c_idx == 0) {
+                    threshold = max_val * t_fix;
+                }
+                const bool keep_candidate =
+                    has_candidate && (c_idx < top_k || max_val >= threshold);
+                candidate_idx[c_idx] = keep_candidate ? expert : -1;
+                if (c_idx < kMaxTopKSupported) {
+                    candidate_topk_val[c_idx] =
+                        has_candidate ? max_val : kNegInf;
+                }
+                if (keep_candidate) {
+                    candidate_count += 1;
+                }
+                if (c_idx + 1 < max_candidates && has_candidate) {
                     const int ldg_group_for_expert =
                         expert / FAST_COLS_PER_GROUP_LDG;
                     const int thread_to_clear_in_group =
@@ -338,23 +357,6 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                 }
             }
 
-            const float threshold = candidate_val[0] * t_fix;
-            int candidate_count = 0;
-#pragma unroll
-            for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
-                if (c_idx >= max_candidates) {
-                    break;
-                }
-                const bool valid =
-                    candidate_idx[c_idx] >= 0 &&
-                    (c_idx < top_k || candidate_val[c_idx] >= threshold);
-                if (valid) {
-                    candidate_count += 1;
-                } else {
-                    candidate_idx[c_idx] = -1;
-                }
-            }
-
             const bool use_all_candidates =
                 m_choices >= max_candidates || candidate_count <= m_choices;
             uint32_t subset_local_mask = 0u;
@@ -363,7 +365,6 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                 for (int s_idx = 0; s_idx < kMaxMChoicesSupported; ++s_idx) {
                     if (s_idx >= m_choices) break;
                     const int idx = candidate_idx[s_idx];
-                    subset_idx[s_idx] = idx;
                     if (idx < 0) {
                         continue;
                     }
@@ -378,29 +379,42 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                 }
             } else {
                 float cand_scores[kMaxCandidatesSupported];
-                const int sub_row_stride =
-                    subsample_noise_is_compact ? max_candidates : ELTS_PER_ROW;
-                const InputType* sub_row_ptr =
-                    subsample_noise_is_generated
-                        ? nullptr
-                        : subsample_noise + safe_thread_row * sub_row_stride;
+                if (subsample_noise_is_generated) {
 #pragma unroll
-                for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
-                    if (c_idx < max_candidates) {
-                        const int idx = candidate_idx[c_idx];
-                        const int sub_idx =
-                            subsample_noise_is_compact ? c_idx : idx;
-                        cand_scores[c_idx] =
-                            (idx >= 0)
-                                ? (subsample_noise_is_generated
-                                       ? laser_generated_subsample_noise(
-                                             generated_row_seed,
-                                             safe_thread_row,
-                                             c_idx)
-                                       : toFloat(sub_row_ptr[sub_idx]))
-                                : kNegInf;
-                    } else {
-                        cand_scores[c_idx] = kNegInf;
+                    for (int c_idx = 0; c_idx < kMaxCandidatesSupported;
+                         ++c_idx) {
+                        if (c_idx < max_candidates) {
+                            const int idx = candidate_idx[c_idx];
+                            cand_scores[c_idx] =
+                                idx >= 0
+                                    ? laser_generated_subsample_noise(
+                                          generated_row_seed,
+                                          safe_thread_row,
+                                          c_idx)
+                                    : kNegInf;
+                        } else {
+                            cand_scores[c_idx] = kNegInf;
+                        }
+                    }
+                } else {
+                    const int sub_row_stride =
+                        subsample_noise_is_compact ? max_candidates
+                                                   : ELTS_PER_ROW;
+                    const InputType* sub_row_ptr =
+                        subsample_noise + safe_thread_row * sub_row_stride;
+#pragma unroll
+                    for (int c_idx = 0; c_idx < kMaxCandidatesSupported;
+                         ++c_idx) {
+                        if (c_idx < max_candidates) {
+                            const int idx = candidate_idx[c_idx];
+                            const int sub_idx =
+                                subsample_noise_is_compact ? c_idx : idx;
+                            cand_scores[c_idx] =
+                                idx >= 0 ? toFloat(sub_row_ptr[sub_idx])
+                                         : kNegInf;
+                        } else {
+                            cand_scores[c_idx] = kNegInf;
+                        }
                     }
                 }
 
@@ -419,31 +433,23 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                         }
                     }
                     if (best_pos >= 0 && best_val > kNegInf * 0.5f) {
-                        subset_idx[s_idx] = candidate_idx[best_pos];
+                        const int idx = candidate_idx[best_pos];
                         cand_scores[best_pos] = kNegInf;
+                        const int owner_thread =
+                            (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
+                        if (thread_group_idx == owner_thread) {
+                            const int ldg = idx / FAST_COLS_PER_GROUP_LDG;
+                            const int offset = idx % ELTS_PER_LDG;
+                            const int local_idx =
+                                ldg * ELTS_PER_LDG + offset;
+                            subset_local_mask |= (1u << local_idx);
+                        }
                     } else {
-                        subset_idx[s_idx] = -1;
-                    }
-                }
-
-#pragma unroll 1
-                for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
-                    const int idx = subset_idx[s_idx];
-                    if (idx < 0) {
-                        continue;
-                    }
-                    const int owner_thread =
-                        (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
-                    if (thread_group_idx == owner_thread) {
-                        const int ldg = idx / FAST_COLS_PER_GROUP_LDG;
-                        const int offset = idx % ELTS_PER_LDG;
-                        const int local_idx = ldg * ELTS_PER_LDG + offset;
-                        subset_local_mask |= (1u << local_idx);
+                        break;
                     }
                 }
             }
 
-            float row_locality_costs[VPT];
             const int token_owner_rank =
                 (row_valid && use_token_locality)
                     ? token_owner_ranks[safe_thread_row]
@@ -455,10 +461,19 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
 #pragma unroll
                     for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
                         const int local_idx = ldg * ELTS_PER_LDG + ii;
-                        row_locality_costs[local_idx] =
-                            expert_locality_ranks[col + ii] == token_owner_rank
-                                ? 0.0f
-                                : 1.0f;
+                        const bool in_subset =
+                            ((subset_local_mask >> local_idx) & 1u) != 0u;
+                        float val = kNegInf;
+                        if (in_subset) {
+                            const float locality_cost =
+                                expert_locality_ranks[col + ii] ==
+                                        token_owner_rank
+                                    ? 0.0f
+                                    : 1.0f;
+                            val = row_probs[local_idx] -
+                                  locality_cost * locality_penalty_scale;
+                        }
+                        row_work[local_idx] = val;
                     }
                 }
             } else {
@@ -468,25 +483,16 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
 #pragma unroll
                     for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
                         const int local_idx = ldg * ELTS_PER_LDG + ii;
-                        row_locality_costs[local_idx] = locality_costs[col + ii];
+                        const bool in_subset =
+                            ((subset_local_mask >> local_idx) & 1u) != 0u;
+                        float val = kNegInf;
+                        if (in_subset) {
+                            val = row_probs[local_idx] -
+                                  locality_costs[col + ii] *
+                                      locality_penalty_scale;
+                        }
+                        row_work[local_idx] = val;
                     }
-                }
-            }
-
-#pragma unroll
-            for (int ldg = 0, col = fast_start_col; ldg < LDG_PER_THREAD;
-                 ++ldg, col += FAST_COLS_PER_GROUP_LDG) {
-#pragma unroll
-                for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
-                    const int local_idx = ldg * ELTS_PER_LDG + ii;
-                    const bool in_subset =
-                        ((subset_local_mask >> local_idx) & 1u) != 0u;
-                    row_work[ldg * ELTS_PER_LDG + ii] =
-                        in_subset
-                            ? row_probs[local_idx] -
-                                  row_locality_costs[local_idx] *
-                                      locality_penalty_scale
-                            : kNegInf;
                 }
             }
 
@@ -531,7 +537,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                     const int safe_idx = candidate_idx[k_idx];
                     expert = safe_idx >= 0 ? safe_idx : 0;
                     picked_prob =
-                        safe_idx >= 0 ? candidate_val[k_idx] : 0.0f;
+                        safe_idx >= 0 ? candidate_topk_val[k_idx] : 0.0f;
                 }
 
                 if (row_valid && thread_group_idx == 0) {

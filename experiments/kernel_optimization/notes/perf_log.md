@@ -639,3 +639,463 @@ Fresh log started on 2026-05-28.
 - Serving result: output JSONs under `experiments/new-results/deepseek-m7-fp8-dispatch-real/`. FP8-dispatch vanilla DeepEP-LL: `690.51 total tok/s`, `487.84 output tok/s`, `977.25 ms TTFT`, `314.55 ms TPOT`, `81187.40 ms E2E`, `226 completed`. FP8-dispatch LASER m=7: `688.14 total tok/s`, `486.12 output tok/s`, `979.53 ms TTFT`, `315.45 ms TPOT`, `81420.30 ms E2E`, `225 completed`.
 - Relative to the three prior BF16-dispatch vanilla DeepEP-LL repeats, FP8 dispatch improved vanilla throughput by `+20.19%`, TTFT by `-42.26%`, TPOT by `-24.55%`, and E2E by `-24.83%`. In the same FP8-dispatch run, LASER m=7 was a near-tie/slight loss versus vanilla: `-0.34%` throughput and `+0.29%` TPOT.
 - Backend conclusion: On this machine, the strongest verified path is backend-side communication reduction, not more locality-aware routing. `allgather_reducescatter` remains the highest-throughput existing backend result (`~1305 total tok/s`, `~16.6 ms TPOT` for vanilla in `deepseek-m12-agrs-fastpath-real`), while forced DeepEP-LL FP8 dispatch is a substantial improvement if DeepEP-LL must be used. LASER comm-only locality is not the primary source of the gain in either case.
+
+## H200 Comm-Only Kernel Restart
+- Date: 2026-07-03
+- Hardware: `NVIDIA H200`, compute capability `9.0`, driver `575.57.08`, CUDA runtime from PyTorch `12.8`, NVIDIA-SMI CUDA `12.9`, memory `143771 MiB`, power limit `700 W`.
+- Important setup correction: The serving comm-only configuration keeps `LaserConfig.load_scale_factor` large (`1e6` by default) and sets `comm_cost_only=true`. `LaserRoutingMixin` then passes `load_scale_factor=0.0` to the CUDA op to select the `COMM_ONLY` specialization, while deriving `locality_penalty_scale = locality_bias * load_scale_factor / expected_load_per_expert`. For the DeepSeek target below, `locality_bias=5.0` gives `locality_penalty_scale=13020.833333333334`.
+- Target use case: DeepSeek-style comm-only LASER with `num_tokens=4096`, `num_experts=64`, `top_k=6`, `max_candidates=12`, `m_choices=7`, `epsilon_high=1.0`, `t_fix=0.4`, `dtype=bfloat16`, static locality costs, and generated device-counter subsample noise.
+- Serving-style installed baseline command: `env VLLM_LASER_DISABLE_FALLBACK=1 ./.venv/bin/python experiments/kernel_optimization/profile_laser_entrypoint.py --num-tokens 4096 --num-experts 64 --top-k 6 --max-candidates 12 --m-choices 7 --epsilon-high 1.0 --t-fix 0.4 --load-scale-factor 1000000 --locality-bias 5.0 --comm-cost-only --enable-locality --dtype bfloat16 --warmup 50 --iters 500 --samples 3 --out experiments/kernel_optimization/notes/h200_comm_only_m7_baseline.json`
+- Serving-style installed baseline result on H200: fused top-k graph replay `avg_ms=0.003757035`; LASER entrypoint graph replay `avg_ms=0.014024619`; eager LASER entrypoint `avg_ms=0.027573334`; direct installed generated-counter op measured separately at `avg_ms=0.014185485` eager and `avg_ms=0.014041709` graph replay.
+- Note on old results: The earlier optimization log measured mostly RTX PRO 6000 Blackwell and other older-machine serving runs. These numbers should not be used as H200 baselines.
+
+### H200 Round 1
+- Date: 2026-07-03
+- Kernel file: `csrc/moe/laser_routing_kernels.cu`
+- Direction: Reduce generated device-counter overhead in the comm-only `m_choices < max_candidates` fast path.
+- Single change made: In the warp-specialized kernel, replaced one device-counter `atomicAdd(..., 1)` per routed row with one CTA-level `atomicAdd(..., rows_to_reserve)`, then derived each row seed from the CTA seed base plus the row slot. For the H200 DeepSeek target this reduces generated-noise seed atomics from `4096` per launch to about `256` per launch and shrinks seed shared memory from `ROWS_PER_CTA` words to one word.
+- Correctness/regression checks:
+  - Generated-counter path validity passed on edited JIT: all output ids were in range and all weights were finite.
+  - CUDA graph stochastic replay behavior was preserved: edited JIT graph replay had `same_0_1=false` and `same_1_2=false`.
+  - Dense-noise old-vs-new comparison with the same inputs reported identical output ids and max weight difference `4.470348358154297e-08`.
+  - The huge-penalty dense reference check reports small pre-existing mismatches on the installed pre-edit kernel (`id_mismatch_count=162`, `max_weight_diff=0.0008517839014530182`), so that mismatch is not attributed to this seed-reservation change.
+- Edited JIT performance result on H200: generated-counter direct op `avg_ms=0.013579642`; generated-counter graph replay `avg_ms=0.013395469`.
+- Delta vs installed generated-counter baseline: direct op improved by `-0.000605843 ms` (`-4.27%`) versus `0.014185485`; graph replay improved by `-0.000646240 ms` (`-4.60%`) versus `0.014041709`.
+- Decision: Accepted in source. The installed `vllm/_moe_C.abi3.so` binary has not been rebuilt in this workspace because no configured `build-cmake/` directory exists; the accepted measurement used the local JIT extension `laser_routing_eval_32187ffb8f03` built from the edited source.
+
+### H200 Round 2
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1 working-tree seed-reservation change.
+- Optimisation hypothesis: About `69.36%` of rows in the H200 target have `candidate_count <= m_choices`, so the use-all-candidates path might be faster if it directly selected final top-k from the per-row `candidate_idx` / `candidate_val` arrays instead of building a subset mask, preloading all 64 locality costs, rebuilding row-wide scores, and running warp reductions over the full row.
+- Bottleneck targeted: Instruction and memory work in the comm-only, epsilon-one, deterministic 64-expert fast path after seed atomics were reduced.
+- Exact change: For `use_all_candidates`, added a direct serial top-k selection over `candidate_idx[0:m_choices]` and returned before the common subset-mask final scoring path. The subsampling path was unchanged.
+- Correctness result: Static-locality strict float32 check with `locality_penalty_scale=0.25` passed; token-locality strict float32 check with `locality_penalty_scale=0.25` passed; huge-penalty bf16 dense old-vs-new comparison against the pre-change JIT reported identical ids and `max_weight_diff=0.0`; generated-counter output ids were in range, weights were finite, and CUDA graph replay remained stochastic with `same_0_1=false`, `same_1_2=false`.
+- Baseline runtime: Current accepted source remeasured as generated-counter direct op mean `avg_ms=0.013730598` and graph replay mean `avg_ms=0.013440512` over five 500-iteration samples using JIT module `laser_routing_eval_0aad6ce2ee18`.
+- Previous best runtime: H200 Round 1 graph replay `avg_ms=0.013395469` from JIT module `laser_routing_eval_32187ffb8f03`.
+- New runtime: Edited JIT module `laser_routing_eval_c26a9090f454` reported generated-counter direct op mean `avg_ms=0.017689741` and graph replay mean `avg_ms=0.017500416` over five 500-iteration samples.
+- Speedup vs baseline: Graph replay was `+0.004059904 ms` (`+30.2%`, slower) versus the remeasured current accepted source.
+- Speedup vs previous best: Graph replay was `+0.004104947 ms` (`+30.6%`, slower) versus H200 Round 1.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not measured.
+  - notable profiler metrics: no Nsight metrics collected; `cuobjdump --dump-resource-usage` showed stack decreased from `STACK:432` to `STACK:416`, so the slowdown is not explained by higher reported register or stack usage.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: The direct candidate-loop path removed row-wide work on paper, but duplicated scalar candidate/locality scoring across all lanes and lost to the existing mask plus warp-reduction structure. The source has been reverted to the H200 Round 1 accepted code.
+- Next hypothesis: Avoid per-row direct serial scoring; next candidates should target measured scheduler/instruction overhead without duplicating work across lanes, or gather profiler evidence before changing the final-selection structure again.
+
+### H200 Round 3
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1 working-tree seed-reservation change.
+- Optimisation hypothesis: The CTA-level generated-seed reservation added in H200 Round 1 uses one block-wide `__syncthreads()`. Replacing it with one seed reservation per warp and a warp shuffle broadcast might win if the barrier costs more than the extra atomics.
+- Bottleneck targeted: Synchronisation and scheduler overhead in the generated device-counter path.
+- Exact change: Replaced one CTA-level `atomicAdd(..., rows_to_reserve)` plus shared-memory seed broadcast and `__syncthreads()` with one warp-level `atomicAdd(..., rows_to_reserve)` from `threadIdx.x == 0`, followed by `VLLM_SHFL_SYNC` to broadcast the warp seed base. Per-row seeds were derived from `thread_row_in_warp`.
+- Correctness result: Static-locality strict float32 check with `locality_penalty_scale=0.25` passed; token-locality strict float32 check with `locality_penalty_scale=0.25` passed; generated-counter output ids were in range, weights were finite, and CUDA graph replay remained stochastic with `same_0_1=false`, `same_1_2=false`.
+- Baseline runtime: Current accepted source remeasured in H200 Round 2 as generated-counter direct op mean `avg_ms=0.013730598` and graph replay mean `avg_ms=0.013440512` over five 500-iteration samples.
+- Previous best runtime: H200 Round 1 graph replay `avg_ms=0.013395469`.
+- New runtime: Edited JIT module `laser_routing_eval_640ef5cde1a2` reported generated-counter direct op mean `avg_ms=0.014011149` and graph replay mean `avg_ms=0.013859622` over five 500-iteration samples.
+- Speedup vs baseline: Graph replay was `+0.000419110 ms` (`+3.1%`, slower) versus the remeasured current accepted source.
+- Speedup vs previous best: Graph replay was `+0.000464153 ms` (`+3.5%`, slower) versus H200 Round 1.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - shared memory per block: decreased from `SHARED:1040` to `SHARED:1024`.
+  - occupancy: not measured.
+  - notable profiler metrics: no Nsight metrics collected.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: The removed block-wide barrier and 16-byte shared-memory reduction did not compensate for increasing generated-seed atomics from about 256 to 1024 per launch. The source has been reverted to the H200 Round 1 accepted code.
+- Next hypothesis: Keep the CTA-level seed reservation; future rounds should target non-seed work such as candidate extraction/scoring or gather profiler evidence before changing synchronization again.
+
+### H200 Round 4
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1 working-tree seed-reservation change.
+- Optimisation hypothesis: The active 64-expert bf16 path uses `VPT=8` and `THREADS_PER_ROW=8`, so each lane scans eight experts in the candidate and final top-k loops. Launching only 64-expert 16-bit kernels with `MAX_BYTES_PER_LDG=8` would use `VPT=4` and `THREADS_PER_ROW=16`, reducing per-thread serial work and stack at the cost of more row groups and wider reductions.
+- Bottleneck targeted: Instruction latency and per-thread serial work in candidate extraction/final scoring.
+- Exact change: In the `num_experts == 64` launch case, used `LAUNCH_LASER(64, WARPS_PER_TB, 8)` for `__nv_bfloat16` and `__half`, leaving float32 and other expert counts on the existing 16-byte load geometry.
+- Correctness result: The bf16 torch-reference check reported `weights_match=true`, `ids_match=false`, `counts_match=true`, consistent with known bf16 tie sensitivity. Dense static-locality old-vs-new comparison against the accepted JIT reported identical ids, `max_weight_diff=5.960464477539063e-08`, and finite in-range outputs. Dense token-locality old-vs-new comparison also reported identical ids, `max_weight_diff=5.960464477539063e-08`, and finite in-range outputs. Generated-counter outputs were valid and CUDA graph replay remained stochastic with `same_0_1=false`, `same_1_2=false`.
+- Baseline runtime: Current accepted source remeasured in H200 Round 2 as generated-counter direct op mean `avg_ms=0.013730598` and graph replay mean `avg_ms=0.013440512` over five 500-iteration samples.
+- Previous best runtime: H200 Round 1 graph replay `avg_ms=0.013395469`.
+- New runtime: Edited JIT module `laser_routing_eval_f9da77edb96b` reported generated-counter direct op mean `avg_ms=0.015297946` and graph replay mean `avg_ms=0.014946650` over five 500-iteration samples.
+- Speedup vs baseline: Graph replay was `+0.001506138 ms` (`+11.2%`, slower) versus the remeasured current accepted source.
+- Speedup vs previous best: Graph replay was `+0.001551181 ms` (`+11.6%`, slower) versus H200 Round 1.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not measured.
+  - notable profiler metrics: no Nsight metrics collected; `cuobjdump --dump-resource-usage` showed stack decreased from `STACK:432` to `STACK:384`.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: Reducing per-thread VPT lowered stack but doubled row-group count and widened reductions. The additional parallelism did not pay off for the H200 target.
+- Next hypothesis: Three consecutive H200 rounds after Round 1 have failed. Re-profile or inspect compiler/SASS before applying another structural change.
+
+## H200 No-Progress Reprofile After Round 4
+- Date: 2026-07-03
+- Trigger: Three consecutive H200 rounds after the accepted seed-reservation change failed to improve latency.
+- Profiled state: Accepted H200 Round 1 source, JIT module `laser_routing_eval_0aad6ce2ee18`.
+- Nsight Compute command: one profiled launch of the accepted generated-counter kernel using `ncu --target-processes all --set basic --kernel-name 'regex:.*laserRoutingSoftmax.*' --launch-skip 5 --launch-count 1 --csv`.
+- Key metrics:
+  - kernel: `laserRoutingSoftmax<COMM_ONLY=true, EPSILON_HIGH_IS_ONE=true, VPT=8, NUM_EXPERTS=64, WARPS_PER_CTA=4, BYTES_PER_LDG=16, WARP_SIZE=32, IndType=int, InputType=__nv_bfloat16>`
+  - duration: `21504 ns`
+  - grid size: `256`
+  - block size: `128`
+  - SM count: `132`
+  - waves per SM: `0.16`
+  - achieved occupancy: `11.10%`
+  - achieved active warps per SM: `7.10`
+  - theoretical occupancy: `75%`
+  - registers per thread: `40`
+  - static shared memory per block: `16 bytes`
+  - driver shared memory per block: `1024 bytes`
+  - memory throughput: `13.88%`
+  - DRAM throughput: `0.65%`
+  - L1/TEX throughput: `15.72%`
+  - L2 throughput: `13.87%`
+  - compute throughput: `24.91%`
+- Profiler classification: The kernel is not DRAM bandwidth-bound. Nsight Compute reports the grid is too small to fill H200 resources and specifically warns that a kernel using `__syncthreads()` should have at least two blocks per SM; the current launch has about `1.9` blocks per SM. The current bottleneck is launch/grid occupancy and scheduler latency for a small, instruction-heavy kernel.
+- Consequence for next rounds: Avoid more row-locality memory micro-optimisations unless new profiler data says otherwise. Prefer geometry or batching changes that improve waves/SM without increasing per-row work too much.
+
+### H200 Round 5
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1 working-tree seed-reservation change.
+- Optimisation hypothesis: The reprofile after Round 4 showed the active H200 kernel launches only 256 CTAs, about `1.9` blocks per SM. Launching the 64-expert specialization with `WARPS_PER_CTA=2` while keeping `VPT=8` and `BYTES_PER_LDG=16` would double the grid to 512 CTAs without changing per-lane expert work.
+- Bottleneck targeted: Small-grid scheduler/occupancy overhead called out by Nsight Compute.
+- Exact change: In the `num_experts == 64` launch case, changed `LAUNCH_LASER(64, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2)` to `LAUNCH_LASER(64, 2, BYTES_PER_LDG_POWER_OF_2)`.
+- Correctness result: Static-locality strict float32 check with `locality_penalty_scale=0.25` passed. Dense static-locality and token-locality bf16 old-vs-new comparisons against the accepted JIT reported identical ids, `max_weight_diff=0.0`, and finite in-range outputs. Generated-counter outputs were valid and CUDA graph replay remained stochastic with `same_0_1=false`, `same_1_2=false`.
+- Baseline runtime: Current accepted source remeasured in H200 Round 2 as generated-counter direct op mean `avg_ms=0.013730598` and graph replay mean `avg_ms=0.013440512` over five 500-iteration samples.
+- Previous best runtime: H200 Round 1 graph replay `avg_ms=0.013395469`.
+- New runtime: Edited JIT module `laser_routing_eval_3af19d5a8467` reported generated-counter direct op mean `avg_ms=0.013628032` and graph replay mean `avg_ms=0.013514803` over five 500-iteration samples.
+- Speedup vs baseline: Graph replay was `+0.000074291 ms` (`+0.6%`, slower) versus the remeasured current accepted source.
+- Speedup vs previous best: Graph replay was `+0.000119334 ms` (`+0.9%`, slower) versus H200 Round 1.
+- Resource changes:
+  - registers per thread: increased from `REG:40` to `REG:48` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - stack: decreased from `STACK:432` to `STACK:416`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not measured for this candidate.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: Doubling CTAs helped the direct-call measurement only within noise, but the CUDA graph replay target regressed and ptxas raised register pressure. The source has been reverted to the H200 Round 1 accepted code.
+- Next hypothesis: The 2-warp CTA shape was too register-heavy. A 1-warp CTA shape is still worth one isolated test because it removes inter-warp block synchronisation and raises the grid to 1024 CTAs, but it may lose to extra atomics and launch scheduling overhead.
+
+### H200 Round 6
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1 working-tree seed-reservation change.
+- Optimisation hypothesis: A one-warp 64-expert CTA would raise the target grid from 256 to 1024 CTAs and make the kernel's block-wide synchronisation effectively single-warp, possibly addressing the small-grid warning without the two-warp CTA's inter-warp barrier cost.
+- Bottleneck targeted: Small-grid scheduler/occupancy overhead and block synchronisation overhead called out by Nsight Compute.
+- Exact change: In the `num_experts == 64` launch case, changed `LAUNCH_LASER(64, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2)` to `LAUNCH_LASER(64, 1, BYTES_PER_LDG_POWER_OF_2)`.
+- Correctness result: Static-locality strict float32 check with `locality_penalty_scale=0.25` passed. Token-locality strict float32 check with `locality_penalty_scale=0.25` passed. Dense static-locality and token-locality bf16 old-vs-new comparisons against the accepted JIT reported identical ids, `max_weight_diff=0.0`, and finite in-range outputs. Generated-counter outputs were valid and CUDA graph replay remained stochastic with `same_0_1=false`, `same_1_2=false`.
+- Baseline runtime: Current accepted source remeasured in H200 Round 2 as generated-counter direct op mean `avg_ms=0.013730598` and graph replay mean `avg_ms=0.013440512` over five 500-iteration samples.
+- Previous best runtime: H200 Round 1 graph replay `avg_ms=0.013395469`.
+- New runtime: Edited JIT module `laser_routing_eval_75b206d5f43b` reported generated-counter direct op mean `avg_ms=0.014059648` and graph replay mean `avg_ms=0.013843161` over five 500-iteration samples.
+- Speedup vs baseline: Graph replay was `+0.000402649 ms` (`+3.0%`, slower) versus the remeasured current accepted source.
+- Speedup vs previous best: Graph replay was `+0.000447692 ms` (`+3.3%`, slower) versus H200 Round 1.
+- Resource changes:
+  - registers per thread: increased from `REG:40` to `REG:48` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - stack: decreased from `STACK:432` to `STACK:416`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not measured for this candidate.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: The larger grid and one-warp block shape did not compensate for the higher register footprint and increased CTA count. The source has been reverted to the H200 Round 1 accepted code.
+- Next hypothesis: The 1-, 2-, and 4-warp H200 geometry variants point to the accepted 4-warp launch as the best available shape for this target. Further improvement likely requires reducing instruction count or register pressure within the accepted shape, not increasing CTA count.
+
+### H200 Round 7
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1 working-tree seed-reservation change.
+- Optimisation hypothesis: In the active comm-only epsilon-one fast path, locality cost is only needed for the selected subset of at most `m_choices=7` experts, but the accepted code preloads all 64 per-row locality costs into `row_locality_costs[VPT]`. Inlining locality loads behind the subset mask should reduce unnecessary static-locality loads without changing candidate or final top-k selection.
+- Bottleneck targeted: Instruction count and redundant local/global work inside the accepted 4-warp CTA shape.
+- Exact change: Removed the fast-path `row_locality_costs[VPT]` staging array and full-row locality preload. The final subset-score loop now computes token or static locality cost only when the lane's local expert is in `subset_local_mask`.
+- Correctness result: Static-locality strict float32 check with `locality_penalty_scale=0.25` passed. Token-locality strict float32 check with `locality_penalty_scale=0.25` passed. Dense static-locality and token-locality bf16 old-vs-new comparisons against the accepted JIT reported identical ids, `max_weight_diff=0.0`, and finite in-range outputs. Generated-counter outputs were valid and CUDA graph replay remained stochastic with `same_0_1=false`, `same_1_2=false`.
+- Baseline runtime: Current accepted source remeasured in H200 Round 2 as generated-counter direct op mean `avg_ms=0.013730598` and graph replay mean `avg_ms=0.013440512` over five 500-iteration samples. Same-process longer A/B against the accepted JIT measured the accepted source at graph replay mean `avg_ms=0.013485156`.
+- Previous best runtime: H200 Round 1 graph replay `avg_ms=0.013395469`.
+- New runtime: Edited JIT module `laser_routing_eval_6b501bb3be44` reported generated-counter direct op mean `avg_ms=0.013678221` and graph replay mean `avg_ms=0.013410035` over five 500-iteration samples. Same-process longer A/B measured graph replay mean `avg_ms=0.013431901`.
+- Speedup vs baseline: Standalone graph replay was `-0.000030477 ms` (`-0.2%`, faster) versus the remeasured current accepted source. Longer same-process A/B was `-0.000053255 ms` (`-0.4%`, faster) versus the accepted JIT.
+- Speedup vs previous best: Standalone graph replay was `+0.000014566 ms` (`+0.1%`, slower) versus the lowest logged H200 Round 1 sample, which is within measurement noise.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - stack: unchanged at `STACK:432`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not measured for this candidate.
+- Decision:
+  - keep
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: The win is below the default 3% noise threshold, but it reproduced in same-process A/B timing and has no reported resource regression. Keep as the new source state, with the caveat that the logged Round 1 single-run graph latency remains fractionally lower.
+- Next hypothesis: After removing the full-row locality preload, look for another local instruction reduction that preserves the accepted candidate/subset structure and does not increase register pressure.
+
+### H200 Round 8
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1 and Round 7 working-tree changes.
+- Optimisation hypothesis: In the fast-path subsampling branch, `subset_idx[kMaxMChoicesSupported]` is only used as a staging array before constructing `subset_local_mask`. Building the mask immediately as each candidate is selected should remove an array, shorten live ranges, and eliminate a second loop over `m_choices` for the roughly `30.6%` of target rows that need subsampling.
+- Bottleneck targeted: Instruction count, stack usage, and live-range pressure in the accepted 4-warp CTA shape.
+- Exact change: Removed the fast-path `subset_idx` staging array. In the use-all-candidates branch, `subset_local_mask` is built directly from `candidate_idx`. In the subsampling branch, each selected `best_pos` now contributes directly to `subset_local_mask` before its candidate score is cleared.
+- Correctness result: Static-locality strict float32 check with `locality_penalty_scale=0.25` passed. Token-locality strict float32 check with `locality_penalty_scale=0.25` passed. Dense static-locality and token-locality bf16 old-vs-new comparisons against the kept Round 7 JIT reported identical ids, `max_weight_diff=0.0`, and finite in-range outputs. Generated-counter outputs were valid and CUDA graph replay remained stochastic with `same_0_1=false`, `same_1_2=false`.
+- Baseline runtime: Current accepted source before Round 8 was H200 Round 7 with generated-counter direct op mean `avg_ms=0.013678221` and graph replay mean `avg_ms=0.013410035` over five 500-iteration samples. The older Round 2 remeasurement of the H200 Round 1 source was graph replay mean `avg_ms=0.013440512`.
+- Previous best runtime: H200 Round 7 graph replay `avg_ms=0.013410035`; the lowest earlier single-run H200 Round 1 graph replay was `avg_ms=0.013395469`.
+- New runtime: Edited JIT module `laser_routing_eval_09b0956d846c` reported generated-counter direct op mean `avg_ms=0.013059110` and graph replay mean `avg_ms=0.012816486` over five 500-iteration samples.
+- Speedup vs baseline: Graph replay improved by `-0.000593549 ms` (`-4.4%`) versus H200 Round 7.
+- Speedup vs previous best: Graph replay improved by `-0.000578983 ms` (`-4.3%`) versus the lowest earlier H200 Round 1 sample.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - stack: decreased from `STACK:432` to `STACK:416`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not measured for this candidate.
+- Decision:
+  - keep
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: This is the first post-Round-1 change with a meaningful standalone graph replay win. The source keeps the accepted Round 7 subset-only locality load and adds immediate subset-mask construction.
+- Next hypothesis: The active fast path still carries `candidate_val[kMaxCandidatesSupported]` mostly to compute the threshold and provide a fallback. Inspect whether its live range or writes can be reduced without reproducing the failed direct-selection rewrite from Round 2.
+
+### H200 Round 9
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1, Round 7, and Round 8 working-tree changes.
+- Optimisation hypothesis: The fast path writes `candidate_val[kMaxCandidatesSupported]`, then does a second pass to threshold candidates and count valid candidates. Since candidates are extracted in descending probability order and the threshold is known after candidate 0, thresholding can happen during extraction. Only top-k candidate probabilities are needed later for the rare fallback.
+- Bottleneck targeted: Instruction count, stack usage, and live-range pressure in the accepted 4-warp CTA shape.
+- Exact change: Replaced `candidate_val[kMaxCandidatesSupported]` with `candidate_topk_val[kMaxTopKSupported]`, computed `threshold` and `candidate_count` inside the candidate extraction loop, and removed the separate candidate-validation loop. The extraction still clears every found expert, even if it does not pass the threshold.
+- Correctness result: Static-locality strict float32 check with `locality_penalty_scale=0.25` passed. Token-locality strict float32 check with `locality_penalty_scale=0.25` passed. Dense static-locality and token-locality bf16 old-vs-new comparisons against the kept Round 8 JIT reported identical ids, `max_weight_diff=0.0`, and finite in-range outputs. Generated-counter outputs were valid and CUDA graph replay remained stochastic with `same_0_1=false`, `same_1_2=false`.
+- Baseline runtime: Current accepted source before Round 9 was H200 Round 8 with generated-counter direct op mean `avg_ms=0.013059110` and graph replay mean `avg_ms=0.012816486` over five 500-iteration samples.
+- Previous best runtime: H200 Round 8 graph replay `avg_ms=0.012816486`.
+- New runtime: Edited JIT module `laser_routing_eval_7b36db536572` reported generated-counter direct op mean `avg_ms=0.012143501` and graph replay mean `avg_ms=0.011996966` over five 500-iteration samples.
+- Speedup vs baseline: Graph replay improved by `-0.000819520 ms` (`-6.4%`) versus H200 Round 8.
+- Speedup vs previous best: Graph replay improved by `-0.000819520 ms` (`-6.4%`) versus H200 Round 8.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - stack: decreased from `STACK:416` to `STACK:400`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not measured for this candidate.
+- Decision:
+  - keep
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: This round confirms the fast path was carrying avoidable candidate-staging work. Compared with the older H200 Round 1 source remeasurement (`0.013440512 ms` graph replay), the kept source is now about `10.7%` faster on the target graph-replay microbenchmark.
+- Next hypothesis: With candidate staging reduced, inspect whether the `cand_scores[kMaxCandidatesSupported]` subsampling array can be narrowed or whether generated-noise selection can build the subset mask with less per-row state.
+
+### H200 Round 10
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1 and Round 7-9 working-tree changes.
+- Optimisation hypothesis: Once candidates are extracted in descending probability order, the first post-`top_k` candidate below the threshold proves that all later candidates are also below threshold. Stopping candidate extraction at that point should avoid work for rows with `candidate_count <= m_choices`.
+- Bottleneck targeted: Candidate extraction instruction count in the accepted 4-warp CTA shape.
+- Exact change: Added a runtime `candidate_limit`, broke the candidate extraction loop after the first post-`top_k` threshold failure, and bounded use-all/subsampling loops by `candidate_limit`.
+- Correctness result: Static-locality strict float32 check with `locality_penalty_scale=0.25` passed. Token-locality strict float32 check with `locality_penalty_scale=0.25` passed. Dense static-locality and token-locality bf16 old-vs-new comparisons against the kept Round 9 JIT reported identical ids, `max_weight_diff=0.0`, and finite in-range outputs. Generated-counter outputs were valid and CUDA graph replay remained stochastic with `same_0_1=false`, `same_1_2=false`.
+- Baseline runtime: Current accepted source before Round 10 was H200 Round 9 with generated-counter direct op mean `avg_ms=0.012143501` and graph replay mean `avg_ms=0.011996966` over five 500-iteration samples.
+- Previous best runtime: H200 Round 9 graph replay `avg_ms=0.011996966`.
+- New runtime: Edited JIT module `laser_routing_eval_4b23c5fc8c3d` reported generated-counter direct op mean `avg_ms=0.038177587` and graph replay mean `avg_ms=0.037820262` over five 500-iteration samples.
+- Speedup vs baseline: Graph replay was `+0.025823296 ms` (`+215.3%`, slower) versus H200 Round 9.
+- Speedup vs previous best: Graph replay was `+0.025823296 ms` (`+215.3%`, slower) versus H200 Round 9.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - stack: increased from `STACK:400` to `STACK:416`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not measured for this candidate.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: The dynamic break and `candidate_limit` hurt compiler scheduling/live ranges badly enough to dominate any skipped candidate work. The source has been reverted to the H200 Round 9 accepted code.
+- Next hypothesis: Avoid runtime early exits in the candidate extraction loop. Any remaining subsampling optimisation should preserve fixed loop structure and target state size rather than control flow.
+
+### H200 Round 11
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1 and Round 7-9 working-tree changes.
+- Optimisation hypothesis: The target generated device-counter path still evaluates a runtime ternary inside the `cand_scores` fill loop for generated-vs-tensor subsample noise and compact-vs-full tensor indexing. Splitting generated-noise filling into its own branch should simplify the hot generated path without changing fixed loop structure.
+- Bottleneck targeted: Instruction count in the fixed subsampling branch without adding runtime early exits.
+- Exact change: In the fast-path subsampling branch, split `cand_scores` fill into `if (subsample_noise_is_generated)` and tensor-noise `else` loops. The generated path now calls `laser_generated_subsample_noise(...)` directly for valid candidates and avoids computing tensor-noise row stride or `sub_idx`.
+- Correctness result: Static-locality strict float32 check with `locality_penalty_scale=0.25` passed. Token-locality strict float32 check with `locality_penalty_scale=0.25` passed. Dense static-locality and token-locality bf16 old-vs-new comparisons against the kept Round 9 JIT reported identical ids, `max_weight_diff=0.0`, and finite in-range outputs. Generated-counter outputs were valid and CUDA graph replay remained stochastic with `same_0_1=false`, `same_1_2=false`.
+- Baseline runtime: Current accepted source before Round 11 was H200 Round 9 with generated-counter direct op mean `avg_ms=0.012143501` and graph replay mean `avg_ms=0.011996966` over five 500-iteration samples. Same-process longer A/B measured Round 9 graph replay mean `avg_ms=0.012147130`.
+- Previous best runtime: H200 Round 9 graph replay `avg_ms=0.011996966`.
+- New runtime: Edited JIT module `laser_routing_eval_3f7f1c187e4c` reported generated-counter direct op mean `avg_ms=0.012214669` and graph replay mean `avg_ms=0.011883584` over five 500-iteration samples. Same-process longer A/B measured graph replay mean `avg_ms=0.012058942`.
+- Speedup vs baseline: Standalone graph replay improved by `-0.000113383 ms` (`-0.9%`) versus H200 Round 9. Same-process longer A/B improved by `-0.000088188 ms` (`-0.7%`) versus H200 Round 9.
+- Speedup vs previous best: Standalone graph replay improved by `-0.000113383 ms` (`-0.9%`) versus H200 Round 9.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - stack: unchanged at `STACK:400`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not measured for this candidate.
+- Decision:
+  - keep
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: The improvement is below the default 3% noise threshold, but it reproduced in same-process graph A/B timing and has no resource regression. Direct-call timing regressed slightly, so this is kept specifically for the graph-replay target used in the H200 serving-style microbenchmark.
+- Next hypothesis: Remaining changes should be conservative. The next useful step is to re-profile the kept Round 11 source or inspect SASS before attempting more control-flow or staging changes.
+
+## H200 Reprofile After Round 11
+- Date: 2026-07-03
+- Trigger: Round 7-11 changed the active fast-path staging structure and reduced graph replay latency from the H200 Round 1 remeasurement range to `0.011883584 ms`.
+- Profiled state: Kept H200 Round 11 source, JIT module `laser_routing_eval_3f7f1c187e4c`.
+- Nsight Compute command: one profiled launch of the kept generated-counter kernel using `ncu --target-processes all --set basic --kernel-name 'regex:.*laserRoutingSoftmax.*' --launch-skip 5 --launch-count 1 --csv`.
+- Key metrics:
+  - kernel: `laserRoutingSoftmax<COMM_ONLY=true, EPSILON_HIGH_IS_ONE=true, VPT=8, NUM_EXPERTS=64, WARPS_PER_CTA=4, BYTES_PER_LDG=16, WARP_SIZE=32, IndType=int, InputType=__nv_bfloat16>`
+  - duration: `16992 ns`
+  - elapsed cycles: `25459`
+  - grid size: `256`
+  - block size: `128`
+  - SM count: `132`
+  - waves per SM: `0.16`
+  - achieved occupancy: `11.52%`
+  - achieved active warps per SM: `7.37`
+  - theoretical occupancy: `75%`
+  - registers per thread: `40`
+  - static shared memory per block: `16 bytes`
+  - driver shared memory per block: `1024 bytes`
+  - memory throughput: `15.65%`
+  - DRAM throughput: `0.72%`
+  - L1/TEX throughput: `18.47%`
+  - L2 throughput: `15.04%`
+  - compute throughput: `31.36%`
+- Profiler classification: The kernel is still not DRAM bandwidth-bound. The main structural warning remains small grid size, with only about `1.9` blocks per SM and a `__syncthreads()` recommendation for at least two blocks per SM.
+- Consequence for next rounds: The earlier 1- and 2-warp CTA geometry tests failed on the heavier pre-Round-7 source, but the source has since removed multiple staging arrays and loops. Re-test only the 2-warp CTA shape against the kept Round 11 source before declaring geometry exhausted again.
+
+### H200 Round 12
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1 and Round 7-9/11 working-tree changes.
+- Optimisation hypothesis: After Round 7-11 reduced fast-path staging work, the 2-warp CTA geometry that failed in Round 5 might become viable because the lighter kernel remains small-grid limited in Nsight Compute.
+- Bottleneck targeted: Small-grid scheduler/occupancy overhead in the kept Round 11 source.
+- Exact change: In the `num_experts == 64` launch case, changed `LAUNCH_LASER(64, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2)` to `LAUNCH_LASER(64, 2, BYTES_PER_LDG_POWER_OF_2)`.
+- Correctness result: Static-locality strict float32 check with `locality_penalty_scale=0.25` passed. Token-locality strict float32 check with `locality_penalty_scale=0.25` passed. Dense static-locality and token-locality bf16 old-vs-new comparisons against the kept Round 11 JIT reported identical ids, `max_weight_diff=0.0`, and finite in-range outputs. Generated-counter outputs were valid and CUDA graph replay remained stochastic with `same_0_1=false`, `same_1_2=false`.
+- Baseline runtime: Current accepted source before Round 12 was H200 Round 11 with generated-counter direct op mean `avg_ms=0.012214669` and graph replay mean `avg_ms=0.011883584` over five 500-iteration samples.
+- Previous best runtime: H200 Round 11 graph replay `avg_ms=0.011883584`.
+- New runtime: Edited JIT module `laser_routing_eval_37cece207889` reported generated-counter direct op mean `avg_ms=0.012125709` and graph replay mean `avg_ms=0.011944371` over five 500-iteration samples.
+- Speedup vs baseline: Graph replay was `+0.000060787 ms` (`+0.5%`, slower) versus H200 Round 11.
+- Speedup vs previous best: Graph replay was `+0.000060787 ms` (`+0.5%`, slower) versus H200 Round 11.
+- Resource changes:
+  - registers per thread: increased from `REG:40` to `REG:48` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - stack: unchanged at `STACK:400`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not measured for this candidate.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: The lighter source did not change the geometry conclusion. The 2-warp CTA shape improves direct-call timing slightly but misses the CUDA graph replay target and still raises register pressure. The source has been reverted to the H200 Round 11 accepted code.
+- Next hypothesis: Do not retry 1- or 2-warp CTA geometry without new evidence. Remaining paths are likely SASS-level instruction scheduling or fixed-loop state reduction in the subsampling branch.
+
+### H200 Round 13
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1 and Round 7-9/11 working-tree changes.
+- Optimisation hypothesis: In the subsampling best-score scan, `c_idx` is visited in ascending order, so the lower-`c_idx` tie preference should be preserved by updating only on strict `val > best_val`. Removing the explicit tie comparison might reduce branch and integer compare work in the fixed `m_choices` loop.
+- Bottleneck targeted: Instruction count in the fixed subsampling branch.
+- Exact change: In the fast-path subsampling selection loop, changed `if (val > best_val || (val == best_val && c_idx < best_pos))` to `if (val > best_val)`.
+- Correctness result: Static-locality strict float32 check with `locality_penalty_scale=0.25` passed. Token-locality strict float32 check with `locality_penalty_scale=0.25` passed. Dense static-locality and token-locality bf16 old-vs-new comparisons against the kept Round 11 JIT reported identical ids, `max_weight_diff=0.0`, and finite in-range outputs. An explicit dense static-locality tie case with all-zero subsample noise also matched exactly. Generated-counter outputs were valid and CUDA graph replay remained stochastic with `same_0_1=false`, `same_1_2=false`.
+- Baseline runtime: Current accepted source before Round 13 was H200 Round 11 with generated-counter direct op mean `avg_ms=0.012214669` and graph replay mean `avg_ms=0.011883584` over five 500-iteration samples.
+- Previous best runtime: H200 Round 11 graph replay `avg_ms=0.011883584`.
+- New runtime: Edited JIT module `laser_routing_eval_11dd58549f9e` reported generated-counter direct op mean `avg_ms=0.012226765` and graph replay mean `avg_ms=0.011908646` over five 500-iteration samples.
+- Speedup vs baseline: Graph replay was `+0.000025063 ms` (`+0.2%`, slower) versus H200 Round 11.
+- Speedup vs previous best: Graph replay was `+0.000025063 ms` (`+0.2%`, slower) versus H200 Round 11.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - stack: unchanged at `STACK:400`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not measured for this candidate.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: The tie compare is semantically redundant but appears to produce slightly better codegen or scheduling when left in place. The source has been reverted to the H200 Round 11 accepted code.
+- Next hypothesis: Avoid tiny predicate rewrites unless SASS points to a specific instruction issue. Remaining practical options are narrowing subsampling state or ending after one more failed fixed-loop attempt.
+
+### H200 Round 14
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1 and Round 7-9/11 working-tree changes.
+- Optimisation hypothesis: `cand_scores[c_idx]` entries for `c_idx >= max_candidates` are never read because the selection scan breaks at `max_candidates`. Avoiding those tail writes might reduce unnecessary fixed-loop work without introducing an early exit or changing state used by selection.
+- Bottleneck targeted: Instruction count in the fixed subsampling branch.
+- Exact change: Removed the `else { cand_scores[c_idx] = kNegInf; }` tail writes from both generated-noise and tensor-noise `cand_scores` fill loops in the fast-path subsampling branch.
+- Correctness result: Static-locality strict float32 check with `locality_penalty_scale=0.25` passed. Token-locality strict float32 check with `locality_penalty_scale=0.25` passed. Dense static-locality and token-locality bf16 old-vs-new comparisons against the kept Round 11 JIT reported identical ids, `max_weight_diff=0.0`, and finite in-range outputs. Generated-counter outputs were valid and CUDA graph replay remained stochastic with `same_0_1=false`, `same_1_2=false`.
+- Baseline runtime: Current accepted source before Round 14 was H200 Round 11 with generated-counter direct op mean `avg_ms=0.012214669` and graph replay mean `avg_ms=0.011883584` over five 500-iteration samples.
+- Previous best runtime: H200 Round 11 graph replay `avg_ms=0.011883584`.
+- New runtime: Edited JIT module `laser_routing_eval_6a002d7eba23` reported generated-counter direct op mean `avg_ms=0.012075213` and graph replay mean `avg_ms=0.011959974` over five 500-iteration samples.
+- Speedup vs baseline: Graph replay was `+0.000076390 ms` (`+0.6%`, slower) versus H200 Round 11.
+- Speedup vs previous best: Graph replay was `+0.000076390 ms` (`+0.6%`, slower) versus H200 Round 11.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - stack: unchanged at `STACK:400`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not measured for this candidate.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: Direct-call timing improved slightly, but the graph replay target regressed. Keeping the explicit tail writes appears better for graph-captured scheduling/codegen. The source has been reverted to the H200 Round 11 accepted code.
+- Next hypothesis: Three consecutive rounds after Round 11 failed. Reuse or refresh the Round 11 profile and stop unless it exposes a new optimization path that is materially different from geometry, early exits, and tiny predicate/tail-write rewrites.
+
+## H200 No-Progress Audit After Round 14
+- Date: 2026-07-03
+- Trigger: Three consecutive rounds after the kept Round 11 source failed to improve graph replay latency: Round 12 geometry retest, Round 13 tie-compare simplification, and Round 14 tail-write removal.
+- Profiled state: Kept H200 Round 11 source, JIT module `laser_routing_eval_3f7f1c187e4c`.
+- Nsight Compute command: one profiled launch of the kept generated-counter kernel using `ncu --target-processes all --set basic --kernel-name 'regex:.*laserRoutingSoftmax.*' --launch-skip 5 --launch-count 1 --csv`.
+- Key metrics:
+  - kernel: `laserRoutingSoftmax<COMM_ONLY=true, EPSILON_HIGH_IS_ONE=true, VPT=8, NUM_EXPERTS=64, WARPS_PER_CTA=4, BYTES_PER_LDG=16, WARP_SIZE=32, IndType=int, InputType=__nv_bfloat16>`
+  - duration: `16736 ns`
+  - elapsed cycles: `25058`
+  - grid size: `256`
+  - block size: `128`
+  - SM count: `132`
+  - waves per SM: `0.16`
+  - achieved occupancy: `11.53%`
+  - achieved active warps per SM: `7.38`
+  - theoretical occupancy: `75%`
+  - registers per thread: `40`
+  - static shared memory per block: `16 bytes`
+  - driver shared memory per block: `1024 bytes`
+  - memory throughput: `15.90%`
+  - DRAM throughput: `0.74%`
+  - L1/TEX throughput: `18.61%`
+  - L2 throughput: `15.28%`
+  - compute throughput: `31.86%`
+- Failed-path summary:
+  - CTA geometry: 2-warps/CTA was tested before and after the fast-path reductions; both versions missed graph replay and raised registers to `REG:48`. 1-warp/CTA also missed earlier. Without a new way to keep `REG:40`, geometry is not a practical remaining path for this target.
+  - Runtime early exits: threshold early stop was correct but caused a `3.15x` graph replay slowdown and increased stack, so candidate extraction should remain fixed-structure.
+  - Tiny predicate/tail-write rewrites: both the tie-compare removal and unused tail-write removal were correct but regressed graph replay despite unchanged resource counts.
+  - Direct use-all-candidate selection: already failed in Round 2 by about `30%`, so direct serial subset scoring should not be revisited without a different algorithmic structure.
+- No-progress conclusion: For the current single-kernel scope and H200 target, the practical improvement paths exposed by profiling have been exhausted. The remaining profiler warning is small grid size, but the tested geometry changes trade it for higher register pressure or worse scheduling. Further meaningful improvement likely requires a broader algorithmic change outside a single local kernel edit, such as batching/fusing neighboring routing work, specializing the API for fixed target parameters, or changing the surrounding serving path.
+- Final kept source state: H200 Round 1 CTA seed reservation plus H200 Rounds 7, 8, 9, and 11 fast-path staging reductions.
+
+## H200 Online Feature Audit
+- Date: 2026-07-03
+- Sources checked:
+  - NVIDIA Hopper Tuning Guide, CUDA 13.3: `https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html`
+  - NVIDIA CUDA Programming Guide, CUDA 13.3: `https://docs.nvidia.com/cuda/cuda-programming-guide/index.html`
+  - NVIDIA H200 product/spec page: `https://www.nvidia.com/en-us/data-center/h200/`
+- Relevant H200/Hopper facts:
+  - H200 is Hopper-based and exposes the same compute capability 9.0 programming model used by H100, while adding HBM3e capacity/bandwidth at the product level.
+  - Hopper occupancy constraints include a 64K 32-bit register file per SM, up to 32 thread blocks per SM, and 64 maximum warps per SM. The kept kernel uses `REG:40`, giving theoretical occupancy of `75%`, but the target grid has only 256 CTAs on a 132-SM H200.
+  - Tensor Memory Accelerator is intended for structured asynchronous tensor movement between global/shared memory or across shared-memory regions in a cluster. The LASER fast path streams one short row of router logits per row and does not tile or reuse a tensor through shared memory, so TMA is not a good fit.
+  - Thread Block Clusters and Distributed Shared Memory help when blocks need inter-block shared-memory communication. The LASER target is row-independent except for the already-optimized seed counter, so DSM would add launch/occupancy constraints without useful inter-block data reuse.
+  - DPX and Tensor Cores target dynamic-programming and matrix/tensor math. The LASER routing kernel is dominated by small top-k reductions, random subsample scoring, masks, and scalar locality scoring, so those units are not structurally applicable.
+  - H200 HBM3e bandwidth is not the limiting resource here: post-Round-11 NCU reports DRAM throughput below `1%` and memory throughput around `16%`.
+- Consequence: The online-informed H200-specific attacks that still matched this single-kernel scope were occupancy/geometry attempts after the source got lighter. H200 Round 12 retested 2-warps/CTA and raised the active specialization from `REG:40` to `REG:48` while missing the graph replay target. H200 Round 15 then raised the `__launch_bounds__` minimum-resident-block hint from 12 to 16; ptxas reduced registers to `REG:32`, but runtime still regressed. No remaining Hopper/H200 feature appears applicable without expanding scope to surrounding routing fusion, batching, or fixed-parameter API specialization.
+
+### H200 Round 15
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1 and Round 7-9/11 working-tree changes.
+- Online-informed optimisation hypothesis: NVIDIA's Hopper tuning guidance calls out launch configuration/device utilization and occupancy constraints such as the 64K register file, 64 maximum warps per SM, and up to 32 thread blocks per SM on compute capability 9.0. The kept Round 11 profile still has a small 256-CTA grid on a 132-SM H200. Raising the warp-specialized `__launch_bounds__` minimum-resident-block hint might make ptxas reduce register pressure enough to improve latency hiding without changing launch geometry.
+- Bottleneck targeted: Low achieved occupancy / small-grid scheduler utilization, with register pressure as the local control knob.
+- Exact change: Changed the warp-specialized softmax kernel annotation from `__launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12)` to `__launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 16)`.
+- Correctness result: Static-locality strict float32 check with `locality_penalty_scale=0.25` passed. Token-locality strict float32 check with `locality_penalty_scale=0.25` passed. Dense static-locality and token-locality bf16 old-vs-new comparisons against the kept Round 11 JIT reported identical ids, identical weights, identical counts, `max_weight_abs_diff=0.0`, and `max_count_abs_diff=0.0`. Generated-counter outputs were finite/in range and CUDA graph replay remained stochastic with `ids_changed_after_10_replays=true` and `counter_delta_after_10_replays=40960`.
+- Baseline runtime: Current accepted source before Round 15 was H200 Round 11 with generated-counter direct op mean `avg_ms=0.012214669` and graph replay mean `avg_ms=0.011883584` over five 500-iteration samples. Same-process A/B in this round measured the kept Round 11 module at direct op mean `avg_ms=0.012118272` and graph replay mean `avg_ms=0.012001088`.
+- Previous best runtime: H200 Round 11 graph replay `avg_ms=0.011883584`.
+- New runtime: Edited JIT module `laser_routing_eval_8a31e38f2758` reported generated-counter direct op mean `avg_ms=0.012563802` and graph replay mean `avg_ms=0.012509542` over five 500-iteration samples.
+- Speedup vs logged baseline: Graph replay was `+0.000625958 ms` (`+5.3%`, slower) versus H200 Round 11.
+- Speedup vs same-process baseline: Graph replay was `+0.000508454 ms` (`+4.2%`, slower) versus the kept Round 11 module in the same process.
+- Speedup vs previous best: Graph replay was `+0.000625958 ms` (`+5.3%`, slower) versus H200 Round 11.
+- Resource changes:
+  - registers per thread: decreased from `REG:40` to `REG:32` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - stack: increased from `STACK:400` to `STACK:432`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not profiled for this candidate because the target microbenchmark regressed.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: The H200 occupancy hint did exactly what it was supposed to do in ptxas, but lower register count did not translate into better graph replay latency. The larger stack frame and altered scheduling lost more than any occupancy benefit. The source has been reverted to the H200 Round 11 accepted code.
+- Next hypothesis: Stop single-kernel H200 feature probing. TMA, DSM/thread-block clusters, DPX, Tensor Cores, HBM3e bandwidth, L2 persistence, and launch-bounds occupancy all either do not match the kernel structure or have now failed measurement. Further performance work should broaden scope to routing fusion/batching or a fixed-parameter API specialization.
