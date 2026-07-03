@@ -1099,3 +1099,29 @@ Fresh log started on 2026-05-28.
 - Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
 - Notes: The H200 occupancy hint did exactly what it was supposed to do in ptxas, but lower register count did not translate into better graph replay latency. The larger stack frame and altered scheduling lost more than any occupancy benefit. The source has been reverted to the H200 Round 11 accepted code.
 - Next hypothesis: Stop single-kernel H200 feature probing. TMA, DSM/thread-block clusters, DPX, Tensor Cores, HBM3e bandwidth, L2 persistence, and launch-bounds occupancy all either do not match the kernel structure or have now failed measurement. Further performance work should broaden scope to routing fusion/batching or a fixed-parameter API specialization.
+### H200 Round 16
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `59bdc488b` plus the accepted H200 Round 1 and Round 7-9/11 working-tree changes.
+- Session note: This session re-established the baseline with a new reproducible harness, `experiments/kernel_optimization/bench_h200_comm_only.py` (generated device-counter noise, direct-op loop plus a 100-call captured CUDA graph, five 500-iteration samples). On this harness the kept Round 11 source (JIT module `laser_routing_eval_3f7f1c187e4c`, byte-identical module name to the logged one) measured direct op mean `avg_ms=0.012226` and graph replay mean `avg_ms=0.011002` with sample spread under `0.1%`. The harness-B graph numbers are systematically ~7% lower than the prior session's graph numbers for the same source, so only same-harness deltas are meaningful.
+- Profiler evidence: A fresh `ncu --set full` profile of the kept Round 11 source showed `stall_wait` (fixed-latency execution dependency) at `42.9%` of all warp stall samples, ALU as the top pipe (`37%`), IPC `1.19`, and per-line source counters attributing `12.8%`/`9.5%` of stall samples and `17.0%`/`10.9%` of executed instructions to the two `row_work` local argmax scan lines in the comm-only fast path (candidate extraction and final top-k).
+- Optimisation hypothesis: In both fast-path local argmax scans, each lane visits its elements in strictly ascending expert index and replacement requires strict `>`, so the tie-break clause `(val == max_val && idx < expert)` is provably dead code; the compiler cannot prove it and emits an extra compare/select dependency chain per element on the two hottest lines of the kernel.
+- Bottleneck targeted: Fixed-latency dependency stalls and instruction count in the candidate-extraction and final top-k local scans.
+- Exact change: Replaced `if (val > max_val || (val == max_val && idx < expert))` with `if (val > max_val)` in the fast-path candidate extraction local scan and the fast-path final top-k local scan (the cross-lane shuffle reductions keep their tie-breaks, which are still required). Semantics are bit-exact.
+- Correctness result: Strict float32 static-locality and token-locality checks vs the torch reference passed (`weights_match=true`, `ids_match=true`, `max_weight_diff=5.96e-08`). Dense bf16 static-locality and token-locality old-vs-new comparisons against the kept Round 11 JIT reported identical ids and `max_weight_abs_diff=0.0`. Generated-counter outputs were valid (ids in range, unique per row, finite weights) and CUDA graph replay remained stochastic (ids changed across replays, counter advanced by 4096 per launch).
+- Baseline runtime: Round 11 source on the session harness: direct op mean `avg_ms=0.012226`, graph replay mean `avg_ms=0.011002`.
+- Previous best runtime: same as baseline.
+- New runtime (stripped-build iteration measurement, SASS-verified identical for the target specialization): direct op mean `avg_ms=0.010688`, graph replay mean `avg_ms=0.009745`.
+- New runtime (full-source confirmation build, JIT module `laser_routing_eval_d1b81eb09a49`): direct op mean `avg_ms=0.010813`, graph replay mean `avg_ms=0.009539`.
+- Speedup vs baseline: full-source graph replay `-13.3%`, direct op `-11.6%`; stripped-build graph replay `-11.4%`.
+- Speedup vs previous best: same.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40` for the active bf16/int32 64-expert comm-only epsilon-one specialization.
+  - stack: increased from `STACK:400` to `STACK:416`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not re-measured for this candidate.
+- Decision:
+  - keep
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: Build-time note for future rounds: a stripped JIT copy that keeps only the 64-expert launch case builds in ~152s vs ~366s and produces byte-identical SASS for the target specialization (verified with cuobjdump); exploratory measurements can use it, with a full-source build before any keep.
+- Next hypothesis: Re-profile the kept source. Remaining candidates from the same profile: pairwise-tree local scans to shorten the 8-element serial compare chain, removal of the provably-dead `candidate_topk_val` staging and final-selection fallback, the same dead tie-break in the subsample scan (Round 13 revisited with the tighter harness), and vectorized output stores.

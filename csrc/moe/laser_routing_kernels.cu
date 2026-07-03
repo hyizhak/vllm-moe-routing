@@ -311,7 +311,9 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                     for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
                         float val = row_work[ldg * ELTS_PER_LDG + ii];
                         int idx = col + ii;
-                        if (val > max_val || (val == max_val && idx < expert)) {
+                        // idx is strictly ascending within this scan, so a
+                        // strict compare keeps the lowest index on ties.
+                        if (val > max_val) {
                             max_val = val;
                             expert = idx;
                         }
@@ -510,7 +512,9 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                     for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
                         float val = row_work[ldg * ELTS_PER_LDG + ii];
                         int idx = col + ii;
-                        if (val > max_val || (val == max_val && idx < expert)) {
+                        // idx is strictly ascending within this scan, so a
+                        // strict compare keeps the lowest index on ties.
+                        if (val > max_val) {
                             max_val = val;
                             expert = idx;
                             picked_prob = row_probs[ldg * ELTS_PER_LDG + ii];
