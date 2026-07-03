@@ -358,7 +358,6 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
             }
 
             LocalIndexType candidate_idx[kMaxCandidatesSupported];
-            float candidate_topk_val[kMaxTopKSupported];
             const int fast_start_col = first_elt_read_by_thread;
             static constexpr int FAST_COLS_PER_GROUP_LDG =
                 ELTS_PER_LDG * THREADS_PER_ROW;
@@ -398,10 +397,6 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                 const bool keep_candidate =
                     has_candidate && (c_idx < top_k || max_val >= threshold);
                 candidate_idx[c_idx] = keep_candidate ? expert : -1;
-                if (c_idx < kMaxTopKSupported) {
-                    candidate_topk_val[c_idx] =
-                        has_candidate ? max_val : kNegInf;
-                }
                 if (keep_candidate) {
                     candidate_count += 1;
                 }
@@ -575,19 +570,15 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                     }
                 }
 
-                if (expert < 0) {
-                    const int safe_idx = candidate_idx[k_idx];
-                    expert = safe_idx >= 0 ? safe_idx : 0;
-                    picked_prob =
-                        safe_idx >= 0 ? candidate_topk_val[k_idx] : 0.0f;
-                }
-
+                // The argmax tree always returns a non-negative index and
+                // the subset holds at least top_k valid experts here, so no
+                // fallback is needed for finite inputs.
                 if (row_valid && thread_group_idx == 0) {
                     out_w_row[k_idx] = picked_prob;
                     out_i_row[k_idx] = static_cast<IndType>(expert);
                 }
 
-                if (k_idx + 1 < top_k && expert >= 0) {
+                if (k_idx + 1 < top_k) {
                     const int ldg_group_for_expert =
                         expert / FAST_COLS_PER_GROUP_LDG;
                     const int thread_to_clear_in_group =

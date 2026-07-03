@@ -1195,3 +1195,25 @@ Fresh log started on 2026-05-28.
 - Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
 - Notes: The extraction-loop clear predicate widened from `c_idx + 1 < max_candidates && has_candidate` to `has_candidate` with the bound check moved inside the owner block, so the merged block also covers the last candidate's mask bit.
 - Next hypothesis: Remove the now-dead final-selection fallback and the `candidate_topk_val` staging array: after Round 17 the reduced `expert` is always >= 0, and the subset always contains at least top_k valid experts in the fast path, so the fallback cannot trigger for finite inputs.
+
+### H200 Round 20
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `e82082b93` (H200 Round 19).
+- Optimisation hypothesis: After Round 17 the reduced `expert` in the final selection loop is always non-negative (the argmax tree returns a real slot even for all-kNegInf lanes, and the butterfly only selects among lane values), and the subset always holds at least top_k valid experts in the fast path (the first top_k candidates are kept unconditionally and m_choices >= top_k), so the `expert < 0` fallback and the `candidate_topk_val` staging array it reads are dead code. The array costs 12 local-memory writes per row inside the extraction loop.
+- Bottleneck targeted: Local-memory traffic (stack writes) in the extraction loop and dead fallback instructions in the final selection loop.
+- Exact change: Removed `candidate_topk_val` and its extraction-loop writes, removed the final-loop `expert < 0` fallback block, and dropped the now-redundant `expert >= 0` clear guard. NaN gating inputs still produce in-range ids (memory-safe), matching the old code's garbage-in-garbage-out envelope.
+- Correctness result: Strict float32 static- and token-locality checks passed (`max_weight_diff=5.96e-08`). Dense bf16 old-vs-new against the kept Round 19 JIT reported identical ids and `max_weight_abs_diff=0.0`. Generated-counter outputs valid; graph replay stochastic.
+- Baseline runtime: Round 19 same-process A/B reference graph replay `avg_ms=0.009691`.
+- Previous best runtime: Round 19 A/B graph replay `avg_ms=0.009438`.
+- New runtime: Same-process interleaved A/B graph replay `avg_ms=0.009225`; standalone stripped graph replay `avg_ms=0.009423`, direct op `avg_ms=0.010462`.
+- Speedup vs baseline: `-4.81%` graph replay in interleaved A/B.
+- Speedup vs previous best: `-2.26%` vs Round 19's A/B value.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40`.
+  - stack: decreased from `STACK:416` to `STACK:336`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+- Decision:
+  - keep
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Next hypothesis: Re-profile the kept source to re-rank; remaining known regions are the butterfly shuffle reductions, the subsample path's local-memory candidate state, the generated-noise hash, output stores, and the CTA seed-reservation barrier.
