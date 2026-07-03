@@ -1129,7 +1129,7 @@ Fresh log started on 2026-05-28.
 ### H200 Round 17
 - Date: 2026-07-03
 - Changed file: `csrc/moe/laser_routing_kernels.cu`
-- Commit before change: `b27b8f75e` (H200 Round 16).
+- Commit before change: `b1e6e188c` (H200 Round 16).
 - Optimisation hypothesis: After Round 16 the two fast-path local argmax scans are strict-compare serial chains over VPT=8 elements, and the re-profile still shows `stall_wait` as the top stall with those scan lines at 17.6% of executed instructions. An adjacent-pair reduction tree (pairs (2i, 2i+1), left element wins ties) computes the same lowest-index-on-ties argmax with dependency depth ceil(log2 VPT)=3 instead of 8.
 - Bottleneck targeted: Fixed-latency dependency stalls in the candidate-extraction and final top-k local scans.
 - Exact change: Added `laser_argmax_tree` / `laser_argmax_tree_payload` device helpers and replaced both fast-path local scan bodies with tree reductions over `row_work` (the final scan carries `row_probs` as payload). Winner local index converts to the global expert index with shift/mask arithmetic. Tie equivalence to the serial scan was verified exhaustively on 200k random tie-heavy host-side cases before the edit.
@@ -1153,7 +1153,7 @@ Fresh log started on 2026-05-28.
 ### H200 Round 18
 - Date: 2026-07-03
 - Changed file: `csrc/moe/laser_routing_kernels.cu`
-- Commit before change: `f801fc60e` (H200 Round 17).
+- Commit before change: `8d3d69b5f` (H200 Round 17).
 - Optimisation hypothesis: The subsample selection scan visits candidate positions in ascending order under a strict compare, so its tie clause is dead and the serial 12-element scan (run m_choices=7 times) should benefit from the same fixed-width argmax tree that won Round 17.
 - Bottleneck targeted: Dependency-chain stalls in the fast-path subsample selection scan.
 - Exact change: Replaced the bounded serial scan over `cand_scores` with `laser_argmax_tree<kMaxCandidatesSupported>` (tail slots are kNegInf, so the fixed 16-wide tree matches the bounded scan) and dropped the dead tie clause.
@@ -1176,7 +1176,7 @@ Fresh log started on 2026-05-28.
 ### H200 Round 19
 - Date: 2026-07-03
 - Changed file: `csrc/moe/laser_routing_kernels.cu`
-- Commit before change: `f801fc60e` (H200 Round 17; Round 18 was rolled back).
+- Commit before change: `8d3d69b5f` (H200 Round 17; Round 18 was rolled back).
 - Optimisation hypothesis: The use-all subset-mask loop re-derives each kept candidate's owner lane and local slot from the local-memory `candidate_idx` array (runtime-indexed loads), but the extraction loop's owner lane already computes exactly that slot for the winner clear. Setting the subset bit there (when `keep_candidate && c_idx < m_choices`) makes the whole use-all mask-build loop unnecessary: kept candidates below the threshold form a suffix, so the first-m_choices-kept-candidates set equals the bits set under that condition.
 - Bottleneck targeted: Local-memory latency and instruction count in the use-all subset-mask construction (~5% of stall samples), which runs for ~69% of target rows.
 - Exact change: Merged the winner clear and subset-bit set into one owner-lane block inside the extraction loop (`subset_local_mask |= 1u << local_idx` when `keep_candidate && c_idx < m_choices`), removed the separate use-all mask-build loop, and reset the mask only when entering the subsample branch.
@@ -1199,7 +1199,7 @@ Fresh log started on 2026-05-28.
 ### H200 Round 20
 - Date: 2026-07-03
 - Changed file: `csrc/moe/laser_routing_kernels.cu`
-- Commit before change: `e82082b93` (H200 Round 19).
+- Commit before change: `aecd8f53e` (H200 Round 19).
 - Optimisation hypothesis: After Round 17 the reduced `expert` in the final selection loop is always non-negative (the argmax tree returns a real slot even for all-kNegInf lanes, and the butterfly only selects among lane values), and the subset always holds at least top_k valid experts in the fast path (the first top_k candidates are kept unconditionally and m_choices >= top_k), so the `expert < 0` fallback and the `candidate_topk_val` staging array it reads are dead code. The array costs 12 local-memory writes per row inside the extraction loop.
 - Bottleneck targeted: Local-memory traffic (stack writes) in the extraction loop and dead fallback instructions in the final selection loop.
 - Exact change: Removed `candidate_topk_val` and its extraction-loop writes, removed the final-loop `expert < 0` fallback block, and dropped the now-redundant `expert >= 0` clear guard. NaN gating inputs still produce in-range ids (memory-safe), matching the old code's garbage-in-garbage-out envelope.
@@ -1221,7 +1221,7 @@ Fresh log started on 2026-05-28.
 ### H200 Round 21
 - Date: 2026-07-03
 - Changed file: `csrc/moe/laser_routing_kernels.cu`
-- Commit before change: `36872534e` (H200 Round 20).
+- Commit before change: `ec9e4f063` (H200 Round 20).
 - Optimisation hypothesis: The CTA seed reservation issues one counter atomic and immediately waits on a CTA-wide barrier at kernel entry (~6.7% of stall samples at those lines), so splitting it into an early atomic issue by thread (0,0) and a late `__syncthreads()`-plus-shared-read just before the seed's first use should hide the atomic's L2 round trip behind the row load, softmax, and candidate extraction.
 - Bottleneck targeted: Atomic latency exposed by the seed-reservation barrier at kernel entry.
 - Exact change: Moved the barrier and shared-memory read into a `laser_consume_generated_seed` lambda invoked from converged CTA-uniform points just before the subsample branches in the fast path and the generic tail; the atomic itself stayed at kernel entry without a barrier.
@@ -1240,7 +1240,7 @@ Fresh log started on 2026-05-28.
 
 ## H200 Session Confirmation (Rounds 16-21)
 - Date: 2026-07-03
-- Kept source state: `59bdc488b` history plus H200 Rounds 1, 7-9, 11 (committed as `e7ae4f3d0`) plus Rounds 16 (`b27b8f75e`), 17 (`f801fc60e`), 19 (`e82082b93`), and 20 (`36872534e`). Rounds 18 and 21 were rolled back.
+- Kept source state: `59bdc488b` history plus H200 Rounds 1, 7-9, 11 (committed as `ee64aee2d`) plus Rounds 16 (`b1e6e188c`), 17 (`8d3d69b5f`), 19 (`aecd8f53e`), and 20 (`ec9e4f063`). Rounds 18 and 21 were rolled back.
 - Full-source confirmation: JIT module `laser_routing_eval_136c996dee3c` built from the kept source. Dense bf16 static- and token-locality outputs are bit-identical to the session-start Round 11 source (ids equal, `max_weight_abs_diff=0.0`); strict float32 checks vs the torch reference pass; generated-counter outputs valid and graph replay stochastic.
 - Single-process interleaved A/B, kept state vs Round 11 source: graph replay `0.011213 -> 0.009610 ms`, i.e. `-14.29%` (1.167x). Standalone kept-state numbers: graph replay `avg_ms=0.009614`, direct op `avg_ms=0.010567`.
 - Versus the installed serving-style baseline measured at session start of the H200 work (`0.014042 ms` graph replay on the prior harness), the kept source is approximately `1.38x` faster end to end on this microbenchmark (1.1816x through Round 11, times 1.167x this session).
