@@ -140,7 +140,12 @@ class _DummyLaserRouter(LaserRoutingMixin, torch.nn.Module):
         self._laser_subsample_noise_cache = None
         self._laser_select_noise_cache = None
         self._laser_chunk_counts_cache = None
+        self._laser_normalized_loads_cache = None
+        self._laser_topk_weights_cache = None
+        self._laser_topk_ids_cache = None
         self._laser_token_owner_ranks_cache = None
+        self._laser_token_owner_ranks_signature = None
+        self._laser_topk_ids_dtype_cache = self._laser_topk_ids_dtype()
         self._laser_retained_scratch_caches = []
         self._refresh_laser_locality_state()
 

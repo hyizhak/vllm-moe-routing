@@ -2240,12 +2240,15 @@ class LaserRoutingMixin:
         self._laser_select_noise_cache: torch.Tensor | None = None
         self._laser_chunk_counts_cache: torch.Tensor | None = None
         self._laser_normalized_loads_cache: torch.Tensor | None = None
+        self._laser_topk_weights_cache: torch.Tensor | None = None
+        self._laser_topk_ids_cache: torch.Tensor | None = None
         self._laser_token_owner_ranks_cache: torch.Tensor | None = None
         self._laser_token_owner_ranks_signature: tuple[
             int,
             int,
             tuple[int, ...],
         ] | None = None
+        self._laser_topk_ids_dtype_cache = self._laser_topk_ids_dtype()
         self._laser_retained_scratch_caches: list[torch.Tensor] = []
 
     def _laser_use_all2all_kernels(self) -> bool:
@@ -2332,6 +2335,7 @@ class LaserRoutingMixin:
         self,
         num_rows: int,
         device: torch.device,
+        use_token_locality: bool | None = None,
     ) -> tuple[torch.Tensor, bool]:
         scratch_rows = self._laser_scratch_rows(num_rows, device)
         token_owner_ranks = self._get_laser_scratch(
@@ -2341,7 +2345,9 @@ class LaserRoutingMixin:
             device=device,
         ).narrow(0, 0, num_rows)
 
-        if not self._laser_use_token_locality():
+        if use_token_locality is None:
+            use_token_locality = self._laser_use_token_locality()
+        if not use_token_locality:
             return token_owner_ranks, False
 
         try:
@@ -2484,6 +2490,33 @@ class LaserRoutingMixin:
             view = view.narrow(dim, 0, size)
         return view
 
+    def _get_laser_exact_scratch(
+        self,
+        cache_name: str,
+        shape: tuple[int, ...],
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        cache = getattr(self, cache_name)
+        needs_alloc = (
+            cache is None
+            or cache.device != device
+            or cache.dtype != dtype
+            or tuple(cache.shape) != shape
+            or not cache.is_contiguous()
+        )
+        if not needs_alloc:
+            return cache
+
+        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return torch.empty(shape, dtype=dtype, device=device)
+        if cache is not None and cache.is_cuda:
+            self._laser_retained_scratch_caches.append(cache)
+        cache = torch.empty(shape, dtype=dtype, device=device)
+        setattr(self, cache_name, cache)
+        return cache
+
     def _laser_scratch_rows(self, requested_rows: int, device: torch.device) -> int:
         rows = int(requested_rows)
         if device.type != "cuda":
@@ -2589,7 +2622,6 @@ class LaserRoutingMixin:
         """        
         # gating_output corresponds to router_logits [batch_size, num_experts]
         M, E = gating_output.shape
-        gating_output = gating_output
         scoring_func_id = getattr(self, "laser_scoring_func_id", 0)
 
         if self.laser_config.log_metrics:
@@ -2602,44 +2634,62 @@ class LaserRoutingMixin:
 
         c_param = max(topk, min(self.laser_config.max_candidates, E))
         m_param = max(topk, min(self.laser_config.m_choices, c_param))
-        use_all_laser_candidates = False
 
-        chunk_size = getattr(self.laser_config, "chunk_size", 0)
-        if chunk_size <= 0:
-            chunk_size = M
         comm_cost_only = bool(getattr(self.laser_config, "comm_cost_only", False))
         use_all_laser_candidates = comm_cost_only and m_param >= c_param
-        routing_chunk_size = max(M if comm_cost_only else chunk_size, 1)
+        if comm_cost_only:
+            routing_chunk_size = max(M, 1)
+        else:
+            chunk_size = getattr(self.laser_config, "chunk_size", 0)
+            if chunk_size <= 0:
+                chunk_size = M
+            routing_chunk_size = max(chunk_size, 1)
 
         # =========================================================
         # 1. Common Setup
         # =========================================================
 
-        # The CUDA/Triton kernels and Python fallback fully populate these.
-        topk_weights = torch.empty(M, topk, dtype=torch.float32, device=gating_output.device)
-        topk_ids_dtype = self._laser_topk_ids_dtype()
-        topk_ids = torch.empty(
-            M,
-            topk,
+        topk_ids_dtype = self._laser_topk_ids_dtype_cache
+        # The CUDA/Triton kernels fully populate these buffers; keep exact
+        # shape caches to avoid allocator work without adding view ops.
+        topk_weights = self._get_laser_exact_scratch(
+            "_laser_topk_weights_cache",
+            (M, topk),
+            dtype=torch.float32,
+            device=gating_output.device,
+        )
+        topk_ids = self._get_laser_exact_scratch(
+            "_laser_topk_ids_cache",
+            (M, topk),
             dtype=topk_ids_dtype,
             device=gating_output.device,
         )
 
-        self.laser_locality_costs = self._laser_runtime_buffer(
-            "laser_locality_costs",
-            gating_output.device,
-        )
-        self.laser_expert_locality_ranks = self._laser_runtime_buffer(
-            "laser_expert_locality_ranks",
-            gating_output.device,
-        )
+        locality_costs = self.laser_locality_costs
+        if (
+            locality_costs.device != gating_output.device
+            or not locality_costs.is_contiguous()
+        ):
+            locality_costs = self._laser_runtime_buffer(
+                "laser_locality_costs",
+                gating_output.device,
+            )
+        expert_locality_ranks = self.laser_expert_locality_ranks
+        if (
+            expert_locality_ranks.device != gating_output.device
+            or not expert_locality_ranks.is_contiguous()
+        ):
+            expert_locality_ranks = self._laser_runtime_buffer(
+                "laser_expert_locality_ranks",
+                gating_output.device,
+            )
 
         if comm_cost_only:
             # COMM_ONLY CUDA/Triton specializations do not read loads or write
             # counts. Reuse an existing runtime buffer as a validated dummy
             # pointer and avoid touching working_loads in the hot path.
-            loads_for_kernel = self.laser_locality_costs
-            chunk_counts = self.laser_locality_costs
+            loads_for_kernel = locality_costs
+            chunk_counts = locality_costs
         else:
             self.working_loads = self._laser_runtime_buffer(
                 "working_loads",
@@ -2661,8 +2711,6 @@ class LaserRoutingMixin:
             chunk_counts.zero_()
 
         expected_load_per_expert = (M * topk) / self.global_num_experts
-        locality_costs = self.laser_locality_costs
-        expert_locality_ranks = self.laser_expert_locality_ranks
         locality_penalty_scale = (
             getattr(self.laser_config, "locality_bias", 1.0)
             * self.laser_config.load_scale_factor
@@ -2671,14 +2719,12 @@ class LaserRoutingMixin:
         is_random_mode = self.laser_config.mode == LaserMode.RANDOM
         laser_debug_sync = os.environ.get("VLLM_LASER_DEBUG_SYNC") == "1"
         laser_debug_validate = os.environ.get("VLLM_LASER_VALIDATE_IDS") == "1"
-        laser_disable_fallback = (
-            os.environ.get("VLLM_LASER_DISABLE_FALLBACK") == "1"
-        )
         moe_config = getattr(self, "moe_config", None)
         parallel_config = getattr(moe_config, "moe_parallel_config", None)
         all2all_backend = getattr(parallel_config, "all2all_backend", None)
         token_locality_possible = (
-            all2all_backend == "allgather_reducescatter"
+            bool(getattr(self, "laser_locality_enabled", False))
+            and all2all_backend == "allgather_reducescatter"
             and self.dp_size > 1
             and self.ep_size % self.dp_size == 0
         )
@@ -2711,6 +2757,7 @@ class LaserRoutingMixin:
                     ) = self._laser_token_owner_ranks(
                         M,
                         gating_output.device,
+                        use_token_locality=True,
                     )
 
                 gating_output_c = (
@@ -2736,10 +2783,15 @@ class LaserRoutingMixin:
                         ).narrow(0, 0, M)
                         subsample_noise_c.uniform_(0, 1)
                     else:
-                        subsample_noise_c = self._laser_runtime_buffer(
-                            "laser_subsample_seed_counter",
-                            gating_output.device,
-                        )
+                        subsample_noise_c = self.laser_subsample_seed_counter
+                        if (
+                            subsample_noise_c.device != gating_output.device
+                            or not subsample_noise_c.is_contiguous()
+                        ):
+                            subsample_noise_c = self._laser_runtime_buffer(
+                                "laser_subsample_seed_counter",
+                                gating_output.device,
+                            )
 
                 self.cuda_kernel(
                     topk_weights=topk_weights,
@@ -2764,24 +2816,23 @@ class LaserRoutingMixin:
                     scoring_func=scoring_func_id,
                 )
                 if renormalize:
-                    topk_weights = topk_weights / topk_weights.sum(
-                        dim=-1,
-                        keepdim=True,
-                    )
+                    topk_weights.div_(topk_weights.sum(dim=-1, keepdim=True))
                 return topk_weights, topk_ids
             except Exception as e:
-                if laser_disable_fallback:
+                if os.environ.get("VLLM_LASER_DISABLE_FALLBACK") == "1":
                     raise
                 logger.warning(
                     f"[{self.__class__.__name__}] CUDA LASER fast path failed, "
                     f"using generic path. Error: {e}"
                 )
+                self.cuda_kernel = None
 
         use_token_locality = self._laser_use_token_locality()
         if use_token_locality:
             token_owner_ranks, use_token_locality = self._laser_token_owner_ranks(
                 M,
                 gating_output.device,
+                use_token_locality=True,
             )
         else:
             token_owner_ranks = expert_locality_ranks
@@ -3008,12 +3059,13 @@ class LaserRoutingMixin:
                 use_fallback = False
 
             except Exception as e:
-                if laser_disable_fallback:
+                if os.environ.get("VLLM_LASER_DISABLE_FALLBACK") == "1":
                     raise
                 logger.warning(
                     f"[{self.__class__.__name__}] CUDA LASER kernel failed, "
                     f"using fallback. Error: {e}"
                 )
+                self.cuda_kernel = None
                 use_fallback = True
 
         if (
@@ -3107,7 +3159,7 @@ class LaserRoutingMixin:
                 use_fallback = False
                 
             except Exception as e:
-                if laser_disable_fallback:
+                if os.environ.get("VLLM_LASER_DISABLE_FALLBACK") == "1":
                     raise
                 logger.warning(f"[{self.__class__.__name__}] Triton kernel failed, using Python fallback. Error: {e}")
                 use_fallback = True
@@ -3320,7 +3372,7 @@ class LaserRoutingMixin:
 
         # Renormalize
         if renormalize:
-            topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+            topk_weights.div_(topk_weights.sum(dim=-1, keepdim=True))
 
         can_validate_final_laser = (
             can_validate_laser_debug

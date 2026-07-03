@@ -174,8 +174,11 @@ class _DummyLaserRouter(LaserRoutingMixin, torch.nn.Module):
         self._laser_select_noise_cache = None
         self._laser_chunk_counts_cache = None
         self._laser_normalized_loads_cache = None
+        self._laser_topk_weights_cache = None
+        self._laser_topk_ids_cache = None
         self._laser_token_owner_ranks_cache = None
         self._laser_token_owner_ranks_signature = None
+        self._laser_topk_ids_dtype_cache = self._laser_topk_ids_dtype()
         self._laser_retained_scratch_caches = []
         self._refresh_laser_locality_state()
 
@@ -204,6 +207,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--comm-cost-only", action="store_true", default=True)
     parser.add_argument("--no-comm-cost-only", dest="comm_cost_only",
                         action="store_false")
+    parser.add_argument("--renormalize", action=argparse.BooleanOptionalAction,
+                        default=False)
     parser.add_argument("--enable-locality", action=argparse.BooleanOptionalAction,
                         default=True)
     parser.add_argument("--dp-size", type=int, default=2)
@@ -432,12 +437,16 @@ def main() -> None:
         dtype=torch.int32,
     )
 
+    def maybe_renormalize(weights: torch.Tensor) -> None:
+        if args.renormalize:
+            weights.div_(weights.sum(dim=-1, keepdim=True))
+
     def run_fused_topk() -> tuple[torch.Tensor, torch.Tensor]:
         return fused_topk(
             hidden_states=hidden_states,
             gating_output=gating_output,
             topk=args.top_k,
-            renormalize=False,
+            renormalize=args.renormalize,
             indices_type=fused_indices_dtype,
         )
 
@@ -446,7 +455,7 @@ def main() -> None:
             hidden_states=hidden_states,
             gating_output=gating_output,
             topk=args.top_k,
-            renormalize=False,
+            renormalize=args.renormalize,
         )
 
     def run_laser_select_experts_path() -> tuple[torch.Tensor, torch.Tensor]:
@@ -482,6 +491,7 @@ def main() -> None:
             False,
             0,
         )
+        maybe_renormalize(direct_weights)
         return direct_weights, direct_ids
 
     def run_direct_laser_op_token_locality() -> tuple[torch.Tensor, torch.Tensor]:
@@ -511,6 +521,7 @@ def main() -> None:
             bool(direct_use_token_locality),
             0,
         )
+        maybe_renormalize(direct_weights)
         return direct_weights, direct_ids
 
     def run_direct_laser_wrapper() -> tuple[torch.Tensor, torch.Tensor]:
@@ -540,6 +551,7 @@ def main() -> None:
             use_token_locality=False,
             scoring_func=0,
         )
+        maybe_renormalize(direct_weights)
         return direct_weights, direct_ids
 
     def run_direct_laser_wrapper_token_locality(
@@ -570,6 +582,7 @@ def main() -> None:
             use_token_locality=bool(direct_use_token_locality),
             scoring_func=0,
         )
+        maybe_renormalize(direct_weights)
         return direct_weights, direct_ids
 
     def run_direct_laser_wrapper_alloc() -> tuple[torch.Tensor, torch.Tensor]:
@@ -609,6 +622,7 @@ def main() -> None:
             use_token_locality=False,
             scoring_func=0,
         )
+        maybe_renormalize(local_weights)
         return local_weights, local_ids
 
     def run_runtime_buffers() -> None:
@@ -834,6 +848,7 @@ def main() -> None:
             "chunk_size": args.chunk_size,
             "enable_locality": args.enable_locality,
             "comm_cost_only": args.comm_cost_only,
+            "renormalize": args.renormalize,
             "dp_size": args.dp_size,
             "ep_size": args.ep_size,
             "all2all_backend": args.all2all_backend,
