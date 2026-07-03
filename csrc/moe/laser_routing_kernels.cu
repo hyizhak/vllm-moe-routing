@@ -90,6 +90,71 @@ __device__ __forceinline__ float laser_sigmoid_accurate(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+// Adjacent-pair argmax reduction tree over N register-resident values.
+// Pairing (2i, 2i+1) and keeping the left element on ties matches a serial
+// ascending scan with a strict > compare (lowest index wins ties) while
+// shortening the dependency chain from N to ceil(log2 N) compares.
+template <int N>
+__device__ __forceinline__ void laser_argmax_tree(
+    const float* vals, float& best_val, int& best_pos) {
+    float v[N];
+    int p[N];
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        v[i] = vals[i];
+        p[i] = i;
+    }
+#pragma unroll
+    for (int width = N; width > 1; width = (width + 1) / 2) {
+#pragma unroll
+        for (int i = 0; i < width / 2; ++i) {
+            const bool take_hi = v[2 * i + 1] > v[2 * i];
+            v[i] = take_hi ? v[2 * i + 1] : v[2 * i];
+            p[i] = take_hi ? p[2 * i + 1] : p[2 * i];
+        }
+        if (width % 2) {
+            v[width / 2] = v[width - 1];
+            p[width / 2] = p[width - 1];
+        }
+    }
+    best_val = v[0];
+    best_pos = p[0];
+}
+
+// Same reduction carrying one payload value per element.
+template <int N>
+__device__ __forceinline__ void laser_argmax_tree_payload(
+    const float* vals, const float* payload,
+    float& best_val, float& best_payload, int& best_pos) {
+    float v[N];
+    float q[N];
+    int p[N];
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        v[i] = vals[i];
+        q[i] = payload[i];
+        p[i] = i;
+    }
+#pragma unroll
+    for (int width = N; width > 1; width = (width + 1) / 2) {
+#pragma unroll
+        for (int i = 0; i < width / 2; ++i) {
+            const bool take_hi = v[2 * i + 1] > v[2 * i];
+            v[i] = take_hi ? v[2 * i + 1] : v[2 * i];
+            q[i] = take_hi ? q[2 * i + 1] : q[2 * i];
+            p[i] = take_hi ? p[2 * i + 1] : p[2 * i];
+        }
+        if (width % 2) {
+            v[width / 2] = v[width - 1];
+            q[width / 2] = q[width - 1];
+            p[width / 2] = p[width - 1];
+        }
+    }
+    best_val = v[0];
+    best_payload = q[0];
+    best_pos = p[0];
+}
+
 // Vectorized row load into float row_chunk.
 template <int VPT, int ELTS_PER_LDG, int LDG_PER_THREAD, int THREADS_PER_ROW, typename InputType>
 __device__ __forceinline__ void load_row_chunk(const InputType* thread_read_ptr, float* row_chunk) {
@@ -302,23 +367,13 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
 
 #pragma unroll 1
             for (int c_idx = 0; c_idx < max_candidates; ++c_idx) {
-                float max_val = kNegInf;
-                int expert = -1;
-#pragma unroll
-                for (int ldg = 0, col = fast_start_col; ldg < LDG_PER_THREAD;
-                     ++ldg, col += FAST_COLS_PER_GROUP_LDG) {
-#pragma unroll
-                    for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
-                        float val = row_work[ldg * ELTS_PER_LDG + ii];
-                        int idx = col + ii;
-                        // idx is strictly ascending within this scan, so a
-                        // strict compare keeps the lowest index on ties.
-                        if (val > max_val) {
-                            max_val = val;
-                            expert = idx;
-                        }
-                    }
-                }
+                float max_val;
+                int local_win;
+                laser_argmax_tree<VPT>(row_work, max_val, local_win);
+                int expert = fast_start_col +
+                             (local_win / ELTS_PER_LDG) *
+                                 FAST_COLS_PER_GROUP_LDG +
+                             (local_win % ELTS_PER_LDG);
 #pragma unroll
                 for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
                     float other_max = VLLM_SHFL_XOR_SYNC_WIDTH(
@@ -502,25 +557,15 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
             IndType* out_i_row = indices + safe_thread_row * top_k;
 #pragma unroll 1
             for (int k_idx = 0; k_idx < top_k; ++k_idx) {
-                float max_val = kNegInf;
-                int expert = -1;
-                float picked_prob = 0.0f;
-#pragma unroll
-                for (int ldg = 0, col = fast_start_col; ldg < LDG_PER_THREAD;
-                     ++ldg, col += FAST_COLS_PER_GROUP_LDG) {
-#pragma unroll
-                    for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
-                        float val = row_work[ldg * ELTS_PER_LDG + ii];
-                        int idx = col + ii;
-                        // idx is strictly ascending within this scan, so a
-                        // strict compare keeps the lowest index on ties.
-                        if (val > max_val) {
-                            max_val = val;
-                            expert = idx;
-                            picked_prob = row_probs[ldg * ELTS_PER_LDG + ii];
-                        }
-                    }
-                }
+                float max_val;
+                float picked_prob;
+                int local_win;
+                laser_argmax_tree_payload<VPT>(
+                    row_work, row_probs, max_val, picked_prob, local_win);
+                int expert = fast_start_col +
+                             (local_win / ELTS_PER_LDG) *
+                                 FAST_COLS_PER_GROUP_LDG +
+                             (local_win % ELTS_PER_LDG);
 #pragma unroll
                 for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
                     float other_max = VLLM_SHFL_XOR_SYNC_WIDTH(

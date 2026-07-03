@@ -67,6 +67,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--samples", type=int, default=5)
     p.add_argument("--check-only", action="store_true")
     p.add_argument("--skip-checks", action="store_true")
+    p.add_argument("--ab", action="store_true",
+                   help="Interleaved same-process graph-replay A/B against "
+                        "--ref-src (pattern ref,new,ref,new).")
     p.add_argument("--out", default=None)
     p.add_argument("--verbose-build", action="store_true")
     return p.parse_args()
@@ -336,6 +339,19 @@ def main() -> None:
     if not args.check_only:
         output["direct_op"] = stats(bench_direct(op, inp, args))
         output["graph_replay"] = stats(bench_graph(op, inp, args))
+        if args.ab and args.ref_src:
+            ref_name, ref_op, _ = build_module(Path(args.ref_src),
+                                               args.verbose_build)
+            rounds = {"ref": [], "new": []}
+            for _ in range(2):
+                rounds["ref"].extend(bench_graph(ref_op, inp, args))
+                rounds["new"].extend(bench_graph(op, inp, args))
+            output["ab_graph_replay"] = {
+                "ref": stats(rounds["ref"]),
+                "new": stats(rounds["new"]),
+                "new_over_ref": (stats(rounds["new"])["avg_ms"]
+                                 / stats(rounds["ref"])["avg_ms"]),
+            }
 
     text = json.dumps(output, indent=2)
     print(text)

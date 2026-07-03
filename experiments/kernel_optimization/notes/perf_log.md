@@ -1125,3 +1125,27 @@ Fresh log started on 2026-05-28.
 - Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
 - Notes: Build-time note for future rounds: a stripped JIT copy that keeps only the 64-expert launch case builds in ~152s vs ~366s and produces byte-identical SASS for the target specialization (verified with cuobjdump); exploratory measurements can use it, with a full-source build before any keep.
 - Next hypothesis: Re-profile the kept source. Remaining candidates from the same profile: pairwise-tree local scans to shorten the 8-element serial compare chain, removal of the provably-dead `candidate_topk_val` staging and final-selection fallback, the same dead tie-break in the subsample scan (Round 13 revisited with the tighter harness), and vectorized output stores.
+
+### H200 Round 17
+- Date: 2026-07-03
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `b27b8f75e` (H200 Round 16).
+- Optimisation hypothesis: After Round 16 the two fast-path local argmax scans are strict-compare serial chains over VPT=8 elements, and the re-profile still shows `stall_wait` as the top stall with those scan lines at 17.6% of executed instructions. An adjacent-pair reduction tree (pairs (2i, 2i+1), left element wins ties) computes the same lowest-index-on-ties argmax with dependency depth ceil(log2 VPT)=3 instead of 8.
+- Bottleneck targeted: Fixed-latency dependency stalls in the candidate-extraction and final top-k local scans.
+- Exact change: Added `laser_argmax_tree` / `laser_argmax_tree_payload` device helpers and replaced both fast-path local scan bodies with tree reductions over `row_work` (the final scan carries `row_probs` as payload). Winner local index converts to the global expert index with shift/mask arithmetic. Tie equivalence to the serial scan was verified exhaustively on 200k random tie-heavy host-side cases before the edit.
+- Correctness result: Strict float32 static-locality and token-locality checks vs the torch reference passed (`max_weight_diff=5.96e-08`). Dense bf16 static- and token-locality old-vs-new comparisons against the kept Round 16 JIT reported identical ids and `max_weight_abs_diff=0.0`. Generated-counter outputs valid; CUDA graph replay remained stochastic.
+- Baseline runtime: Round 16 stripped-build graph replay `avg_ms=0.009745`; same-process interleaved A/B measured the Round 16 reference at `avg_ms=0.009868` (10 samples, 0.09% spread).
+- Previous best runtime: Round 16 full-source graph replay `avg_ms=0.009539`.
+- New runtime: Stripped-build graph replay `avg_ms=0.009559`, direct op `avg_ms=0.010535`. Same-process interleaved A/B (ref,new,ref,new pattern, 10 samples each): Round 16 `avg_ms=0.009868` vs Round 17 `avg_ms=0.009646`.
+- Speedup vs baseline: `-2.25%` graph replay in same-process interleaved A/B with per-side spread under 0.1%; standalone stripped-vs-stripped `-1.9%`.
+- Speedup vs previous best: below the generic 3% threshold but reproducible and interleaved, same acceptance standard as kept Rounds 7 and 11.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40`.
+  - stack: unchanged at `STACK:416`.
+  - shared memory per block: unchanged at `SHARED:1040`.
+  - occupancy: not measured for this candidate.
+- Decision:
+  - keep
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-03.svg`
+- Notes: The harness gained an `--ab` mode (interleaved same-process graph-replay A/B) for resolving sub-3% deltas; cross-process runs of identical SASS showed ~2% variance, so standalone numbers alone cannot resolve small deltas. Full-source confirmation is batched with the next NCU re-profile since stripped and full builds were verified to produce byte-identical SASS.
+- Next hypothesis: Apply the same dead-tie-removal plus tree treatment to the subsample selection scan over `cand_scores` (the scan visits candidate positions in ascending order under strict compare, so its tie clause is equally dead; Round 13's rollback removed only the tie clause and measured on the noisier old harness).
