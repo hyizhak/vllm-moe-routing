@@ -1358,3 +1358,25 @@ Fresh log started on 2026-05-28.
 - Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-04.svg`
 - Notes: Reverted to Round 22. The bitonic approach is algorithmically correct and elegant but regresses 17% on this target for two compounding reasons: (1) the full 64-element sort plus the all-lane gather does roughly 2x the total warp-shuffle work of the 12-round selection-sort (the sort's 64-bit key shuffles are 2 hardware shuffles each), and (2) the `skey[VPT]` uint64 working set does not fit under the launch-bound register cap and spills to the stack (+112 B). This is decisive because it combines with the Round 24 result: Round 24 showed removing a shuffle was neutral, and Round 25 shows adding shuffles is strongly negative, so the kernel's limit on this target is warp-shuffle throughput / register capacity, NOT the extraction's serial dependency depth. A partial bitonic (top-k selection network) would still hold a comparable working set and shuffle volume, so it is unlikely to overcome the register cap; the selection-sort remains the best extraction structure here. Output: `experiments/kernel_optimization/notes/h200_round25_bitonic.json`, host sim in the session scratchpad.
 - Next hypothesis: Not another extraction-structure change. If revisited, either raise the register budget (relax `__launch_bounds__` only if occupancy is truly grid-limited, though Round 15 showed the launch-bound hint hurt) or expand scope beyond the single kernel (batch/fuse routing to raise the 256-CTA grid). Best deferred until NCU counters are re-enabled to confirm the shuffle-throughput hypothesis directly.
+
+### H200 Round 26 (bitonic + relaxed register cap)
+- Date: 2026-07-04
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `41a344f70` (H200 Round 22).
+- Direction: Test whether the Round 25 bitonic regression was caused by the register spill (STACK 272->384 under the REG:40 launch-bound cap) rather than the extra shuffle work. Re-applied the Round 25 bitonic path and additionally relaxed the warp kernel's `__launch_bounds__` min-blocks hint from 12 to 6 (raising the register cap to ~80) ONLY for the bitonic-eligible instantiation (`COMM_ONLY && EPSILON_HIGH_IS_ONE && pow2(NUM_EXPERTS) && VPT*sizeof(InputType)==BYTES_PER_LDG`). The target is grid-limited (~1.9 blocks/SM on a 256-CTA launch), so the higher register budget costs no achieved occupancy.
+- Exact change: `__launch_bounds__(WARPS_PER_CTA*WARP_SIZE_PARAM, <bitonic? 6 : 12>)` plus the Round 25 bitonic sort/gather in the extraction.
+- Correctness result: Dense bf16 old-vs-new vs Round 22 reported `ids_equal=true`, `max_weight_abs_diff=0.0` for both static and token locality; generated-counter outputs valid.
+- Baseline runtime: Round 22 source, same-session A/B reference graph replay `avg_ms=0.009007`.
+- Previous best runtime: Round 22.
+- New runtime: module `laser_routing_eval_39b35afb33a7`: standalone graph replay `avg_ms=0.010101`, direct op `avg_ms=0.011165`. Interleaved A/B (10 samples/side): ref (Round 22) `avg_ms=0.009007` vs new `avg_ms=0.010108`, `new_over_ref=1.1223`.
+- Speedup vs baseline: `+12.2%` (slower) graph replay in interleaved A/B.
+- Speedup vs previous best: `+12.2%` (slower). (Improved from Round 25's `+17.0%`, i.e. relaxing the cap recovered ~5 pp.)
+- Resource changes:
+  - registers per thread: increased from `REG:40` to `REG:70` (relaxed cap).
+  - stack: decreased from Round 25's `STACK:384` back to `STACK:272` — the spill is ELIMINATED, skey[] is now register-resident.
+  - shared memory per block: unchanged at `SHARED:1040`; `LOCAL:0`.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-04.svg`
+- Notes: Reverted to Round 22. This isolates the two components of the Round 25 regression cleanly: the register spill accounted for ~5 pp (`+17.0% -> +12.2%` once eliminated), but the residual `+12.2%` with no spill and no occupancy loss is the ~2x warp-shuffle work of the full 64-element sort plus the all-lane gather. Conclusion: the LASER comm-only fast path is warp-shuffle-throughput bound on this H200 target, so any extraction restructure that increases total shuffle volume loses even when register-resident. The selection-sort remains the best extraction structure; the bitonic direction is closed for this target. Output: `experiments/kernel_optimization/notes/h200_round26_bitonic_relaxed.json`.
+- Next hypothesis: Stop extraction restructuring. The only remaining single-kernel lever that could reduce shuffle volume is fewer cross-lane reductions (e.g. a wider VPT / fewer lanes per row so more work is intra-lane register argmax and fewer butterfly steps) — but Round 4 already showed changing the row geometry regressed. Realistic further gains need NCU (blocked this session) to confirm the shuffle-bound hypothesis and to guide a geometry or scope change, or a surrounding-path (batching/fusion) change to raise the 256-CTA grid.
