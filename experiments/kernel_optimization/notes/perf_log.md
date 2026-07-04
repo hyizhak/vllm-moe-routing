@@ -1380,3 +1380,25 @@ Fresh log started on 2026-05-28.
 - Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-04.svg`
 - Notes: Reverted to Round 22. This isolates the two components of the Round 25 regression cleanly: the register spill accounted for ~5 pp (`+17.0% -> +12.2%` once eliminated), but the residual `+12.2%` with no spill and no occupancy loss is the ~2x warp-shuffle work of the full 64-element sort plus the all-lane gather. Conclusion: the LASER comm-only fast path is warp-shuffle-throughput bound on this H200 target, so any extraction restructure that increases total shuffle volume loses even when register-resident. The selection-sort remains the best extraction structure; the bitonic direction is closed for this target. Output: `experiments/kernel_optimization/notes/h200_round26_bitonic_relaxed.json`.
 - Next hypothesis: Stop extraction restructuring. The only remaining single-kernel lever that could reduce shuffle volume is fewer cross-lane reductions (e.g. a wider VPT / fewer lanes per row so more work is intra-lane register argmax and fewer butterfly steps) — but Round 4 already showed changing the row geometry regressed. Realistic further gains need NCU (blocked this session) to confirm the shuffle-bound hypothesis and to guide a geometry or scope change, or a surrounding-path (batching/fusion) change to raise the 256-CTA grid.
+
+### H200 Round 27 (wider VPT / fewer lanes per row)
+- Date: 2026-07-04
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `41a344f70` (H200 Round 22).
+- Direction: Reduce cross-lane shuffle volume by widening VPT so each row uses fewer lanes and the butterfly reductions have fewer steps. For 64 experts, VPT 8->16 gives THREADS_PER_ROW 8->4 (butterfly 3 steps -> 2). Paired with WARPS_PER_TB 4->2 to keep ROWS_PER_CTA=16 and the 256-CTA grid constant, isolating the shuffle-reduction effect from the small-grid limit.
+- Exact change: Added a `FORCE_VPT` template parameter to `laserRoutingLauncherHelper` (0 = auto) that overrides the auto-derived VPT and re-derives THREADS_PER_ROW / ROWS_PER_WARP; added a `LAUNCH_LASER_V(..., FVPT)` macro with `LAUNCH_LASER` defaulting FVPT=0; switched the 64-expert launch to `LAUNCH_LASER_V(64, 2, 16B, 16)`. VPT=16 gives LDG_PER_THREAD=2 (strided layout), so this stays on the selection-sort path (kUseBitonic=false).
+- Correctness result: Dense bf16 old-vs-new vs Round 22 reported `ids_equal=true` for both static and token locality, with `max_weight_abs_diff=8.94e-08` (not 0 because the smaller lane count changes the softmax sum-reduction order; the selection/ids are identical and weights are within float tolerance). Generated-counter outputs valid.
+- Baseline runtime: Round 22 source, same-session A/B reference graph replay `avg_ms=0.009037`.
+- Previous best runtime: Round 22.
+- New runtime: module `laser_routing_eval_be2e7f9da378`: standalone graph replay `avg_ms=0.026318`, direct op `avg_ms=0.027604`. Interleaved A/B: ref (Round 22) `avg_ms=0.009037` vs new `avg_ms=0.026318`, `new_over_ref=2.912`.
+- Speedup vs baseline: `+191%` (nearly 3x slower) graph replay.
+- Speedup vs previous best: `+191%`.
+- Resource changes:
+  - registers per thread: increased from `REG:40` to `REG:69`.
+  - stack: increased from `STACK:272` to `STACK:528` (+256 bytes — massive spill).
+  - shared memory per block: unchanged at `SHARED:1040`; `LOCAL:0`.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-04.svg`
+- Notes: Reverted to Round 22. Wider VPT does cut butterfly steps (3->2) but it doubles every per-thread working set (`row_probs[VPT]`, `row_work[VPT]`, `candidate_idx[VPT]`, `cand_scores[VPT]`) AND doubles the `laser_argmax_tree<VPT>` temporaries (`v[VPT]`, `p[VPT]`, and `q[VPT]` for the payload tree), which are materialised max_candidates+top_k times. That register demand blows past the file and spills 528 B/thread, and the spill traffic dominates by ~3x, swamping any shuffle saving. Combined with Round 4 (narrower VPT=4 regressed +11% from wider reductions), both VPT directions now fail: VPT=8 is a robust local optimum. The extraction's serial argmax working-set size, not just its shuffle count, is what caps this. The FORCE_VPT plumbing was reverted with the rest.
+- Conclusion for the session: The comm-only fast path is warp-shuffle-throughput bound (Rounds 25/26) but cannot be helped by reducing shuffles via wider VPT because the register/spill cost grows faster (Round 27). Single-kernel structure and geometry are exhausted for this DeepSeek m7 H200 target. Round 22 (`-6.80%`, committed `41a344f70`) stands as the session's win. Further gains require NCU (blocked: `ERR_NVGPUCTRPERM`) to re-confirm the bottleneck, or a scope change beyond the single kernel (batch/fuse routing to raise the 256-CTA grid).
