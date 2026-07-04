@@ -1256,3 +1256,33 @@ Fresh log started on 2026-05-28.
   - LASER entrypoint graph replay: unchanged at `~0.014033 ms` (captured graphs contain no Python launch path, and the installed binary still has the old kernel: direct installed op `0.013194 ms` vs today's JIT kernel `0.009626 ms`).
   - fused top-k graph replay: `0.003790 ms`.
 - Consequence: to land the kernel rounds in serving, `vllm/_moe_C.abi3.so` must be rebuilt from the current `csrc`. Expected effect on the captured serving path: LASER entrypoint graph replay `~0.01403 -> ~0.0104 ms`, shrinking the LASER-vs-fused captured gap from `~10.2 us` to `~6.6 us` per MoE layer.
+
+## H200 Session Baseline (new driver, 2026-07-04)
+- Date: 2026-07-04
+- Hardware: same `NVIDIA H200` (cc 9.0), driver upgraded from `575.57.08` to `610.43.02`, torch `2.9.0+cu128` (CUDA runtime 12.8) in the CUDA 12.9 container.
+- Re-established the firm kernel baseline on the current kept source (Rounds 16/17/19/20, HEAD `95fb51afa`, module `laser_routing_eval_434333967653`) with `bench_h200_comm_only.py` (generated device-counter noise, five 500-iteration samples): graph replay `avg_ms=0.009574`, direct op `avg_ms=0.010654`, sample spread <0.05%. Correctness harness passed (ids in range, unique per row, finite weights; graph replay stochastic; counter advances 4096/launch).
+- This is consistent with the post-merge baseline (`0.009626`/`0.010533`) within cross-session noise, so the driver upgrade did not shift the target. Output: `experiments/kernel_optimization/notes/h200_baseline_2026-07-04.json`.
+
+### H200 Round 22
+- Date: 2026-07-04
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `95fb51afa` (kernel = H200 Rounds 16/17/19/20).
+- Optimisation hypothesis: The fast-path subsample selection scan is the largest remaining profiled region (~20% of stall samples in the Round 20/21 NCU). `cand_scores[kMaxCandidatesSupported]` is forced into local memory (stack) because the selection clears the chosen entry with a runtime-indexed write `cand_scores[best_pos] = kNegInf` (the Round 18 note identified this exact cause). Replacing that clear with a register `selected_mask` bitmask — skipping already-selected ranks in the scan — leaves `cand_scores` accessed only by compile-time indices, so ptxas can promote it to registers and remove the repeated local-memory loads that dominate the scan's stall_wait samples.
+- Bottleneck targeted: Local-memory (stack) latency / `stall_wait` in the comm-only epsilon-one fast-path subsample selection scan.
+- Exact change: In the fast-path subsample branch, added `uint32_t selected_mask = 0u`; removed the `if (c_idx >= max_candidates) break;` early exit in the inner scan (the fill already writes `kNegInf` to tail slots `>= max_candidates`, so the fixed-width scan over `kMaxCandidatesSupported` is equivalent); read each candidate as `float val = avail ? cand_scores[c_idx] : kNegInf` with `avail = ((selected_mask >> c_idx) & 1u) == 0u`; and replaced `cand_scores[best_pos] = kNegInf` with `selected_mask |= (1u << best_pos)`. Selection is bit-identical: in both versions a selected candidate contributes `kNegInf` to later scans. `candidate_idx` and both noise paths (generated device-counter, compact tensor, full tensor) are unchanged. The generic (non-warp) path at line 843+ is untouched.
+- Correctness result: Strict float32 vs torch reference passed for BOTH static-locality and token-locality (`weights_match=true, ids_match=true, counts_match=true`). Dense bf16 old-vs-new vs the Round 20 kernel (module `434333967653`) reported `ids_equal=true`, `max_weight_abs_diff=0.0` for both static and token locality. Generated-counter outputs valid (ids in range, unique per row, finite weights); CUDA graph replay stochastic (`replay_ids_change_0_1/1_2=true`, counter advances 4096/launch).
+- Baseline runtime: Round 20 source on the 2026-07-04 session harness: graph replay `avg_ms=0.009574`, direct op `avg_ms=0.010654`.
+- Previous best runtime: Round 20 graph replay `avg_ms=0.009574` (this-session remeasurement; the 2026-07-03 session-confirmation value was `0.009614`).
+- New runtime: Edited module `laser_routing_eval_c520dcea10ae`: standalone graph replay `avg_ms=0.008923`, direct op `avg_ms=0.010012`. Interleaved same-process A/B (10 samples/side, per-side spread <0.1%): ref `avg_ms=0.009577` vs new `avg_ms=0.008925`, `new_over_ref=0.9320`.
+- Speedup vs baseline: `-6.80%` graph replay in interleaved A/B; `-6.8%` standalone graph replay; `-6.0%` direct op.
+- Speedup vs previous best: `-6.80%` vs Round 20.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40`.
+  - stack: decreased from `STACK:336` to `STACK:272` (−64 bytes = the eliminated `cand_scores[16]` float array; `LOCAL:0`).
+  - shared memory per block: unchanged at `SHARED:1040`.
+- Decision:
+  - keep
+- Commit: This commit.
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-04.svg`
+- Notes: Largest single-round graph-replay win since Round 16. It realises the Round 21 "register-resident candidate state" hypothesis for `cand_scores` via a selected-rank bitmask, and specifically avoids the Round 18 trap: there the argmax-tree helper took a `const float*` and re-materialised `cand_scores` in local memory; here the scan keeps compile-time indexing so the array is register-promoted (confirmed by the −64 B stack drop). Output: `experiments/kernel_optimization/notes/h200_round22.json`.
+- Next hypothesis: `candidate_idx[kMaxCandidatesSupported]` is still local memory (runtime-indexed write in the extraction loop; `candidate_idx[best_pos]` read in selection). Since kept candidates form a prefix `[0, candidate_count)`, the generated-fill `candidate_idx[c_idx] >= 0` validity test can become `c_idx < candidate_count`, dropping candidate_idx reads from the hot generated fill; then a rank->local-expert register map (mirroring `row_work`) could remove `candidate_idx` entirely.
