@@ -1402,3 +1402,24 @@ Fresh log started on 2026-05-28.
 - Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-04.svg`
 - Notes: Reverted to Round 22. Wider VPT does cut butterfly steps (3->2) but it doubles every per-thread working set (`row_probs[VPT]`, `row_work[VPT]`, `candidate_idx[VPT]`, `cand_scores[VPT]`) AND doubles the `laser_argmax_tree<VPT>` temporaries (`v[VPT]`, `p[VPT]`, and `q[VPT]` for the payload tree), which are materialised max_candidates+top_k times. That register demand blows past the file and spills 528 B/thread, and the spill traffic dominates by ~3x, swamping any shuffle saving. Combined with Round 4 (narrower VPT=4 regressed +11% from wider reductions), both VPT directions now fail: VPT=8 is a robust local optimum. The extraction's serial argmax working-set size, not just its shuffle count, is what caps this. The FORCE_VPT plumbing was reverted with the rest.
 - Conclusion for the session: The comm-only fast path is warp-shuffle-throughput bound (Rounds 25/26) but cannot be helped by reducing shuffles via wider VPT because the register/spill cost grows faster (Round 27). Single-kernel structure and geometry are exhausted for this DeepSeek m7 H200 target. Round 22 (`-6.80%`, committed `41a344f70`) stands as the session's win. Further gains require NCU (blocked: `ERR_NVGPUCTRPERM`) to re-confirm the bottleneck, or a scope change beyond the single kernel (batch/fuse routing to raise the 256-CTA grid).
+
+### H200 Round 28 (relax register cap for grid-limited occupancy)
+- Date: 2026-07-04
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `41a344f70` (H200 Round 22).
+- Direction: Occupancy angle. The target runs grid-limited: 256 CTAs on 132 SMs is ~2 blocks/SM (~7.7 warps/SM, 11% occupancy), far below the `__launch_bounds__(128, 12)` cap of 12 blocks/SM. Warps/SM is fixed by `total_rows/rows_per_warp/SMs` and cannot grow without narrower VPT (Round 4 regressed), but the 12-block register cap (forcing REG:40) is wasted headroom. Relaxing it to 4 blocks/SM (~REG:128) is free occupancy-wise and might let ptxas cut the Round 22 selection-sort's `STACK:272` spill.
+- Exact change: `__launch_bounds__(WARPS_PER_CTA*WARP_SIZE_PARAM, <target? 4 : 12>)`, target = `COMM_ONLY && EPSILON_HIGH_IS_ONE && pow2(NUM_EXPERTS) && VPT*sizeof(InputType)==BYTES_PER_LDG`.
+- Correctness result: Dense bf16 old-vs-new vs Round 22 `ids_equal=true`, `max_weight_abs_diff=0.0` (same code, only the register budget changed); generated-counter outputs valid.
+- Baseline runtime: Round 22 source, same-session A/B reference.
+- New runtime: module `laser_routing_eval_b7f7e26806b2`. Interleaved A/B graph replay `new_over_ref=0.9969`.
+- Speedup vs baseline: `-0.31%` (within noise; no meaningful change).
+- Speedup vs previous best: neutral.
+- Resource changes:
+  - registers per thread: `REG:40 -> REG:48` — ptxas took only 8 more registers, nowhere near the ~128 the relaxed cap allowed, i.e. it did not WANT more registers.
+  - stack: `STACK:272 -> STACK:272` (UNCHANGED). The 272 B is not spill; it is irreducible local memory (the `candidate_idx[16]` array has data-dependent indexing `candidate_idx[best_pos]`, which forces local memory regardless of register budget).
+  - shared memory per block: unchanged at `SHARED:1040`; `LOCAL:0`.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-04.svg`
+- Notes: Reverted to Round 22. This closes the single-kernel occupancy direction: the kernel is not register/spill-limited (relaxing the cap is neutral and ptxas doesn't use the headroom), its `STACK:272` is irreducible runtime-indexed arrays, and its warps/SM is capped by the small 4096-row workload divided by rows/warp — which can only rise with narrower VPT (more shuffles, Round 4 regressed). There is no free single-kernel occupancy lever. A real occupancy/batching win requires MORE rows per launch, i.e. a call-site change that batches routing across MoE layers or fuses routing into the dispatch/expert path (in `vllm/model_executor/layers/fused_moe/`, outside this kernel file), or a workload with more tokens than the 4096-row decode shape.
+- Session-final decision: Stop single-kernel optimization for this target. Across Rounds 22-28 (1 kept, 6 rolled back) the DeepSeek-m7 H200 comm-only fast path is confirmed to be a robust local optimum at Round 22. The kernel is jointly shuffle-throughput-sensitive, grid/occupancy-limited by the small workload, and carries irreducible local-memory candidate state; every structural, geometric, and occupancy lever tried either regresses or is neutral. Productive next work is out-of-kernel (call-site batching/fusion) or blocked on NCU counter access.
