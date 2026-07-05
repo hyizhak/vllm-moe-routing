@@ -1,0 +1,57 @@
+# General Evaluation Settings
+evaluation:
+  model: vllm
+  tasks:
+    - gsm8k
+    - arc_easy
+    - arc_challenge
+  batch_size: auto
+  limit: null
+  num_fewshot: 0
+  system_prompt: |
+    You are a highly knowledgeable assistant. When answering multiple-choice questions,
+    only output the final answer as a single capital letter (A, B, C, or D).
+    For math word problems, output only the final numeric answer.
+  task_system_prompts:
+    gsm8k: |
+      You are a helpful assistant. Solve the following problem step-by-step and you must provide the final answer in the end.
+      Reminder: only include the final numeric answer on the last line
+    arc_easy: |
+      You are a highly knowledgeable assistant. Please choose the best answer to the following question.
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+    arc_challenge: |
+      You are a highly knowledgeable assistant. Please choose the best answer to the following question.
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+  output_path: ./deepseek-laser-12-9-results-gpu0
+
+vllm_server:
+  port: 8000
+  client_host: 127.0.0.1
+  log_file: /tmp/deepseek_laser_12_9_gpu0_vllm.log
+  env:
+    CUDA_VISIBLE_DEVICES: "0"
+
+vllm_args:
+  pretrained: deepseek-ai/deepseek-moe-16b-chat
+  tensor_parallel_size: 1
+  data_parallel_size: 1
+  data_parallel_size_local: 1
+  enable_expert_parallel: false
+  dtype: auto
+  gpu_memory_utilization: 0.9
+  trust_remote_code: true
+  max_model_len: 4096
+  enforce_eager: true
+  additional_config:
+    laser_configs:
+      early:
+        epsilon_high: 1
+        t_fix: 0.4
+      middle:
+        epsilon_high: 1
+        t_fix: 0.4
+      final:
+        epsilon_high: 1
+        t_fix: 0.4
+      max_candidates: 12
+      m_choices: 9

@@ -27,6 +27,7 @@ def laser_routing_reference(
     load_scale_factor: float,
     locality_penalty_scale: float,
     is_random_mode: bool,
+    t_fix_use_topk_ref: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     probs = F.softmax(gating_output.float(), dim=-1)
 
@@ -34,7 +35,10 @@ def laser_routing_reference(
     topk_mass = base_weights.sum(dim=-1)
     needs_laser = topk_mass < epsilon_high
 
-    threshold = base_weights[:, :1] * t_fix
+    if t_fix_use_topk_ref:
+        threshold = base_weights[:, top_k - 1 : top_k] * t_fix
+    else:
+        threshold = base_weights[:, :1] * t_fix
     mask_t = probs >= threshold
     mask_t.scatter_(1, base_indices, True)
 
@@ -92,12 +96,18 @@ def laser_routing_reference(
 @pytest.mark.parametrize("top_k", [2, 4])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("is_random_mode", [False, True])
+# max_cost_tier=2 exercises hierarchical (non-binary) comm-cost tiers.
+@pytest.mark.parametrize("max_cost_tier", [1, 2])
+# t_fix anchor: s(1) (legacy) vs s(k).
+@pytest.mark.parametrize("t_fix_use_topk_ref", [False, True])
 def test_laser_routing_matches_reference(
     num_tokens: int,
     num_experts: int,
     top_k: int,
     dtype: torch.dtype,
     is_random_mode: bool,
+    max_cost_tier: int,
+    t_fix_use_topk_ref: bool,
 ):
     current_platform.seed_everything(0)
 
@@ -113,7 +123,7 @@ def test_laser_routing_matches_reference(
     )
     loads = torch.rand((num_experts,), device=device, dtype=torch.float32)
     locality_costs = torch.randint(
-        0, 2, (num_experts,), device=device, dtype=torch.int32
+        0, max_cost_tier + 1, (num_experts,), device=device, dtype=torch.int32
     ).to(dtype=torch.float32)
     select_noise = torch.rand_like(gating_output)
     subsample_noise = torch.rand_like(gating_output)
@@ -133,6 +143,7 @@ def test_laser_routing_matches_reference(
         load_scale_factor=load_scale_factor,
         locality_penalty_scale=locality_penalty_scale,
         is_random_mode=is_random_mode,
+        t_fix_use_topk_ref=t_fix_use_topk_ref,
     )
 
     topk_weights = torch.empty(
@@ -158,9 +169,102 @@ def test_laser_routing_matches_reference(
         load_scale_factor=load_scale_factor,
         locality_penalty_scale=locality_penalty_scale,
         is_random_mode=is_random_mode,
+        t_fix_use_topk_ref=t_fix_use_topk_ref,
     )
 
     weight_atol = 5e-4 if dtype == torch.float32 else 3e-3
     torch.testing.assert_close(topk_weights, ref_weights, atol=weight_atol, rtol=0)
     torch.testing.assert_close(topk_ids, ref_ids, atol=0, rtol=0)
     torch.testing.assert_close(counts, ref_counts, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not torch.cuda.is_available(),
+    reason="This test requires a CUDA platform with an available GPU.",
+)
+@pytest.mark.parametrize("num_experts", [64, 96])
+@pytest.mark.parametrize("epsilon_high", [1.0, 0.6])
+@pytest.mark.parametrize("load_scale_factor", [0.0, 1.25])
+def test_laser_routing_hierarchical_token_tiers(
+    num_experts: int,
+    epsilon_high: float,
+    load_scale_factor: float,
+):
+    """Hierarchical token-locality tiers in the CUDA op.
+
+    (a) rank_node_ids=None must match the all-one-node + (0,1,1) tiers
+    call bitwise (legacy binary compatibility), and (b) with all tokens
+    owned by rank 0 and a 2-node topology, token mode must equal the
+    per-expert-costs mode fed the host-computed tier vector."""
+    current_platform.seed_everything(0)
+    device = "cuda"
+    num_tokens, top_k, ep_size = 33, 6, 4
+    per_rank = num_experts // ep_size
+
+    gating_output = torch.randn(num_tokens, num_experts, device=device)
+    select_noise = torch.rand_like(gating_output)
+    subsample_noise = torch.rand_like(gating_output)
+    loads = torch.rand(num_experts, device=device)
+    dummy_costs = torch.zeros(num_experts, device=device)
+    expert_ranks = (
+        torch.arange(num_experts, device=device, dtype=torch.int32) // per_rank
+    )
+    token_ranks = torch.zeros(num_tokens, device=device, dtype=torch.int32)
+
+    def run(locality_costs, use_token, rank_node_ids, tiers):
+        weights = torch.empty(
+            (num_tokens, top_k), device=device, dtype=torch.float32
+        )
+        ids = torch.empty(
+            (num_tokens, top_k), device=device, dtype=torch.int32
+        )
+        counts = torch.zeros(num_experts, device=device, dtype=torch.float32)
+        ops.laser_routing(
+            topk_weights=weights,
+            topk_ids=ids,
+            counts=counts,
+            gating_output=gating_output,
+            loads=loads,
+            locality_costs=locality_costs,
+            select_noise=select_noise,
+            subsample_noise=subsample_noise,
+            top_k=top_k,
+            max_candidates=12,
+            m_choices=8,
+            epsilon_high=epsilon_high,
+            t_fix=0.3,
+            load_scale_factor=load_scale_factor,
+            locality_penalty_scale=8.0,
+            is_random_mode=False,
+            expert_locality_ranks=expert_ranks,
+            token_owner_ranks=token_ranks,
+            use_token_locality=use_token,
+            rank_node_ids=rank_node_ids,
+            token_tier_local=tiers[0],
+            token_tier_intra=tiers[1],
+            token_tier_inter=tiers[2],
+        )
+        return weights, ids, counts
+
+    # (a) legacy binary == all-one-node with (0, 1, 1)
+    legacy = run(dummy_costs, True, None, (0.0, 1.0, 1.0))
+    one_node = torch.zeros(ep_size, device=device, dtype=torch.int32)
+    binary_tiers = run(dummy_costs, True, one_node, (0.0, 1.0, 1.0))
+    for a, b in zip(legacy, binary_tiers):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+    # (b) 2-node hierarchy == per-expert costs computed on the host
+    node_ids = torch.tensor([0, 0, 1, 1], device=device, dtype=torch.int32)
+    hier = run(dummy_costs, True, node_ids, (0.0, 1.0, 2.0))
+    expected_costs = torch.where(
+        expert_ranks == 0,
+        torch.zeros((), device=device),
+        torch.where(
+            node_ids[expert_ranks.long()] == 0,
+            torch.ones((), device=device),
+            torch.full((), 2.0, device=device),
+        ),
+    ).float()
+    per_expert = run(expected_costs, False, None, (0.0, 1.0, 1.0))
+    for a, b in zip(hier, per_expert):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)

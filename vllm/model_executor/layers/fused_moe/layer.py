@@ -36,12 +36,22 @@ from vllm.model_executor.layers.fused_moe.config import (
     RoutingMethodType,
     LaserConfig,
     LaserMode,
+    LASER_COMM_TIER_SEPARATION,
+    load_comm_cost_profile,
+    normalize_comm_cost_tiers,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe import zero_experts_compute_triton
 from vllm.model_executor.layers.fused_moe.modular_kernel import (
     FusedMoEPermuteExpertsUnpermute,
     FusedMoEPrepareAndFinalize,
 )
+from vllm.model_executor.layers.fused_moe.phase_timer import (
+    get_moe_phase_timer,
+)
+
+# Shared no-op context for the timing-disabled hot path (stateless, safe to
+# reuse across call sites).
+_MOE_NULL_CTX = nullcontext()
 from vllm.model_executor.layers.fused_moe.rocm_aiter_fused_moe import (
     init_aiter_topK_meta_data,
 )
@@ -1949,11 +1959,27 @@ class FusedMoE(CustomOp):
             else nullcontext()
         )
 
+        # Phase timing for the naive (non-modular, e.g. AgRs) dispatch/
+        # combine path; the modular-kernel path brackets its own phases.
+        # Here "compute" includes routing (quant_method.apply does both).
+        timer = get_moe_phase_timer() if do_naive_dispatch_combine else None
+
         with sp_ctx:
             if do_naive_dispatch_combine:
-                hidden_states_combined, router_logits = get_ep_group().dispatch(
-                    hidden_states, router_logits, self.is_sequence_parallel
-                )
+                with (
+                    timer.time(
+                        "dispatch", self.layer_name, hidden_states.shape[0]
+                    )
+                    if timer is not None
+                    else _MOE_NULL_CTX
+                ):
+                    hidden_states_combined, router_logits = (
+                        get_ep_group().dispatch(
+                            hidden_states,
+                            router_logits,
+                            self.is_sequence_parallel,
+                        )
+                    )
             # Run shared experts before matrix multiply.
             # because matrix multiply maybe modify the hidden_states.
             if has_separate_shared_experts and not use_shared_experts_stream:
@@ -1974,32 +2000,37 @@ class FusedMoE(CustomOp):
                 )
 
             # Matrix multiply.
-            final_hidden_states = self.quant_method.apply(
-                layer=self,
-                x=hidden_states_combined
-                if do_naive_dispatch_combine
-                else hidden_states,
-                router_logits=router_logits,
-                top_k=self.top_k,
-                renormalize=self.renormalize,
-                use_grouped_topk=self.use_grouped_topk,
-                global_num_experts=self.global_num_experts,
-                expert_map=self.expert_map
-                if not self.rocm_aiter_fmoe_enabled
-                else self.expert_mask,
-                topk_group=self.topk_group,
-                num_expert_group=self.num_expert_group,
-                custom_routing_function=self.custom_routing_function,
-                scoring_func=self.scoring_func,
-                routed_scaling_factor=self.routed_scaling_factor,
-                e_score_correction_bias=self.e_score_correction_bias,
-                activation=self.activation,
-                apply_router_weight_on_input=self.apply_router_weight_on_input,
-                enable_eplb=self.enable_eplb,
-                expert_load_view=self.expert_load_view,
-                logical_to_physical_map=self.logical_to_physical_map,
-                logical_replica_count=self.logical_replica_count,
-            )
+            with (
+                timer.time("compute", self.layer_name, hidden_states.shape[0])
+                if timer is not None
+                else _MOE_NULL_CTX
+            ):
+                final_hidden_states = self.quant_method.apply(
+                    layer=self,
+                    x=hidden_states_combined
+                    if do_naive_dispatch_combine
+                    else hidden_states,
+                    router_logits=router_logits,
+                    top_k=self.top_k,
+                    renormalize=self.renormalize,
+                    use_grouped_topk=self.use_grouped_topk,
+                    global_num_experts=self.global_num_experts,
+                    expert_map=self.expert_map
+                    if not self.rocm_aiter_fmoe_enabled
+                    else self.expert_mask,
+                    topk_group=self.topk_group,
+                    num_expert_group=self.num_expert_group,
+                    custom_routing_function=self.custom_routing_function,
+                    scoring_func=self.scoring_func,
+                    routed_scaling_factor=self.routed_scaling_factor,
+                    e_score_correction_bias=self.e_score_correction_bias,
+                    activation=self.activation,
+                    apply_router_weight_on_input=self.apply_router_weight_on_input,
+                    enable_eplb=self.enable_eplb,
+                    expert_load_view=self.expert_load_view,
+                    logical_to_physical_map=self.logical_to_physical_map,
+                    logical_replica_count=self.logical_replica_count,
+                )
 
             if has_separate_shared_experts:
                 assert self.shared_experts is not None
@@ -2026,7 +2057,16 @@ class FusedMoE(CustomOp):
 
             def combine_output(states: torch.Tensor) -> torch.Tensor:
                 if do_naive_dispatch_combine:
-                    states = get_ep_group().combine(states, self.is_sequence_parallel)
+                    with (
+                        timer.time(
+                            "combine", self.layer_name, hidden_states.shape[0]
+                        )
+                        if timer is not None
+                        else _MOE_NULL_CTX
+                    ):
+                        states = get_ep_group().combine(
+                            states, self.is_sequence_parallel
+                        )
 
                 if self.pcp_size > 1:
                     states = get_pcp_group().reduce_scatter(
@@ -2147,6 +2187,15 @@ class LaserRoutingMixin:
     _laser_out_pair = None
     # False only while working_loads is known to be all zeros.
     _laser_working_loads_dirty = True
+    # Hierarchical comm-cost state; None means binary local/remote costs.
+    _laser_comm_tiers = None
+    _laser_rank_node_ids_cache = None
+    # Token-locality tier state passed to the CUDA op: node ids indexed by
+    # DP-collapsed rank (None => legacy binary cost) + (local, intra, inter).
+    _laser_token_rank_node_ids = None
+    _laser_token_tiers = (0.0, 1.0, 1.0)
+    # t_fix anchor: False => t_fix * s(1) (legacy), True => t_fix * s(k).
+    _laser_t_fix_use_topk = False
 
     def _setup_laser_routing(self, laser_config: LaserConfig | None, kwargs: dict):
         """
@@ -2293,6 +2342,79 @@ class LaserRoutingMixin:
         parallel_config = getattr(moe_config, "moe_parallel_config", None)
         return bool(getattr(parallel_config, "use_all2all_kernels", False))
 
+    def _laser_resolve_comm_tiers(self):
+        """Ordinal cost tiers from the config (inline > profile file), or
+        None for the original binary local/remote cost."""
+        cfg = self.laser_config
+        tiers = getattr(cfg, "comm_cost_tiers", None)
+        if tiers is not None:
+            return normalize_comm_cost_tiers(tiers, "laser_configs")
+        profile_path = getattr(cfg, "comm_cost_profile", None)
+        if profile_path:
+            return load_comm_cost_profile(profile_path)
+        return None
+
+    def _laser_lookup_rank_node_ids(self) -> list[int]:
+        """EP rank -> node id, computed once via gloo collectives (mirrors
+        parallel_state._node_count). All EP ranks reach this from
+        _refresh_laser_locality_state symmetrically. Falls back to a single
+        node when the distributed group is unavailable (unit tests)."""
+        if self._laser_rank_node_ids_cache is not None:
+            return self._laser_rank_node_ids_cache
+        ep_size = int(getattr(self, "ep_size", 1))
+        node_ids = [0] * ep_size
+        if ep_size > 1:
+            try:
+                from vllm.distributed.parallel_state import in_the_same_node_as
+
+                cpu_group = get_ep_group().cpu_group
+                assignment = [-1] * ep_size
+                next_node = 0
+                for current_rank in range(ep_size):
+                    if assignment[current_rank] != -1:
+                        continue
+                    same_node_flags = in_the_same_node_as(
+                        cpu_group, source_rank=current_rank
+                    )
+                    for rank, is_same in enumerate(same_node_flags):
+                        if is_same and assignment[rank] == -1:
+                            assignment[rank] = next_node
+                    next_node += 1
+                node_ids = assignment
+            except Exception:
+                logger.warning_once(
+                    "[%s] Could not determine node topology for LASER comm "
+                    "tiers; assuming all EP ranks share one node.",
+                    self.__class__.__name__,
+                )
+        self._laser_rank_node_ids_cache = node_ids
+        return node_ids
+
+    def _laser_apply_comm_tiers(
+        self,
+        local_experts: torch.Tensor,
+        tiers: dict[str, float],
+    ) -> None:
+        """Fill laser_locality_costs with ordinal tier values per expert:
+        local rank -> tiers['local'], same node -> tiers['intra_node'],
+        other node -> tiers['inter_node']."""
+        costs = self.laser_locality_costs
+        expert_ids = torch.arange(
+            self.global_num_experts, device=costs.device, dtype=torch.long
+        )
+        owner_ranks = self._laser_expert_owner_ranks(expert_ids)
+        node_ids = self._laser_lookup_rank_node_ids()
+        my_node = node_ids[int(getattr(self, "ep_rank", 0))]
+        owner_nodes = torch.tensor(
+            node_ids, device=costs.device, dtype=torch.long
+        )[owner_ranks]
+
+        intra = tiers.get("intra_node", 1.0)
+        inter = tiers.get("inter_node", intra)
+        costs.fill_(inter)
+        costs.masked_fill_(owner_nodes == my_node, intra)
+        costs.masked_fill_(local_experts, tiers.get("local", 0.0))
+
     def _refresh_laser_locality_state(self):
         if not hasattr(self, "laser_locality_costs"):
             return
@@ -2331,13 +2453,19 @@ class LaserRoutingMixin:
             )
 
         expert_map = getattr(self, "expert_map", None)
+        self._laser_comm_tiers = None
         if enable_locality and use_all2all_kernels and expert_map is not None:
             expert_map = expert_map[:self.global_num_experts].to(
                 device=self.laser_locality_costs.device,
             )
             local_experts = expert_map != -1
-            self.laser_locality_costs.fill_(1.0)
-            self.laser_locality_costs.masked_fill_(local_experts, 0.0)
+            tiers = self._laser_resolve_comm_tiers()
+            if tiers is None:
+                self.laser_locality_costs.fill_(1.0)
+                self.laser_locality_costs.masked_fill_(local_experts, 0.0)
+            else:
+                self._laser_apply_comm_tiers(local_experts, tiers)
+                self._laser_comm_tiers = tiers
             self.laser_locality_enabled = True
 
         self._laser_rebuild_routing_plan()
@@ -2357,9 +2485,24 @@ class LaserRoutingMixin:
         self._laser_log_metrics = bool(cfg.log_metrics)
         self._laser_epsilon_high = float(cfg.epsilon_high)
         self._laser_t_fix = float(cfg.t_fix)
+        t_fix_reference = getattr(cfg, "t_fix_reference", "top1")
+        if t_fix_reference not in ("top1", "topk"):
+            raise ValueError(
+                f"t_fix_reference must be 'top1' or 'topk', "
+                f"got {t_fix_reference!r}"
+            )
+        self._laser_t_fix_use_topk = t_fix_reference == "topk"
         self._laser_chunk_size = int(getattr(cfg, "chunk_size", 0))
         self._laser_max_candidates = int(cfg.max_candidates)
         self._laser_m_choices = int(cfg.m_choices)
+        # Lexicographic-safety invariant: locality costs are small ordinal
+        # tiers (e.g. 0/1/2), never raw measured latencies. The sort key
+        # score - locality_penalty_scale*cost with the huge scale makes the
+        # cost tier strictly dominate the gating score, which only breaks
+        # ties within a tier; sub-integer tier gaps or huge tier values
+        # would collapse against float32 resolution. (The kernel-side
+        # two-key compare that removes this numeric blending entirely is a
+        # planned follow-up.)
         load_scale_factor = float(cfg.load_scale_factor)
         self._laser_penalty_numerator = (
             float(getattr(cfg, "locality_bias", 1.0)) * load_scale_factor
@@ -2404,6 +2547,48 @@ class LaserRoutingMixin:
             and self.dp_size > 1
             and self.ep_size % self.dp_size == 0
         )
+
+        # Token-locality hierarchical state: node ids per DP-collapsed rank
+        # (a DP group's node is taken from its first EP rank) plus the tier
+        # values, consumed by the CUDA op and the torch fallback.
+        self._laser_token_rank_node_ids = None
+        self._laser_token_tiers = (0.0, 1.0, 1.0)
+        if (
+            self._laser_comm_tiers is not None
+            and self._laser_token_locality_possible
+        ):
+            tiers = self._laser_comm_tiers
+            intra = tiers.get("intra_node", 1.0)
+            inter = tiers.get("inter_node", intra)
+            self._laser_token_tiers = (tiers.get("local", 0.0), intra, inter)
+            node_ids = self._laser_lookup_rank_node_ids()
+            ranks_per_dp = max(int(self.ep_size) // int(self.dp_size), 1)
+            dp_node_ids = [
+                node_ids[d * ranks_per_dp] for d in range(int(self.dp_size))
+            ]
+            self._laser_token_rank_node_ids = torch.tensor(
+                dp_node_ids,
+                dtype=torch.int32,
+                device=self.laser_locality_costs.device,
+            )
+            if getattr(self, "cuda_kernel", None) is None:
+                logger.warning_once(
+                    "[%s] Hierarchical comm-cost tiers with token locality "
+                    "need the CUDA LASER kernel; the Triton fallback "
+                    "degrades tiers to binary local/remote.",
+                    self.__class__.__name__,
+                )
+
+        if self._laser_comm_tiers is not None:
+            max_tier = max(self._laser_comm_tiers.values())
+            if max_tier > 16.0:
+                logger.warning_once(
+                    "[%s] comm-cost tier value %.1f is large; combined with "
+                    "load_scale_factor it may exhaust float32 score "
+                    "resolution. Keep tiers small and ordinal (0/1/2).",
+                    self.__class__.__name__,
+                    max_tier,
+                )
 
         self._laser_fast_path_static_ok = (
             comm_cost_only
@@ -2844,10 +3029,19 @@ class LaserRoutingMixin:
             )
 
         expected_load_per_expert = (M * topk) / self.global_num_experts
-        locality_penalty_scale = (
-            self._laser_penalty_numerator
-            / max(expected_load_per_expert, 1.0)
-        )
+        if self._laser_comm_tiers is not None:
+            # Hierarchical tiers: a small fixed separation keeps the
+            # additive sort key exactly lexicographic (tier gap >= 1 vs
+            # score range <= 1) while preserving full fp32 resolution of
+            # the gating score for within-tier tie-breaking. The legacy
+            # huge scale (bias * 1e6 / load) quantizes scores to ~0.06
+            # steps inside the key, defeating score tie-breaking.
+            locality_penalty_scale = LASER_COMM_TIER_SEPARATION
+        else:
+            locality_penalty_scale = (
+                self._laser_penalty_numerator
+                / max(expected_load_per_expert, 1.0)
+            )
         token_locality_possible = self._laser_token_locality_possible
         use_comm_only_cuda_fast_path = (
             self._laser_fast_path_static_ok
@@ -2919,6 +3113,9 @@ class LaserRoutingMixin:
                     False,
                     fast_use_token_locality,
                     scoring_func_id,
+                    self._laser_token_rank_node_ids,
+                    *self._laser_token_tiers,
+                    self._laser_t_fix_use_topk,
                 )
                 if renormalize:
                     row_sums = self._get_laser_exact_scratch(
@@ -3157,6 +3354,9 @@ class LaserRoutingMixin:
                         is_random_mode,
                         use_token_locality,
                         scoring_func_id,
+                        self._laser_token_rank_node_ids,
+                        *self._laser_token_tiers,
+                        self._laser_t_fix_use_topk,
                     )
                     if can_sync_laser_debug:
                         torch.cuda.synchronize(gating_output.device)
@@ -3278,6 +3478,7 @@ class LaserRoutingMixin:
                         epsilon_high=epsilon_high,
                         epsilon_high_is_one=(epsilon_high == 1.0),
                         t_fix=t_fix,
+                        t_fix_use_topk_ref=int(self._laser_t_fix_use_topk),
                         load_scale_factor=dynamic_load_scale_factor,
                         locality_penalty_scale=locality_penalty_scale,
                         comm_cost_only=comm_cost_only,
@@ -3359,7 +3560,10 @@ class LaserRoutingMixin:
                 chunk_needs_laser = chunk_topk_mass < epsilon_high
 
                 # --- Step B: Filter Candidates ---
-                threshold = chunk_base_weights[:, 0:1] * t_fix
+                if self._laser_t_fix_use_topk:
+                    threshold = chunk_base_weights[:, topk - 1 : topk] * t_fix
+                else:
+                    threshold = chunk_base_weights[:, 0:1] * t_fix
                 mask_T = chunk_probs >= threshold
                 mask_T.scatter_(1, chunk_base_indices, True)
                 
@@ -3431,10 +3635,33 @@ class LaserRoutingMixin:
                 # --- Step C: Scoring with DYNAMIC LOAD ---
                 if use_token_locality:
                     chunk_token_owner_ranks = token_owner_ranks[start_idx:end_idx]
-                    locality_term = (
+                    same_rank = (
                         expert_locality_ranks.unsqueeze(0)
-                        != chunk_token_owner_ranks.unsqueeze(1)
-                    ).to(dtype=torch.float32) * locality_penalty_scale
+                        == chunk_token_owner_ranks.unsqueeze(1)
+                    )
+                    if self._laser_token_rank_node_ids is not None:
+                        # Hierarchical tiers (mirrors the CUDA op).
+                        node_ids = self._laser_token_rank_node_ids
+                        tier_local, tier_intra, tier_inter = (
+                            self._laser_token_tiers
+                        )
+                        same_node = (
+                            node_ids[expert_locality_ranks.long()]
+                            .unsqueeze(0)
+                            == node_ids[chunk_token_owner_ranks.long()]
+                            .unsqueeze(1)
+                        )
+                        token_costs = torch.full(
+                            same_rank.shape,
+                            tier_inter,
+                            dtype=torch.float32,
+                            device=same_rank.device,
+                        )
+                        token_costs.masked_fill_(same_node, tier_intra)
+                        token_costs.masked_fill_(same_rank, tier_local)
+                    else:
+                        token_costs = (~same_rank).to(dtype=torch.float32)
+                    locality_term = token_costs * locality_penalty_scale
                 else:
                     locality_term = locality_costs.unsqueeze(0) * locality_penalty_scale
                 

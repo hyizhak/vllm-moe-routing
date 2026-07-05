@@ -11,9 +11,11 @@ import numpy as np
 from utils.laser_common import (
     DATASET_CHOICES,
     PLOT_MODEL_CONFIGS as MODEL_CONFIGS,
+    first_existing_path as _first_existing_path,
     infer_step_records,
     load_score_from_json as _load_score_from_json,
     score_json_path_for_setting as common_score_json_path_for_setting,
+    threshold_tag as _tfix_tag,
 )
 from utils.plot_style import (
     BASELINE_COLOR,
@@ -27,7 +29,6 @@ from utils.plot_style import (
     LEGEND_HANDLETEXTPAD,
     LEGEND_LINEWIDTH,
     LEGEND_MARKERSIZE,
-    LEGEND_PLOT_FIGSIZE,
     LOADONLY_COLOR,
     MARKER_EDGECOLOR,
     MARKER_EDGEWIDTH,
@@ -38,6 +39,9 @@ from utils.plot_style import (
     PLOT_FIGSIZE,
     SCORE_LINEWIDTH,
     SCORE_MARKERSIZE,
+    create_legend_canvas,
+    legend_fontsize_for_model,
+    save_legend_pdf,
     set_plot_style,
 )
 
@@ -47,6 +51,23 @@ LOG_DIR = "balancing_log"
 PLOT_DIR = "plots"
 
 SCORE_DIR = "../lm-eval/"
+
+MODE_LABELS = {
+    "laser": "LASER",
+    "comm": "LASER",
+    "comm-only": "LASER",
+}
+
+MODE_FILENAME_TAGS = {
+    "laser": "",
+    "comm": "_comm",
+    "comm-only": "_comm_only",
+}
+
+IAGG_YLIMS = {
+    ("deepseek", "laser"): (0.8, 4.4),
+}
+
 
 def _set_plot_style():
     set_plot_style(plt, sns=sns, rc_params=LARGE_RCPARAMS)
@@ -58,9 +79,54 @@ def _infer_step_from_layer_reset(records: list[dict]) -> pd.DataFrame | None:
     return pd.DataFrame(records) if records else None
 
 
-def load_single_log(model: str, dataset_key: str, c_val: int, m_value: int, warmup_steps: int):
-    filename = f"{model}-{dataset_key}-laser-{c_val}-{m_value}_moe_chunked_log.jsonl"
-    file_path = os.path.join(LOG_DIR, filename)
+def _mode_filename_tag(mode: str) -> str:
+    return MODE_FILENAME_TAGS.get(mode, f"_{mode.replace('-', '_')}")
+
+
+def _mode_label(mode: str) -> str:
+    return MODE_LABELS.get(mode, "LASER")
+
+
+def _local_only_label(mode: str) -> str:
+    return "Comm-only" if mode == "comm-only" else "Load-only (I=1)"
+
+
+def _baseline_label(mode: str) -> str:
+    return "Top-k baseline"
+
+
+def _baseline_stat_label(mode: str, stat: str | None = None) -> str:
+    label = "Vanilla"
+    return f"{label} {stat}" if stat else label
+
+
+def _score_baseline_label(mode: str) -> str:
+    return "Score: Vanilla"
+
+
+def _iagg_ylim(model: str, mode: str, i_max: float):
+    return IAGG_YLIMS.get((model, mode), ((20 - i_max) / 19, i_max))
+
+
+def _laser_log_path(model: str, dataset_key: str, c_val: int, m_value: int, mode: str):
+    mode_part = {
+        "laser": "laser",
+        "comm": "laser-comm",
+        "comm-only": "laser-comm-only",
+    }[mode]
+    filename = f"{model}-{dataset_key}-{mode_part}-{c_val}-{m_value}_moe_chunked_log.jsonl"
+    return os.path.join(LOG_DIR, filename)
+
+
+def load_single_log(
+    model: str,
+    dataset_key: str,
+    c_val: int,
+    m_value: int,
+    warmup_steps: int,
+    mode: str,
+):
+    file_path = _laser_log_path(model, dataset_key, c_val, m_value, mode)
 
     if not os.path.exists(file_path):
         return None
@@ -130,15 +196,57 @@ def load_topk_log(model: str, dataset_key: str, warmup_steps: int):
     return df_clean
 
 
-def score_json_path_for_setting(model: str, dataset_key: str, c_value: int, m_value: int | None) -> str:
-    return common_score_json_path_for_setting(
+def score_json_path_for_setting(
+    model: str,
+    dataset_key: str,
+    c_value: int,
+    m_value: int | None,
+    mode: str,
+    tfix: float,
+) -> str | None:
+    common_path = common_score_json_path_for_setting(
         model, dataset_key, c_value, m_value, score_dir=SCORE_DIR
     )
+    if m_value is None or mode == "laser":
+        return common_path
+
+    if mode != "comm-only":
+        return common_path
+
+    run_name = f"{model}-laser-comm-only-e06-t03-{c_value}-{m_value}"
+    result_name = f"tfix-{_tfix_tag(tfix)}-eps1-results"
+    return _first_existing_path([
+        os.path.join(
+            SCORE_DIR,
+            "tfix-sweeps",
+            run_name,
+            result_name,
+            "results_all_tasks.json",
+        ),
+        os.path.join(
+            SCORE_DIR,
+            f"{run_name}-results",
+            "results_all_tasks.json",
+        ),
+        os.path.join(
+            SCORE_DIR,
+            "results",
+            f"{run_name}-results",
+            "results_all_tasks.json",
+        ),
+        common_path,
+    ]) or common_path
 
 
 # ---------------- Data Collection Helpers ----------------
 
-def _collect_stats_for_dataset(model: str, dataset_key: str, c_value: int):
+def _collect_stats_for_dataset(
+    model: str,
+    dataset_key: str,
+    c_value: int,
+    mode: str,
+    tfix: float,
+):
     cfg = MODEL_CONFIGS[model]
     m_values = list(cfg["values"])
     warmup_steps = cfg["warmup_steps"]
@@ -151,15 +259,21 @@ def _collect_stats_for_dataset(model: str, dataset_key: str, c_value: int):
         topk_p50 = float(step_iagg.quantile(0.50))
         topk_p95 = float(step_iagg.quantile(0.95))
 
-    topk_score_path = score_json_path_for_setting(model, dataset_key, c_value, m_value=None)
-    topk_score = _load_score_from_json(topk_score_path, dataset_key)
+    topk_score_path = score_json_path_for_setting(
+        model, dataset_key, c_value, m_value=None, mode=mode, tfix=tfix
+    )
+    topk_score = (
+        _load_score_from_json(topk_score_path, dataset_key)
+        if topk_score_path is not None
+        else None
+    )
 
     topk = {"p50": topk_p50, "p95": topk_p95, "score": topk_score}
 
     # ---- LASER per m ----
     rows = []
     for m in m_values:
-        df = load_single_log(model, dataset_key, c_value, m, warmup_steps)
+        df = load_single_log(model, dataset_key, c_value, m, warmup_steps, mode)
 
         p50 = p95 = None
         if df is not None and "il" in df.columns:
@@ -167,8 +281,14 @@ def _collect_stats_for_dataset(model: str, dataset_key: str, c_value: int):
             p50 = float(step_iagg.quantile(0.50))
             p95 = float(step_iagg.quantile(0.95))
 
-        score_path = score_json_path_for_setting(model, dataset_key, c_value, m_value=m)
-        score = _load_score_from_json(score_path, dataset_key)
+        score_path = score_json_path_for_setting(
+            model, dataset_key, c_value, m_value=m, mode=mode, tfix=tfix
+        )
+        score = (
+            _load_score_from_json(score_path, dataset_key)
+            if score_path is not None
+            else None
+        )
 
         rows.append({"m": int(m), "p50": p50, "p95": p95, "score": score})
 
@@ -198,7 +318,7 @@ def _values_for_laser_starting_at_topk(topk_val, laser_vals: list[float | None])
 
 # ---------------- INDIVIDUAL PLOT FUNCTIONS ----------------
 
-def save_mv_plot(model: str, dataset_key: str, c_value: int):
+def save_mv_plot(model: str, dataset_key: str, c_value: int, mode: str):
     cfg = MODEL_CONFIGS[model]
     values = cfg["values"]
     num_layers = cfg["num_layers"]
@@ -215,6 +335,7 @@ def save_mv_plot(model: str, dataset_key: str, c_value: int):
     df_topk = load_topk_log(model, dataset_key, warmup_steps)
     if df_topk is not None and "mv" in df_topk.columns:
         layer_mv_topk = df_topk.groupby("layer")["mv"].mean()
+        baseline_label = _baseline_label(mode)
         ax.plot(
             layer_mv_topk.index,
             layer_mv_topk.values,
@@ -224,12 +345,12 @@ def save_mv_plot(model: str, dataset_key: str, c_value: int):
             linewidth=MV_LINEWIDTH,
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="Top-k baseline",
+            label=baseline_label,
             zorder=10,
         )
 
     for i, m in enumerate(values):
-        df = load_single_log(model, dataset_key, c_value, m, warmup_steps)
+        df = load_single_log(model, dataset_key, c_value, m, warmup_steps, mode)
         if df is None or "mv" not in df.columns:
             continue
 
@@ -245,7 +366,7 @@ def save_mv_plot(model: str, dataset_key: str, c_value: int):
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
             alpha=0.9,
-            label=f"LASER (c={c_value}, m={m})",
+            label=f"{_mode_label(mode)} (c={c_value}, d={m})",
         )
 
     ax.set_xlabel("Layer")
@@ -253,7 +374,10 @@ def save_mv_plot(model: str, dataset_key: str, c_value: int):
     ax.set_xticks(range(0, num_layers, max(1, num_layers // 8)))
 
     plt.tight_layout()
-    out_path = os.path.join(PLOT_DIR, f"{model}_{dataset_key}_mv.pdf")
+    out_path = os.path.join(
+        PLOT_DIR,
+        f"{model}_{dataset_key}{_mode_filename_tag(mode)}_mv.pdf",
+    )
     sns.despine(fig)
     plt.savefig(
         out_path,
@@ -265,7 +389,7 @@ def save_mv_plot(model: str, dataset_key: str, c_value: int):
     print(f"Saved MV plot: {out_path}")
 
 
-def save_mv_legend_only(model: str, c_value: int):
+def save_mv_legend_only(model: str, c_value: int, mode: str):
     """
     Legend-only image for MV plots.
     """
@@ -275,11 +399,11 @@ def save_mv_legend_only(model: str, c_value: int):
     values = cfg["values"]
 
     ncol = 1 + len(values)
-    fig = plt.figure(figsize=(1.9 * ncol, LEGEND_PLOT_FIGSIZE[1]))
-    ax = fig.add_subplot(111)
+    fig, ax = create_legend_canvas(plt, font_size=legend_fontsize_for_model(model))
 
     handles = []
     labels = []
+    baseline_label = _baseline_label(mode)
 
     # Baseline handle (matches MV baseline style)
     h_base, = ax.plot(
@@ -292,10 +416,10 @@ def save_mv_legend_only(model: str, c_value: int):
         markersize=LEGEND_MARKERSIZE,
         markeredgewidth=MARKER_EDGEWIDTH,
         markeredgecolor=MARKER_EDGECOLOR,
-        label="Top-k baseline",
+        label=baseline_label,
     )
     handles.append(h_base)
-    labels.append("Top-k baseline")
+    labels.append(baseline_label)
 
     # LASER handles (match MV LASER style)
     colors = plt.cm.tab10(np.linspace(0, 1, 10))
@@ -313,12 +437,10 @@ def save_mv_legend_only(model: str, c_value: int):
             markersize=LEGEND_MARKERSIZE,
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label=f"LASER load (d={m})",
+            label=f"{_mode_label(mode)} (d={m})",
         )
         handles.append(h)
-        labels.append(f"LASER load (d={m})")
-
-    ax.axis("off")
+        labels.append(f"{_mode_label(mode)} (d={m})")
 
     ax.legend(
         handles,
@@ -332,23 +454,23 @@ def save_mv_legend_only(model: str, c_value: int):
         borderaxespad=LEGEND_BORDERAXESPAD,
     )
 
-    out_path = os.path.join(PLOT_DIR, f"{model}_mv_legend.pdf")
-    sns.despine(fig)
-    plt.savefig(
-        out_path,
-        dpi=300,
-        bbox_inches="tight",
-        pad_inches=0.0,
+    out_path = os.path.join(
+        PLOT_DIR,
+        f"{model}{_mode_filename_tag(mode)}_mv_legend.pdf",
     )
+    sns.despine(fig)
+    save_legend_pdf(plt, out_path)
     plt.close(fig)
     print(f"Saved MV legend-only plot: {out_path}")
 
 
-def save_iagg_plot(model: str, dataset_key: str, c_value: int):
+def save_iagg_plot(model: str, dataset_key: str, c_value: int, mode: str, tfix: float):
     # Collect Data
     cfg = MODEL_CONFIGS[model]
     I_max = cfg["I_max"]
-    m_values, laser_df, topk = _collect_stats_for_dataset(model, dataset_key, c_value)
+    m_values, laser_df, topk = _collect_stats_for_dataset(
+        model, dataset_key, c_value, mode, tfix
+    )
     
     x_pos, x_labels = _build_x_axis(m_values)
     n_m = len(m_values)
@@ -362,7 +484,7 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
         linestyle=":",
         linewidth=IAGG_LINEWIDTH,
         color=LOADONLY_COLOR,
-        label="Load-only (I=1)",
+        label=_local_only_label(mode),
     )
 
     # Vanilla (Baseline) - plotted across all ticks
@@ -378,7 +500,7 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
             linewidth=IAGG_LINEWIDTH,
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="Vanilla P50",
+            label=_baseline_stat_label(mode, "P50"),
         )
     if van_p95 is not None:
         ax.plot(
@@ -390,7 +512,7 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
             linestyle="--",
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="Vanilla P95",
+            label=_baseline_stat_label(mode, "P95"),
         )
 
     # LASER
@@ -403,7 +525,7 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
             c=LASER_COLOR, marker="o",
             markersize=IAGG_MARKERSIZE, linewidth=IAGG_LINEWIDTH,
             markeredgewidth=MARKER_EDGEWIDTH, markeredgecolor=MARKER_EDGECOLOR,
-            label="LASER load P50",
+            label=f"{_mode_label(mode)} P50",
         )
     if las_p95 is not None:
         ax.plot(
@@ -412,7 +534,7 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
             markersize=IAGG_MARKERSIZE, linewidth=IAGG_LINEWIDTH,
             linestyle="--",
             markeredgewidth=MARKER_EDGEWIDTH, markeredgecolor=MARKER_EDGECOLOR,
-            label="LASER load P95",
+            label=f"{_mode_label(mode)} P95",
         )
 
     # Italics for Iagg
@@ -421,7 +543,7 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
 
     ax.set_xticks(x_pos)
     ax.set_xticklabels(x_labels)
-    ax.set_ylim((20-I_max)/19, I_max)
+    ax.set_ylim(*_iagg_ylim(model, mode, I_max))
     
     # Legend
     # ax.legend(frameon=False, ncol=1)
@@ -438,7 +560,10 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
         print("LASER P95:", las_p95)
 
     plt.tight_layout()
-    out_path = os.path.join(PLOT_DIR, f"{model}_{dataset_key}_iagg.pdf")
+    out_path = os.path.join(
+        PLOT_DIR,
+        f"{model}_{dataset_key}{_mode_filename_tag(mode)}_iagg.pdf",
+    )
     sns.despine(fig)
     plt.savefig(
         out_path,
@@ -450,9 +575,11 @@ def save_iagg_plot(model: str, dataset_key: str, c_value: int):
     print(f"Saved Iagg plot: {out_path}")
 
 
-def save_score_plot(model: str, dataset_key: str, c_value: int):
+def save_score_plot(model: str, dataset_key: str, c_value: int, mode: str, tfix: float):
     # Collect Data
-    m_values, laser_df, topk = _collect_stats_for_dataset(model, dataset_key, c_value)
+    m_values, laser_df, topk = _collect_stats_for_dataset(
+        model, dataset_key, c_value, mode, tfix
+    )
     
     x_pos, x_labels = _build_x_axis(m_values)
     n_m = len(m_values)
@@ -472,11 +599,16 @@ def save_score_plot(model: str, dataset_key: str, c_value: int):
             linewidth=SCORE_LINEWIDTH,
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="Vanilla",
+            label=_baseline_stat_label(mode),
         )
 
     # LASER Score
-    las_score = _values_for_laser_starting_at_topk(topk["score"], laser_df["score"].tolist())
+    has_laser_scores = laser_df["score"].notna().any()
+    las_score = (
+        _values_for_laser_starting_at_topk(topk["score"], laser_df["score"].tolist())
+        if has_laser_scores
+        else None
+    )
     if las_score is not None:
         ax.plot(
             x_pos, las_score,
@@ -484,7 +616,7 @@ def save_score_plot(model: str, dataset_key: str, c_value: int):
             markersize=SCORE_MARKERSIZE, linewidth=SCORE_LINEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
             markeredgewidth=MARKER_EDGEWIDTH,
-            label="LASER load",
+            label=_mode_label(mode),
         )
 
     ax.set_ylabel("Score")
@@ -497,7 +629,10 @@ def save_score_plot(model: str, dataset_key: str, c_value: int):
     # ax.legend(frameon=False)
 
     plt.tight_layout()
-    out_path = os.path.join(PLOT_DIR, f"{model}_{dataset_key}_score.pdf")
+    out_path = os.path.join(
+        PLOT_DIR,
+        f"{model}_{dataset_key}{_mode_filename_tag(mode)}_score.pdf",
+    )
     sns.despine(fig)
     plt.savefig(
         out_path,
@@ -509,7 +644,7 @@ def save_score_plot(model: str, dataset_key: str, c_value: int):
     print(f"Saved Score plot: {out_path}")
 
 
-def save_global_legend_only():
+def save_global_legend_only(mode: str):
     """
     Save a single global legend for Iagg + Score plots.
     Dataset-independent. Generated once per run.
@@ -517,8 +652,7 @@ def save_global_legend_only():
     _set_plot_style()
 
     ncol = 7
-    fig, ax = plt.subplots(1, 1, figsize=(1.9 * ncol, LEGEND_PLOT_FIGSIZE[1]))
-    ax.axis("off")
+    fig, ax = create_legend_canvas(plt)
 
     handles = []
     labels = []
@@ -529,41 +663,43 @@ def save_global_legend_only():
         linestyle=":",
         linewidth=IAGG_LINEWIDTH,
         color=LOADONLY_COLOR,
-        label="Load-only (I=1)",
+        label=_local_only_label(mode),
     )
     handles.append(h_loadonly)
-    labels.append("Load-only (I=1)")
+    labels.append(_local_only_label(mode))
 
+    baseline_p50_label = _baseline_stat_label(mode, "P50")
     h_van_p50, = ax.plot(
         [], [],
         c=BASELINE_COLOR, marker="o",
         markersize=IAGG_MARKERSIZE, linewidth=IAGG_LINEWIDTH,
         markeredgewidth=MARKER_EDGEWIDTH, markeredgecolor=MARKER_EDGECOLOR,
-        label="Vanilla P50",
+        label=baseline_p50_label,
     )
     handles.append(h_van_p50)
-    labels.append("Vanilla P50")
+    labels.append(baseline_p50_label)
 
+    baseline_p95_label = _baseline_stat_label(mode, "P95")
     h_van_p95, = ax.plot(
         [], [],
         c=BASELINE_COLOR, marker="D",
         markersize=IAGG_MARKERSIZE, linewidth=IAGG_LINEWIDTH,
         linestyle="--",
         markeredgewidth=MARKER_EDGEWIDTH, markeredgecolor=MARKER_EDGECOLOR,
-        label="Vanilla P95",
+        label=baseline_p95_label,
     )
     handles.append(h_van_p95)
-    labels.append("Vanilla P95")
+    labels.append(baseline_p95_label)
 
     h_las_p50, = ax.plot(
         [], [],
         c=LASER_COLOR, marker="o",
         markersize=IAGG_MARKERSIZE, linewidth=IAGG_LINEWIDTH,
         markeredgewidth=MARKER_EDGEWIDTH, markeredgecolor=MARKER_EDGECOLOR,
-        label="LASER load P50",
+        label=f"{_mode_label(mode)} P50",
     )
     handles.append(h_las_p50)
-    labels.append("LASER load P50")
+    labels.append(f"{_mode_label(mode)} P50")
 
     h_las_p95, = ax.plot(
         [], [],
@@ -571,12 +707,13 @@ def save_global_legend_only():
         markersize=IAGG_MARKERSIZE, linewidth=IAGG_LINEWIDTH,
         linestyle="--",
         markeredgewidth=MARKER_EDGEWIDTH, markeredgecolor=MARKER_EDGECOLOR,
-        label="LASER load P95",
+        label=f"{_mode_label(mode)} P95",
     )
     handles.append(h_las_p95)
-    labels.append("LASER load P95")
+    labels.append(f"{_mode_label(mode)} P95")
 
     # ---------- Score ----------
+    score_baseline_label = _score_baseline_label(mode)
     h_score_van, = ax.plot(
         [], [],
         c=BASELINE_COLOR,
@@ -585,10 +722,10 @@ def save_global_legend_only():
         linewidth=SCORE_LINEWIDTH,
         markeredgewidth=MARKER_EDGEWIDTH,
         markeredgecolor=MARKER_EDGECOLOR,
-        label="Score: Vanilla",
+        label=score_baseline_label,
     )
     handles.append(h_score_van)
-    labels.append("Score: Vanilla")
+    labels.append(score_baseline_label)
 
     h_score_las, = ax.plot(
         [], [],
@@ -596,10 +733,10 @@ def save_global_legend_only():
         markersize=SCORE_MARKERSIZE, linewidth=SCORE_LINEWIDTH,
         markeredgecolor=MARKER_EDGECOLOR,
         markeredgewidth=MARKER_EDGEWIDTH,
-        label="Score: LASER load",
+        label=f"Score: {_mode_label(mode)}",
     )
     handles.append(h_score_las)
-    labels.append("Score: LASER load")
+    labels.append(f"Score: {_mode_label(mode)}")
 
     ax.legend(
         handles,
@@ -613,20 +750,18 @@ def save_global_legend_only():
         borderaxespad=LEGEND_BORDERAXESPAD,
     )
 
-    out_path = os.path.join(PLOT_DIR, "balance_legend_global.pdf")
-    sns.despine(fig)
-    plt.savefig(
-        out_path,
-        dpi=300,
-        bbox_inches="tight",
-        pad_inches=0.0,
+    out_path = os.path.join(
+        PLOT_DIR,
+        f"balance_legend_global{_mode_filename_tag(mode)}.pdf",
     )
+    sns.despine(fig)
+    save_legend_pdf(plt, out_path)
     plt.close(fig)
     print(f"Saved global legend-only plot: {out_path}")
 
 # ---------------- MAIN ----------------
 
-def process_datasets(model: str, datasets: list[str], c_value: int):
+def process_datasets(model: str, datasets: list[str], c_value: int, mode: str, tfix: float):
     os.makedirs(PLOT_DIR, exist_ok=True)
     
     for dataset in datasets:
@@ -634,16 +769,16 @@ def process_datasets(model: str, datasets: list[str], c_value: int):
         print(f"--- Processing {dataset} ---")
 
         # 1. MV Plot
-        save_mv_plot(model, dataset, c_value)
+        save_mv_plot(model, dataset, c_value, mode)
         
         # 2. Iagg Plot
-        save_iagg_plot(model, dataset, c_value)
+        save_iagg_plot(model, dataset, c_value, mode, tfix)
         
         # 3. Score Plot
-        save_score_plot(model, dataset, c_value)
+        save_score_plot(model, dataset, c_value, mode, tfix)
 
-    save_global_legend_only()
-    save_mv_legend_only(model, c_value)
+    save_global_legend_only(mode)
+    save_mv_legend_only(model, c_value, mode)
 
 
 def parse_args():
@@ -668,6 +803,18 @@ def parse_args():
         required=True,
         help="C value",
     )
+    parser.add_argument(
+        "--mode",
+        choices=["laser", "comm", "comm-only"],
+        default="laser",
+        help="LASER log family to plot.",
+    )
+    parser.add_argument(
+        "--tfix",
+        type=float,
+        default=0.4,
+        help="t_fix score sweep value for comm-only score plots.",
+    )
     return parser.parse_args()
 
 
@@ -679,4 +826,4 @@ if __name__ == "__main__":
     else:
         target_datasets = [args.dataset]
         
-    process_datasets(args.model, target_datasets, args.c)
+    process_datasets(args.model, target_datasets, args.c, args.mode, args.tfix)

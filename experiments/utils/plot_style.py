@@ -9,7 +9,7 @@ LASER_COLOR = "orangered"
 LOADONLY_COLOR = "#00A99D"
 
 PLOT_FIGSIZE = (6, 6)
-LEGEND_PLOT_FIGSIZE = (10.5, 1.0)
+LEGEND_PLOT_FIGSIZE = (13.3, 1.0)
 
 MV_MARKERS = ["s", "^", "v", "D", "P", "X"]
 MV_LINESTYLES = ["--", "-.", ":"]
@@ -23,7 +23,9 @@ SCORE_LINEWIDTH = 1.5
 
 LEGEND_MARKERSIZE = 10
 LEGEND_LINEWIDTH = 2.5
-LEGEND_COLUMNSPACING = 1.2
+LEGEND_FONTSIZE = 15.75
+QWEN_LEGEND_FONTSIZE = 14.56
+LEGEND_COLUMNSPACING = 1.0
 LEGEND_HANDLELENGTH = 2.0
 LEGEND_HANDLETEXTPAD = 0.5
 LEGEND_BORDERAXESPAD = 0.0
@@ -107,3 +109,23 @@ def set_plot_style(
         params.update(rc_params)
     plt.rcParams.update(params)
     return sns
+
+
+def legend_fontsize_for_model(model: str | None) -> float:
+    return QWEN_LEGEND_FONTSIZE if model == "qwen" else LEGEND_FONTSIZE
+
+
+def legend_fontsize_for_path(path: str | Path) -> float:
+    return QWEN_LEGEND_FONTSIZE if "qwen" in str(path).lower() else LEGEND_FONTSIZE
+
+
+def create_legend_canvas(plt: Any, font_size: float | None = None):
+    plt.rcParams["legend.fontsize"] = LEGEND_FONTSIZE if font_size is None else font_size
+    fig, ax = plt.subplots(1, 1, figsize=LEGEND_PLOT_FIGSIZE)
+    fig.subplots_adjust(left=0.0, right=1.0, bottom=0.0, top=1.0)
+    ax.axis("off")
+    return fig, ax
+
+
+def save_legend_pdf(plt: Any, path: str | Path, dpi: int = 300) -> None:
+    plt.savefig(path, dpi=dpi, bbox_inches=None, pad_inches=0.0)

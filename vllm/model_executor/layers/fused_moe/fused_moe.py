@@ -89,6 +89,7 @@ def _laser_routing_kernel(
     epsilon_high: tl.constexpr,
     epsilon_high_is_one: tl.constexpr,
     t_fix: tl.constexpr,
+    t_fix_use_topk_ref: tl.constexpr,
     load_scale_factor: tl.constexpr,
     locality_penalty_scale: tl.constexpr,
     comm_cost_only: tl.constexpr,
@@ -126,9 +127,11 @@ def _laser_routing_kernel(
     topk_mass = 0.0
     baseline_max_score = 0.0
     
+    # t_fix anchor: s(1) (legacy) or s(k) when t_fix_use_topk_ref is set.
+    threshold_ref = (top_k - 1) if t_fix_use_topk_ref else 0
     for i in tl.static_range(top_k):
         max_val, max_idx = tl.max(temp_probs_A, axis=0, return_indices=True)
-        if i == 0: 
+        if i == threshold_ref:
             baseline_max_score = max_val
         if not epsilon_high_is_one:
             topk_mass += max_val

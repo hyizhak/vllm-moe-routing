@@ -43,6 +43,8 @@ HIGHER_IS_BETTER = (
     "output_throughput",
     "total_token_throughput",
     "completed",
+    "request_goodput",
+    "slo_attainment",
 )
 
 LOWER_IS_BETTER = (

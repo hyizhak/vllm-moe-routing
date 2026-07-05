@@ -7,8 +7,10 @@ import numpy as np
 import itertools
 
 from utils.laser_common import (
+    GOODPUT_SLO_KEYS,
     LASER_MODE_CONFIG,
     THROUGHPUT_MODEL_LASER_CM as MODEL_LASER_CM,
+    compute_goodput_from_record,
     load_benchmark_records_from_dir as load_records_from_dir,
 )
 from utils.plot_style import (
@@ -21,7 +23,6 @@ from utils.plot_style import (
     LEGEND_HANDLETEXTPAD,
     LEGEND_LINEWIDTH,
     LEGEND_MARKERSIZE,
-    LEGEND_PLOT_FIGSIZE,
     MARKER_EDGECOLOR,
     MARKER_EDGEWIDTH,
     MV_LINESTYLES,
@@ -29,6 +30,9 @@ from utils.plot_style import (
     MV_MARKERS,
     PLOT_FIGSIZE,
     THROUGHPUT_RCPARAMS,
+    create_legend_canvas,
+    legend_fontsize_for_model,
+    save_legend_pdf,
     set_plot_style,
 )
 
@@ -49,8 +53,22 @@ DIAGNOSTIC_METRICS = [
     "queue_time",
     "prefill_time",
     "decode_time",
+    "goodput",
+    "slo_attainment",
 ]
 METRIC_SPECS = {
+    "goodput": {
+        "columns": ["request_goodput"],
+        "ylabel": "Good requests / second",
+        "title": "Goodput under SLO",
+        "suffix": "goodput",
+    },
+    "slo_attainment": {
+        "columns": ["slo_attainment"],
+        "ylabel": "Fraction of requests meeting SLO",
+        "title": "SLO Attainment",
+        "suffix": "slo_attainment",
+    },
     "latency": {
         "columns": ["e2el"],
         "ylabel": "Mean E2E latency (ms)",
@@ -157,6 +175,10 @@ TRADEOFF_SPECS = {
 def _set_plot_style():
     set_plot_style(plt, sns=sns, rc_params=THROUGHPUT_RCPARAMS)
 
+
+def _baseline_legend_label(mode: str) -> str:
+    return "Top-k baseline"
+
 # ------------------------------------------------------------
 # Path construction
 # ------------------------------------------------------------
@@ -252,14 +274,17 @@ def parse_int_items(items: list[str] | None) -> list[int] | None:
     return values
 
 
-def load_result_table(source):
+def load_result_table(source, prefer_raw: bool = False):
     analysis_csv = source["analysis_csv"]
     raw_dir = source["raw_dir"]
     raw_records = []
 
     if os.path.isdir(raw_dir):
         raw_records = load_records_from_result_tree(raw_dir)
-        if raw_records and has_repeat_dirs(raw_dir):
+        # prefer_raw: --slo goodput recomputation needs the per-request
+        # lists, which only exist in the raw jsons (the analysis CSV drops
+        # them), so skip the CSV preference in that case.
+        if raw_records and (prefer_raw or has_repeat_dirs(raw_dir)):
             return pd.DataFrame(raw_records), raw_dir
 
     if os.path.exists(analysis_csv):
@@ -316,11 +341,11 @@ def load_records_from_result_tree(raw_dir: str):
     return records
 
 
-def load_first_available_result_table(sources, label: str):
+def load_first_available_result_table(sources, label: str, prefer_raw=False):
     errors = []
     for source in sources:
         try:
-            return load_result_table(source)
+            return load_result_table(source, prefer_raw=prefer_raw)
         except FileNotFoundError as exc:
             errors.append(str(exc))
 
@@ -328,7 +353,7 @@ def load_first_available_result_table(sources, label: str):
     raise FileNotFoundError(f"{label} data not found. Tried:\n{tried}")
 
 
-def filter_result_table(df: pd.DataFrame, dataset: str):
+def filter_result_table(df: pd.DataFrame, dataset: str, slo_ms=None):
     if "arrival_rate" not in df.columns:
         raise KeyError("Required column 'arrival_rate' not found")
     if "dataset" not in df.columns:
@@ -339,11 +364,45 @@ def filter_result_table(df: pd.DataFrame, dataset: str):
         .loc[lambda x: x["dataset"].astype(str).str.contains(dataset, na=False)]
         .sort_values("arrival_rate")
     )
-    return add_derived_metrics(filtered)
+    return add_derived_metrics(filtered, slo_ms=slo_ms)
 
 
-def add_derived_metrics(df: pd.DataFrame):
+def parse_slo_arg(slo_arg: str | None) -> dict[str, float] | None:
+    """Parse "ttft:200,tpot:100,e2el:30000" (ms) into an SLO dict."""
+    if not slo_arg:
+        return None
+    slo_ms = {}
+    for part in slo_arg.split(","):
+        key, _, value = part.strip().partition(":")
+        if not value:
+            raise ValueError(
+                f"Bad --slo item '{part}'; expected KEY:VALUE_MS with KEY "
+                f"in {GOODPUT_SLO_KEYS}"
+            )
+        slo_ms[key] = float(value)
+    unknown = set(slo_ms) - set(GOODPUT_SLO_KEYS)
+    if unknown:
+        raise ValueError(
+            f"Unknown --slo keys {sorted(unknown)}; valid: {GOODPUT_SLO_KEYS}"
+        )
+    return slo_ms
+
+
+def add_derived_metrics(df: pd.DataFrame, slo_ms=None):
     df = df.copy()
+    if slo_ms:
+        goodputs = []
+        attainments = []
+        for record in df.to_dict("records"):
+            result = compute_goodput_from_record(record, slo_ms)
+            goodputs.append(
+                result["request_goodput"] if result else np.nan
+            )
+            attainments.append(
+                result["slo_attainment"] if result else np.nan
+            )
+        df["request_goodput"] = goodputs
+        df["slo_attainment"] = attainments
     if "completion_rate" not in df.columns and "completed" in df.columns:
         denominator = None
         if "sent_requests" in df.columns:
@@ -396,9 +455,19 @@ def resolve_metric_names(metric_args):
 
 
 def resolve_metric_column(df: pd.DataFrame, metric_name: str):
+    skipped = []
     for column in METRIC_SPECS[metric_name]["columns"]:
-        if column in df.columns:
+        # Skip all-null columns: e.g. request_goodput is present but None
+        # in runs that never passed --goodput.
+        if column in df.columns and df[column].notna().any():
+            if skipped:
+                print(
+                    f"Note: metric '{metric_name}' falling back to column "
+                    f"'{column}' (all-null: {skipped})"
+                )
             return column
+        if column in df.columns:
+            skipped.append(column)
     return None
 
 
@@ -531,9 +600,19 @@ def main():
             "tradeoff plots use x/y error bars. Default: ci95."
         ),
     )
+    parser.add_argument(
+        "--slo",
+        default=None,
+        help=(
+            "Recompute goodput/slo_attainment offline from per-request "
+            "data for this SLO, e.g. 'ttft:200,tpot:100,e2el:30000' (ms). "
+            "Requires result jsons with per-request metrics."
+        ),
+    )
     args = parser.parse_args()
     metric_names = resolve_metric_names(args.metrics)
     m_values = parse_int_items(args.m_values)
+    slo_ms = parse_slo_arg(args.slo)
 
     baseline_sources, laser_sources, laser_legends = build_paths(
         args.model,
@@ -548,19 +627,21 @@ def main():
     # Data loading + FILTER arrival_rate == 0
     # ------------------------------------------------------------
     baseline_data, baseline_origin = load_first_available_result_table(
-        baseline_sources, "Baseline"
+        baseline_sources, "Baseline", prefer_raw=slo_ms is not None
     )
     print(f"Loaded baseline data: {baseline_origin}")
-    df_baseline = filter_result_table(baseline_data, args.dataset)
+    df_baseline = filter_result_table(baseline_data, args.dataset, slo_ms=slo_ms)
     if df_baseline.empty:
         raise ValueError(f"No baseline rows matched dataset '{args.dataset}'")
 
     dfs_laser = []
     for sources, legend in zip(laser_sources, laser_legends):
         try:
-            df, origin = load_first_available_result_table(sources, legend)
+            df, origin = load_first_available_result_table(
+                sources, legend, prefer_raw=slo_ms is not None
+            )
             print(f"Loaded LASER data: {origin}")
-            dfs_laser.append(filter_result_table(df, args.dataset))
+            dfs_laser.append(filter_result_table(df, args.dataset, slo_ms=slo_ms))
         except FileNotFoundError as exc:
             print(f"Warning: {exc}")
             dfs_laser.append(None)
@@ -600,6 +681,8 @@ def main():
         markers = itertools.cycle(MV_MARKERS)
         linestyles = itertools.cycle(MV_LINESTYLES)
 
+        baseline_label = _baseline_legend_label(args.mode)
+
         # 1. Plot Baseline
         ax.plot(
             baseline_summary["arrival_rate"],
@@ -610,7 +693,7 @@ def main():
             linewidth=IAGG_LINEWIDTH,
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="Top-k baseline",
+            label=baseline_label,
             zorder=10,
         )
         plot_metric_band(ax, baseline_summary, BASELINE_COLOR)
@@ -697,6 +780,7 @@ def main():
         linestyles = itertools.cycle(MV_LINESTYLES)
 
         baseline_curve = baseline_summary.sort_values("arrival_rate")
+        baseline_label = _baseline_legend_label(args.mode)
         ax.plot(
             baseline_curve["mean_x"],
             baseline_curve["mean_y"],
@@ -706,7 +790,7 @@ def main():
             linewidth=IAGG_LINEWIDTH,
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="Top-k baseline",
+            label=baseline_label,
             zorder=10,
         )
         plot_tradeoff_errors(ax, baseline_curve, BASELINE_COLOR)
@@ -766,11 +850,13 @@ def main():
     def save_legend_only():
         # Create a dummy figure
         ncol = len(laser_legends) + 1
-        fig = plt.figure(figsize=(1.9 * ncol, LEGEND_PLOT_FIGSIZE[1]))
-        ax = fig.add_subplot(111)
+        fig, ax = create_legend_canvas(
+            plt, font_size=legend_fontsize_for_model(args.model)
+        )
 
         handles = []
         labels = []
+        baseline_label = _baseline_legend_label(args.mode)
 
         # ---- Baseline (must match plot style) ----
         h_base, = ax.plot(
@@ -783,10 +869,10 @@ def main():
             markersize=LEGEND_MARKERSIZE,
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="Top-k baseline",
+            label=baseline_label,
         )
         handles.append(h_base)
-        labels.append("Top-k baseline")
+        labels.append(baseline_label)
 
         # ---- LASER variants ----
         colors = plt.cm.tab10(np.linspace(0, 1, 10))
@@ -809,9 +895,6 @@ def main():
             handles.append(h)
             labels.append(label)
 
-        # Remove axes
-        ax.axis("off")
-
         # Single-row legend
         ax.legend(
             handles,
@@ -829,12 +912,7 @@ def main():
         outname = f"{args.model}{filename_tag}_throughput_legend.pdf"
         output_path = os.path.join(args.outdir, outname)
         sns.despine(fig)
-        plt.savefig(
-            output_path,
-            dpi=300,
-            bbox_inches="tight",
-            pad_inches=0.02,
-        )
+        save_legend_pdf(plt, output_path)
         plt.close(fig)
 
         print(f"Saved legend: {output_path}")

@@ -1980,6 +1980,11 @@ def laser_routing(
     token_owner_ranks: torch.Tensor | None = None,
     use_token_locality: bool = False,
     scoring_func: int = 0,
+    rank_node_ids: torch.Tensor | None = None,
+    token_tier_local: float = 0.0,
+    token_tier_intra: float = 1.0,
+    token_tier_inter: float = 1.0,
+    t_fix_use_topk_ref: bool = False,
 ) -> None:
     if expert_locality_ranks is None:
         expert_locality_ranks = torch.empty(
@@ -2011,6 +2016,11 @@ def laser_routing(
         is_random_mode,
         use_token_locality,
         scoring_func,
+        rank_node_ids,
+        token_tier_local,
+        token_tier_intra,
+        token_tier_inter,
+        t_fix_use_topk_ref,
     )
 
 

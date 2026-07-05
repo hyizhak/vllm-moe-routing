@@ -1,0 +1,44 @@
+# General Evaluation Settings
+evaluation:
+  model: vllm
+  tasks:
+    - gsm8k
+  batch_size: auto
+  limit: null
+  num_fewshot: 0
+  system_prompt: |
+    You are a highly knowledgeable assistant. When answering multiple-choice questions,
+    only output the final answer as a single capital letter (A, B, C, or D).
+    For math word problems, output only the final numeric answer.
+  task_system_prompts:
+    gsm8k: |
+      You are a helpful assistant. Solve the following problem step-by-step and you must provide the final answer in the end.
+      Reminder: only include the final numeric answer on the last line
+  output_path: ./deepseek-laser-comm-only-sk-12-9-gsm8k-results
+
+# vLLM Model Arguments
+vllm_args:
+  pretrained: deepseek-ai/deepseek-moe-16b-chat
+  tensor_parallel_size: 1
+  data_parallel_size: 2
+  enable_expert_parallel: true
+  dtype: auto
+  gpu_memory_utilization: 0.9
+  trust_remote_code: true
+  max_model_len: 4096
+  additional_config:
+    laser_configs:
+      early:
+        epsilon_high: 0.6
+        t_fix: 0.3
+      middle:
+        epsilon_high: 0.6
+        t_fix: 0.3
+      final:
+        epsilon_high: 0.6
+        t_fix: 0.3
+      max_candidates: 12
+      m_choices: 9
+      enable_locality: true
+      locality_bias: 5.0
+      comm_cost_only: true

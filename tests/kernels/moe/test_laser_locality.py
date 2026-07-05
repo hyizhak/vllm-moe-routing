@@ -362,3 +362,203 @@ def test_remote_metrics_are_skipped_when_logging_is_disabled() -> None:
     assert router.laser_remote_assignments.item() == 0.0
     assert router.laser_total_assignments.item() == 0.0
     assert router.laser_remote_fraction.item() == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Hierarchical comm-cost tiers
+# ---------------------------------------------------------------------------
+
+
+def test_binary_costs_remain_default_without_tiers() -> None:
+    router = _DummyLaserRouter(
+        num_experts=4,
+        expert_map=torch.tensor([0, 1, -1, -1]),
+        enable_locality=True,
+        use_all2all_kernels=True,
+    )
+
+    assert router._laser_comm_tiers is None
+    torch.testing.assert_close(
+        router.laser_locality_costs,
+        torch.tensor([0.0, 0.0, 1.0, 1.0]),
+    )
+
+
+def test_tiered_costs_from_synthetic_topology() -> None:
+    """2 nodes x 2 ranks, 8 experts, rank 0's view: [local, local,
+    intra, intra, inter, inter, inter, inter]."""
+    router = _DummyLaserRouter(
+        num_experts=8,
+        expert_map=torch.tensor([0, 1, -1, -1, -1, -1, -1, -1]),
+        enable_locality=True,
+        use_all2all_kernels=True,
+    )
+    router.laser_config.comm_cost_tiers = {
+        "local": 0.0,
+        "intra_node": 1.0,
+        "inter_node": 2.0,
+    }
+    router.ep_size = 4
+    router.ep_rank = 0
+    router._laser_rank_node_ids_cache = [0, 0, 1, 1]
+    router._refresh_laser_locality_state()
+
+    assert router._laser_comm_tiers is not None
+    torch.testing.assert_close(
+        router.laser_locality_costs,
+        torch.tensor([0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0]),
+    )
+
+
+def test_single_node_tiers_match_binary_costs() -> None:
+    """On one node, {local: 0, intra_node: 1} must equal the binary
+    local/remote costs (the 2xA100 testbed case)."""
+    binary_router = _DummyLaserRouter(
+        num_experts=4,
+        expert_map=torch.tensor([0, 1, -1, -1]),
+        enable_locality=True,
+        use_all2all_kernels=True,
+    )
+    tiered_router = _DummyLaserRouter(
+        num_experts=4,
+        expert_map=torch.tensor([0, 1, -1, -1]),
+        enable_locality=True,
+        use_all2all_kernels=True,
+    )
+    tiered_router.laser_config.comm_cost_tiers = {
+        "local": 0.0,
+        "intra_node": 1.0,
+    }
+    tiered_router._laser_rank_node_ids_cache = [0, 0]
+    tiered_router._refresh_laser_locality_state()
+
+    torch.testing.assert_close(
+        tiered_router.laser_locality_costs,
+        binary_router.laser_locality_costs,
+    )
+
+    logits = torch.zeros(3, 4)
+    binary_weights, binary_ids = _route(binary_router, logits)
+    tiered_weights, tiered_ids = _route(tiered_router, logits)
+    torch.testing.assert_close(binary_ids, tiered_ids, atol=0, rtol=0)
+    torch.testing.assert_close(binary_weights, tiered_weights, atol=0, rtol=0)
+
+
+def test_comm_cost_profile_file_roundtrip(tmp_path) -> None:
+    import json
+
+    from vllm.model_executor.layers.fused_moe.config import (
+        load_comm_cost_profile,
+        normalize_comm_cost_tiers,
+    )
+
+    profile_path = tmp_path / "comm_cost.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "tiers": {"local": 0.0, "intra_node": 1.0, "inter_node": 2.0},
+                "metadata": {"measured_us_per_mb": {"intra_node": 12.3}},
+            }
+        )
+    )
+    tiers = load_comm_cost_profile(str(profile_path))
+    assert tiers == {"local": 0.0, "intra_node": 1.0, "inter_node": 2.0}
+
+    router = _DummyLaserRouter(
+        num_experts=4,
+        expert_map=torch.tensor([0, 1, -1, -1]),
+        enable_locality=True,
+        use_all2all_kernels=True,
+    )
+    router.laser_config.comm_cost_profile = str(profile_path)
+    router._refresh_laser_locality_state()
+    assert router._laser_comm_tiers == tiers
+
+    bad_path = tmp_path / "bad.json"
+    bad_path.write_text(json.dumps({"schema_version": 2, "tiers": {}}))
+    try:
+        load_comm_cost_profile(str(bad_path))
+        raise AssertionError("expected schema rejection")
+    except ValueError:
+        pass
+
+    try:
+        normalize_comm_cost_tiers(
+            {"local": 2.0, "intra_node": 1.0}, "test"
+        )
+        raise AssertionError("expected ordering rejection")
+    except ValueError:
+        pass
+
+    try:
+        normalize_comm_cost_tiers({"local": 0.0, "bogus": 1.0}, "test")
+        raise AssertionError("expected unknown-tier rejection")
+    except ValueError:
+        pass
+
+
+def test_laser_config_accepts_comm_cost_fields() -> None:
+    merged_kwargs = {
+        "epsilon_high": 0.6,
+        "t_fix": 0.3,
+        "comm_cost_only": True,
+        "comm_cost_profile": "/some/path.json",
+    }
+    config = LaserConfig(**merged_kwargs)
+    assert config.comm_cost_profile == "/some/path.json"
+    assert config.comm_cost_tiers is None
+
+
+def test_hierarchical_token_tiers_in_torch_fallback() -> None:
+    """Token-locality routing with a 2-node topology must prefer
+    same-rank, then same-node, then remote-node experts (torch path)."""
+    router = _DummyLaserRouter(
+        num_experts=8,
+        expert_map=torch.tensor([0, 1, -1, -1, -1, -1, -1, -1]),
+        enable_locality=True,
+        use_all2all_kernels=True,
+    )
+    router.laser_config.comm_cost_tiers = {
+        "local": 0.0,
+        "intra_node": 1.0,
+        "inter_node": 2.0,
+    }
+    # 4 EP ranks (2 experts each) across 2 nodes; dp_size stays 2, so the
+    # DP-collapsed node map has one entry per DP group.
+    router.ep_size = 4
+    router.ep_rank = 0
+    router._laser_rank_node_ids_cache = [0, 0, 1, 1]
+    router._refresh_laser_locality_state()
+
+    assert router._laser_token_rank_node_ids is not None
+    assert router._laser_token_tiers == (0.0, 1.0, 2.0)
+    # dp groups of 2 EP ranks each -> node of group 0 = 0, group 1 = 1
+    assert router._laser_token_rank_node_ids.tolist() == [0, 1]
+
+    # Flat logits, all tokens owned by dp rank 0: with expert ranks
+    # dp-collapsed to [0,0,0,0,1,1,1,1], experts 0-3 are same-"rank",
+    # so the top-1 pick must stay in 0-3 for rank-0 tokens.
+    _, topk_ids = _route(router, torch.zeros(3, 8))
+    assert torch.all(topk_ids < 4)
+
+
+def test_t_fix_reference_flag_flows_to_plan() -> None:
+    router = _DummyLaserRouter(
+        num_experts=4,
+        expert_map=torch.tensor([0, 1, -1, -1]),
+        enable_locality=True,
+        use_all2all_kernels=True,
+    )
+    assert router._laser_t_fix_use_topk is False
+
+    router.laser_config.t_fix_reference = "topk"
+    router._refresh_laser_locality_state()
+    assert router._laser_t_fix_use_topk is True
+
+    router.laser_config.t_fix_reference = "bogus"
+    try:
+        router._refresh_laser_locality_state()
+        raise AssertionError("expected ValueError for bad t_fix_reference")
+    except ValueError:
+        pass
