@@ -468,6 +468,10 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                 m_choices >= max_candidates || candidate_count <= m_choices;
             if (!use_all_candidates) {
                 subset_local_mask = 0u;
+                // Round 22: track selected candidate ranks in a register
+                // bitmask instead of clearing cand_scores[best_pos] at a
+                // runtime index, so cand_scores stays register-resident.
+                uint32_t selected_mask = 0u;
                 float cand_scores[kMaxCandidatesSupported];
                 if (subsample_noise_is_generated) {
 #pragma unroll
@@ -514,8 +518,9 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                     int best_pos = -1;
 #pragma unroll
                     for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
-                        if (c_idx >= max_candidates) break;
-                        float val = cand_scores[c_idx];
+                        const bool avail =
+                            ((selected_mask >> c_idx) & 1u) == 0u;
+                        float val = avail ? cand_scores[c_idx] : kNegInf;
                         if (val > best_val ||
                             (val == best_val && c_idx < best_pos)) {
                             best_val = val;
@@ -523,8 +528,8 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                         }
                     }
                     if (best_pos >= 0 && best_val > kNegInf * 0.5f) {
+                        selected_mask |= (1u << best_pos);
                         const int idx = candidate_idx[best_pos];
-                        cand_scores[best_pos] = kNegInf;
                         const int owner_thread =
                             (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
                         if (thread_group_idx == owner_thread) {

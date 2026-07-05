@@ -1274,3 +1274,170 @@ Fresh log started on 2026-05-28.
 - Performance: default path unchanged (flag false selects the exact legacy code path; anchor selection is one predicated index per row).
 - Sweep prep: `lm-eval/run_sk_tfix_sweep.sh` runs the s(k) t_fix sweep (grid 0..1.0 step 0.1, gsm8k + arc_challenge) for `deepseek-laser-comm-only-sk-topk-12-9` and `mixtral-laser-comm-only-sk-topk-6-4`; base configs under `configs/comm/*/{deepseek,mixtral}_laser-comm-only-sk-topk-*_eval_config.yaml` carry `t_fix_reference: topk` through the generated per-point configs (verified with --generate-only).
 - Decision: keep.
+
+## H200 Session Baseline (new driver, 2026-07-04)
+- Date: 2026-07-04
+- Hardware: same `NVIDIA H200` (cc 9.0), driver upgraded from `575.57.08` to `610.43.02`, torch `2.9.0+cu128` (CUDA runtime 12.8) in the CUDA 12.9 container.
+- Re-established the firm kernel baseline on the current kept source (Rounds 16/17/19/20, HEAD `95fb51afa`, module `laser_routing_eval_434333967653`) with `bench_h200_comm_only.py` (generated device-counter noise, five 500-iteration samples): graph replay `avg_ms=0.009574`, direct op `avg_ms=0.010654`, sample spread <0.05%. Correctness harness passed (ids in range, unique per row, finite weights; graph replay stochastic; counter advances 4096/launch).
+- This is consistent with the post-merge baseline (`0.009626`/`0.010533`) within cross-session noise, so the driver upgrade did not shift the target. Output: `experiments/kernel_optimization/notes/h200_baseline_2026-07-04.json`.
+
+### H200 Round 22
+- Date: 2026-07-04
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `95fb51afa` (kernel = H200 Rounds 16/17/19/20).
+- Optimisation hypothesis: The fast-path subsample selection scan is the largest remaining profiled region (~20% of stall samples in the Round 20/21 NCU). `cand_scores[kMaxCandidatesSupported]` is forced into local memory (stack) because the selection clears the chosen entry with a runtime-indexed write `cand_scores[best_pos] = kNegInf` (the Round 18 note identified this exact cause). Replacing that clear with a register `selected_mask` bitmask — skipping already-selected ranks in the scan — leaves `cand_scores` accessed only by compile-time indices, so ptxas can promote it to registers and remove the repeated local-memory loads that dominate the scan's stall_wait samples.
+- Bottleneck targeted: Local-memory (stack) latency / `stall_wait` in the comm-only epsilon-one fast-path subsample selection scan.
+- Exact change: In the fast-path subsample branch, added `uint32_t selected_mask = 0u`; removed the `if (c_idx >= max_candidates) break;` early exit in the inner scan (the fill already writes `kNegInf` to tail slots `>= max_candidates`, so the fixed-width scan over `kMaxCandidatesSupported` is equivalent); read each candidate as `float val = avail ? cand_scores[c_idx] : kNegInf` with `avail = ((selected_mask >> c_idx) & 1u) == 0u`; and replaced `cand_scores[best_pos] = kNegInf` with `selected_mask |= (1u << best_pos)`. Selection is bit-identical: in both versions a selected candidate contributes `kNegInf` to later scans. `candidate_idx` and both noise paths (generated device-counter, compact tensor, full tensor) are unchanged. The generic (non-warp) path at line 843+ is untouched.
+- Correctness result: Strict float32 vs torch reference passed for BOTH static-locality and token-locality (`weights_match=true, ids_match=true, counts_match=true`). Dense bf16 old-vs-new vs the Round 20 kernel (module `434333967653`) reported `ids_equal=true`, `max_weight_abs_diff=0.0` for both static and token locality. Generated-counter outputs valid (ids in range, unique per row, finite weights); CUDA graph replay stochastic (`replay_ids_change_0_1/1_2=true`, counter advances 4096/launch).
+- Baseline runtime: Round 20 source on the 2026-07-04 session harness: graph replay `avg_ms=0.009574`, direct op `avg_ms=0.010654`.
+- Previous best runtime: Round 20 graph replay `avg_ms=0.009574` (this-session remeasurement; the 2026-07-03 session-confirmation value was `0.009614`).
+- New runtime: Edited module `laser_routing_eval_c520dcea10ae`: standalone graph replay `avg_ms=0.008923`, direct op `avg_ms=0.010012`. Interleaved same-process A/B (10 samples/side, per-side spread <0.1%): ref `avg_ms=0.009577` vs new `avg_ms=0.008925`, `new_over_ref=0.9320`.
+- Speedup vs baseline: `-6.80%` graph replay in interleaved A/B; `-6.8%` standalone graph replay; `-6.0%` direct op.
+- Speedup vs previous best: `-6.80%` vs Round 20.
+- Resource changes:
+  - registers per thread: unchanged at `REG:40`.
+  - stack: decreased from `STACK:336` to `STACK:272` (−64 bytes = the eliminated `cand_scores[16]` float array; `LOCAL:0`).
+  - shared memory per block: unchanged at `SHARED:1040`.
+- Decision:
+  - keep
+- Commit: This commit.
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-04.svg`
+- Notes: Largest single-round graph-replay win since Round 16. It realises the Round 21 "register-resident candidate state" hypothesis for `cand_scores` via a selected-rank bitmask, and specifically avoids the Round 18 trap: there the argmax-tree helper took a `const float*` and re-materialised `cand_scores` in local memory; here the scan keeps compile-time indexing so the array is register-promoted (confirmed by the −64 B stack drop). Output: `experiments/kernel_optimization/notes/h200_round22.json`.
+- Next hypothesis: `candidate_idx[kMaxCandidatesSupported]` is still local memory (runtime-indexed write in the extraction loop; `candidate_idx[best_pos]` read in selection). Since kept candidates form a prefix `[0, candidate_count)`, the generated-fill `candidate_idx[c_idx] >= 0` validity test can become `c_idx < candidate_count`, dropping candidate_idx reads from the hot generated fill; then a rank->local-expert register map (mirroring `row_work`) could remove `candidate_idx` entirely.
+
+### H200 Round 23
+- Date: 2026-07-04
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `41a344f70` (H200 Round 22).
+- Optimisation hypothesis: `candidate_idx[kMaxCandidatesSupported]` is written by a runtime-indexed store 12x per row on EVERY row in the extraction loop, and those writes are dead for the ~69% use-all rows (candidate_idx is only read in the subsample branch). Packing the candidate expert ids into registers (the Round 21 "packed candidate ids into two 64-bit registers" hypothesis) should remove that local-memory traffic. Implemented as a templated `LaserCandidatePack<NUM_EXPERTS>` (8-bit slots / 2 words for `NUM_EXPERTS<=255`, 16-bit / 4 words otherwise, since `use_warp_kernel` enables this comm-only fast path for `num_experts>=64`, including 256-576), with all word indexing by compile-time unrolled index and only value selects/shifts driven by the runtime slot.
+- Bottleneck targeted: Local-memory (stack) traffic from the `candidate_idx` array across all rows.
+- Exact change: Replaced `LocalIndexType candidate_idx[kMaxCandidatesSupported]` in the fast path with `LaserCandidatePack<NUM_EXPERTS> cand_pack`; extraction writes `cand_pack.set(c_idx, keep ? expert+1 : 0)`; the two fills and the selection read `cand_pack.get(...)`. Generic path unchanged.
+- Correctness result: Dense bf16 old-vs-new vs Round 22 (module `c520dcea10ae`) reported `ids_equal=true`, `max_weight_abs_diff=0.0` for both static and token locality; generated-counter outputs valid. (Semantically identical, so no separate strict-float32 run was needed before the perf decision.)
+- Baseline runtime: Round 22 source, same-session A/B reference graph replay `avg_ms=0.009028`.
+- Previous best runtime: Round 22.
+- New runtime: Edited module `laser_routing_eval_3334fadda435`: standalone graph replay `avg_ms=0.009484`, direct op `avg_ms=0.010532`. Interleaved same-process A/B (10 samples/side): ref (Round 22) `avg_ms=0.009028` vs new `avg_ms=0.009487`, `new_over_ref=1.0508`.
+- Speedup vs baseline: `+5.08%` (slower) graph replay in interleaved A/B.
+- Speedup vs previous best: `+5.08%` (slower).
+- Resource changes:
+  - registers per thread: unchanged at `REG:40`.
+  - stack: unchanged at `STACK:272` (candidate_idx's ~16 bytes did NOT come off the stack — the packed `words[]` array spilled instead, so no local memory was saved; `LOCAL:0` both before and after).
+  - shared memory per block: unchanged at `SHARED:1040`.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-04.svg`
+- Notes: Reverted to the Round 22 committed source. Lesson: the `candidate_idx` local stores are NOT a real bottleneck. The unchanged stack (and `LOCAL:0`) shows ptxas was already handling `candidate_idx` well (likely register-promoted or cheaply spilled and overlapped with the argmax compute), and the `words[]` array in `LaserCandidatePack` spilled to the stack anyway because the runtime-slot `set`/`get` (used by extraction and selection) prevented full scalarisation. The packed form only added compare/select/shift ALU and a loop-carried OR dependency in the already-serial extraction loop. Output: `experiments/kernel_optimization/notes/h200_round23.json`.
+- Next hypothesis: Attack the cross-lane butterfly reductions instead (they run on 100% of rows, 12x extraction + 6x final). In the FINAL top-k loop, the winning expert's softmax prob already lives in `row_probs[local_idx]` on that expert's owner lane, so the payload (`picked_prob`) does not need to be carried through `laser_argmax_tree_payload` and shuffled to lane 0 — the owner lane can write the output directly, removing one shuffle per butterfly step and the payload tree.
+
+### H200 Round 24
+- Date: 2026-07-04
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `41a344f70` (H200 Round 22).
+- Optimisation hypothesis: The final top-k butterfly shuffles three values per step (`max_val`, `expert`, `picked_prob`). Since the winning expert's softmax prob already lives in `row_probs[local_idx]` on that expert's owner lane, the owner lane can write both outputs directly, removing the `picked_prob` shuffle (one of three per step, 18 shuffles/row) and the `laser_argmax_tree_payload` carry.
+- Bottleneck targeted: Cross-lane shuffle count / dependency in the final top-k reduction.
+- Exact change: In the final top-k loop, used `laser_argmax_tree` instead of `laser_argmax_tree_payload`, dropped the `picked_prob` shuffle, and moved the output write into the winning expert's owner-lane block (`out_w_row[k]=row_probs[local_idx]`, guarded by `row_valid`), merged with the existing owner-lane row_work clear.
+- Correctness result: Dense bf16 old-vs-new vs Round 22 reported `ids_equal=true`, `max_weight_abs_diff=0.0` for both static and token locality (`row_probs[local_idx]` on the owner lane is bit-identical to the payload `picked_prob`); generated-counter outputs valid.
+- Baseline runtime: Round 22 source, same-session A/B reference graph replay `avg_ms=0.009022`.
+- Previous best runtime: Round 22.
+- New runtime: Edited module: standalone graph replay `avg_ms=0.009045`, direct op `avg_ms=0.010122`. Interleaved A/B (10 samples/side): ref (Round 22) `avg_ms=0.009022` vs new `avg_ms=0.009048`, `new_over_ref=1.0029`.
+- Speedup vs baseline: `+0.29%` (slower, within noise) graph replay in interleaved A/B.
+- Speedup vs previous best: `+0.29%` (no improvement).
+- Resource changes: registers, stack, shared unchanged region-wise; not a keep.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-04.svg`
+- Notes: Reverted to Round 22. Removing the `picked_prob` shuffle did not shorten the butterfly's critical path: the `max_val`+`expert` shuffle/compare-select chain dominates each step and the `picked_prob` shuffle ran in parallel with it, so dropping it left the per-step dependency unchanged. Together with Round 23 this indicates the remaining critical path is neither the `candidate_idx` local stores nor the butterfly shuffles, but the serial selection-sort dependency of the extraction loop (each iteration's argmax depends on the previous iteration's `row_work` clear). Output: `experiments/kernel_optimization/notes/h200_round24.json`.
+
+## H200 No-Progress Note After Round 24 (2026-07-04)
+- Date: 2026-07-04
+- Status: Round 22 kept (`-6.80%`, committed `41a344f70`); Rounds 23 and 24 rolled back. Two consecutive non-improving rounds after the Round 22 keep.
+- Profiler availability: Nsight Compute is UNAVAILABLE this session — `ncu --set full` fails with `ERR_NVGPUCTRPERM` (GPU performance-counter permission) after the driver upgrade to `610.43.02`. The 2026-07-03 NCU profiles (which still succeeded) predate the driver change. `cuobjdump --dump-resource-usage` still works (no counters needed) and was used for all resource numbers this session.
+- Evidence-based bottleneck read (no live profiler): Round 22 confirmed the subsample `cand_scores` local memory was a real cost (removing it: `-6.8%`, stack `-64 B`). Round 23 showed `candidate_idx` local stores are NOT a real cost (packing regressed `+5.1%`, stack unchanged, `LOCAL:0`). Round 24 showed the butterfly shuffle count is NOT the critical path (removing one shuffle/step was neutral). The remaining first-order cost is most likely the serial selection-sort dependency chain in the extraction loop (12 iterations, each argmax gated on the previous iteration's `row_work` clear) plus the fundamental small-grid/low-occupancy limit (256 CTAs on 132 SMs, geometry changes already exhausted in Rounds 4/5/6/12).
+- Consequence: Further single-kernel micro-optimisation of this comm-only fast path has reached diminishing returns for the DeepSeek m7 target, consistent with the earlier Round 14 and Round 21 no-progress conclusions. Higher-value directions would be algorithmic (a threshold-then-bitonic top-candidate pass that removes the selection-sort serial dependency) or scope-expanding (batching/fusing neighbouring routing work to raise occupancy), and ideally should wait until GPU performance counters are re-enabled so the bottleneck can be re-confirmed with NCU.
+
+### H200 Round 25 (bitonic top-candidate extraction)
+- Date: 2026-07-04
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `41a344f70` (H200 Round 22).
+- Direction: Replace the serial `max_candidates`-round selection-sort extraction (each round's argmax gated on the previous round's `row_work` clear) with a parallel warp-distributed bitonic sort, to break the serial dependency chain.
+- Design + host verification: Sort all `NUM_EXPERTS` (prob, expert) pairs descending, then read off the top-`max_candidates`. Key = `(float_bits(prob) << 32) | ~expert` (softmax probs are >= 0 so float bits are monotonic; `~expert` gives the lowest-expert tie-break). candidate_count derived as `min(max_candidates, max(top_k, T))` with `T = count(prob >= max_prob*t_fix)`. Guarded to power-of-two `NUM_EXPERTS` with `LDG_PER_THREAD == 1` (contiguous lane-major layout `expert = thread_group_idx*VPT + local`); other shapes keep the selection-sort. A standalone host C++ simulation of the exact XOR-bitonic network + comparator + gather + candidate_count ran 200k random + tie-heavy cases across five lane/VPT configs with zero mismatches vs the selection-sort ordering before the kernel edit.
+- Exact change: Added `laser_bitonic_stage`/`laser_bitonic_sort` (compile-time-recursed K/J schedule; `J >= VPT` cross-lane via `__shfl_xor`, `J < VPT` intra-lane register compare-exchange) and `laser_bitonic_gather` (broadcast ranked ids to all lanes, `candidate_idx[r] = r < candidate_count ? expert : -1`). The extraction was wrapped in `if constexpr (kUseBitonic) { bitonic } else { original selection-sort }`, with the use-all subset mask rebuilt from `candidate_idx` after the sort. Downstream (subsample, locality, final top-k) unchanged.
+- Correctness result: Dense bf16 old-vs-new vs Round 22 (module `c520...`) reported `ids_equal=true`, `max_weight_abs_diff=0.0` for BOTH static and token locality — the bitonic output is bit-identical to the selection-sort. Generated-counter outputs valid (ids in range, unique per row, finite weights; graph replay stochastic).
+- Baseline runtime: Round 22 source, same-session A/B reference graph replay `avg_ms=0.008935`.
+- Previous best runtime: Round 22.
+- New runtime: bitonic module `laser_routing_eval_f392676fd8ab`: standalone graph replay `avg_ms=0.010454`, direct op `avg_ms=0.011500`. Interleaved A/B (10 samples/side): ref (Round 22) `avg_ms=0.008935` vs new `avg_ms=0.010455`, `new_over_ref=1.1701`.
+- Speedup vs baseline: `+17.0%` (slower) graph replay in interleaved A/B; `+14.9%` direct op.
+- Speedup vs previous best: `+17.0%` (slower).
+- Resource changes:
+  - registers per thread: unchanged at `REG:40` (capped by `__launch_bounds__`).
+  - stack: increased from `STACK:272` to `STACK:384` (+112 bytes — the `skey[VPT]` uint64 working set spilled to local memory because REG is capped at 40).
+  - shared memory per block: unchanged at `SHARED:1040`; `LOCAL:0` reported (spill counted in STACK).
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-04.svg`
+- Notes: Reverted to Round 22. The bitonic approach is algorithmically correct and elegant but regresses 17% on this target for two compounding reasons: (1) the full 64-element sort plus the all-lane gather does roughly 2x the total warp-shuffle work of the 12-round selection-sort (the sort's 64-bit key shuffles are 2 hardware shuffles each), and (2) the `skey[VPT]` uint64 working set does not fit under the launch-bound register cap and spills to the stack (+112 B). This is decisive because it combines with the Round 24 result: Round 24 showed removing a shuffle was neutral, and Round 25 shows adding shuffles is strongly negative, so the kernel's limit on this target is warp-shuffle throughput / register capacity, NOT the extraction's serial dependency depth. A partial bitonic (top-k selection network) would still hold a comparable working set and shuffle volume, so it is unlikely to overcome the register cap; the selection-sort remains the best extraction structure here. Output: `experiments/kernel_optimization/notes/h200_round25_bitonic.json`, host sim in the session scratchpad.
+- Next hypothesis: Not another extraction-structure change. If revisited, either raise the register budget (relax `__launch_bounds__` only if occupancy is truly grid-limited, though Round 15 showed the launch-bound hint hurt) or expand scope beyond the single kernel (batch/fuse routing to raise the 256-CTA grid). Best deferred until NCU counters are re-enabled to confirm the shuffle-throughput hypothesis directly.
+
+### H200 Round 26 (bitonic + relaxed register cap)
+- Date: 2026-07-04
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `41a344f70` (H200 Round 22).
+- Direction: Test whether the Round 25 bitonic regression was caused by the register spill (STACK 272->384 under the REG:40 launch-bound cap) rather than the extra shuffle work. Re-applied the Round 25 bitonic path and additionally relaxed the warp kernel's `__launch_bounds__` min-blocks hint from 12 to 6 (raising the register cap to ~80) ONLY for the bitonic-eligible instantiation (`COMM_ONLY && EPSILON_HIGH_IS_ONE && pow2(NUM_EXPERTS) && VPT*sizeof(InputType)==BYTES_PER_LDG`). The target is grid-limited (~1.9 blocks/SM on a 256-CTA launch), so the higher register budget costs no achieved occupancy.
+- Exact change: `__launch_bounds__(WARPS_PER_CTA*WARP_SIZE_PARAM, <bitonic? 6 : 12>)` plus the Round 25 bitonic sort/gather in the extraction.
+- Correctness result: Dense bf16 old-vs-new vs Round 22 reported `ids_equal=true`, `max_weight_abs_diff=0.0` for both static and token locality; generated-counter outputs valid.
+- Baseline runtime: Round 22 source, same-session A/B reference graph replay `avg_ms=0.009007`.
+- Previous best runtime: Round 22.
+- New runtime: module `laser_routing_eval_39b35afb33a7`: standalone graph replay `avg_ms=0.010101`, direct op `avg_ms=0.011165`. Interleaved A/B (10 samples/side): ref (Round 22) `avg_ms=0.009007` vs new `avg_ms=0.010108`, `new_over_ref=1.1223`.
+- Speedup vs baseline: `+12.2%` (slower) graph replay in interleaved A/B.
+- Speedup vs previous best: `+12.2%` (slower). (Improved from Round 25's `+17.0%`, i.e. relaxing the cap recovered ~5 pp.)
+- Resource changes:
+  - registers per thread: increased from `REG:40` to `REG:70` (relaxed cap).
+  - stack: decreased from Round 25's `STACK:384` back to `STACK:272` — the spill is ELIMINATED, skey[] is now register-resident.
+  - shared memory per block: unchanged at `SHARED:1040`; `LOCAL:0`.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-04.svg`
+- Notes: Reverted to Round 22. This isolates the two components of the Round 25 regression cleanly: the register spill accounted for ~5 pp (`+17.0% -> +12.2%` once eliminated), but the residual `+12.2%` with no spill and no occupancy loss is the ~2x warp-shuffle work of the full 64-element sort plus the all-lane gather. Conclusion: the LASER comm-only fast path is warp-shuffle-throughput bound on this H200 target, so any extraction restructure that increases total shuffle volume loses even when register-resident. The selection-sort remains the best extraction structure; the bitonic direction is closed for this target. Output: `experiments/kernel_optimization/notes/h200_round26_bitonic_relaxed.json`.
+- Next hypothesis: Stop extraction restructuring. The only remaining single-kernel lever that could reduce shuffle volume is fewer cross-lane reductions (e.g. a wider VPT / fewer lanes per row so more work is intra-lane register argmax and fewer butterfly steps) — but Round 4 already showed changing the row geometry regressed. Realistic further gains need NCU (blocked this session) to confirm the shuffle-bound hypothesis and to guide a geometry or scope change, or a surrounding-path (batching/fusion) change to raise the 256-CTA grid.
+
+### H200 Round 27 (wider VPT / fewer lanes per row)
+- Date: 2026-07-04
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `41a344f70` (H200 Round 22).
+- Direction: Reduce cross-lane shuffle volume by widening VPT so each row uses fewer lanes and the butterfly reductions have fewer steps. For 64 experts, VPT 8->16 gives THREADS_PER_ROW 8->4 (butterfly 3 steps -> 2). Paired with WARPS_PER_TB 4->2 to keep ROWS_PER_CTA=16 and the 256-CTA grid constant, isolating the shuffle-reduction effect from the small-grid limit.
+- Exact change: Added a `FORCE_VPT` template parameter to `laserRoutingLauncherHelper` (0 = auto) that overrides the auto-derived VPT and re-derives THREADS_PER_ROW / ROWS_PER_WARP; added a `LAUNCH_LASER_V(..., FVPT)` macro with `LAUNCH_LASER` defaulting FVPT=0; switched the 64-expert launch to `LAUNCH_LASER_V(64, 2, 16B, 16)`. VPT=16 gives LDG_PER_THREAD=2 (strided layout), so this stays on the selection-sort path (kUseBitonic=false).
+- Correctness result: Dense bf16 old-vs-new vs Round 22 reported `ids_equal=true` for both static and token locality, with `max_weight_abs_diff=8.94e-08` (not 0 because the smaller lane count changes the softmax sum-reduction order; the selection/ids are identical and weights are within float tolerance). Generated-counter outputs valid.
+- Baseline runtime: Round 22 source, same-session A/B reference graph replay `avg_ms=0.009037`.
+- Previous best runtime: Round 22.
+- New runtime: module `laser_routing_eval_be2e7f9da378`: standalone graph replay `avg_ms=0.026318`, direct op `avg_ms=0.027604`. Interleaved A/B: ref (Round 22) `avg_ms=0.009037` vs new `avg_ms=0.026318`, `new_over_ref=2.912`.
+- Speedup vs baseline: `+191%` (nearly 3x slower) graph replay.
+- Speedup vs previous best: `+191%`.
+- Resource changes:
+  - registers per thread: increased from `REG:40` to `REG:69`.
+  - stack: increased from `STACK:272` to `STACK:528` (+256 bytes — massive spill).
+  - shared memory per block: unchanged at `SHARED:1040`; `LOCAL:0`.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-04.svg`
+- Notes: Reverted to Round 22. Wider VPT does cut butterfly steps (3->2) but it doubles every per-thread working set (`row_probs[VPT]`, `row_work[VPT]`, `candidate_idx[VPT]`, `cand_scores[VPT]`) AND doubles the `laser_argmax_tree<VPT>` temporaries (`v[VPT]`, `p[VPT]`, and `q[VPT]` for the payload tree), which are materialised max_candidates+top_k times. That register demand blows past the file and spills 528 B/thread, and the spill traffic dominates by ~3x, swamping any shuffle saving. Combined with Round 4 (narrower VPT=4 regressed +11% from wider reductions), both VPT directions now fail: VPT=8 is a robust local optimum. The extraction's serial argmax working-set size, not just its shuffle count, is what caps this. The FORCE_VPT plumbing was reverted with the rest.
+- Conclusion for the session: The comm-only fast path is warp-shuffle-throughput bound (Rounds 25/26) but cannot be helped by reducing shuffles via wider VPT because the register/spill cost grows faster (Round 27). Single-kernel structure and geometry are exhausted for this DeepSeek m7 H200 target. Round 22 (`-6.80%`, committed `41a344f70`) stands as the session's win. Further gains require NCU (blocked: `ERR_NVGPUCTRPERM`) to re-confirm the bottleneck, or a scope change beyond the single kernel (batch/fuse routing to raise the 256-CTA grid).
+
+### H200 Round 28 (relax register cap for grid-limited occupancy)
+- Date: 2026-07-04
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `41a344f70` (H200 Round 22).
+- Direction: Occupancy angle. The target runs grid-limited: 256 CTAs on 132 SMs is ~2 blocks/SM (~7.7 warps/SM, 11% occupancy), far below the `__launch_bounds__(128, 12)` cap of 12 blocks/SM. Warps/SM is fixed by `total_rows/rows_per_warp/SMs` and cannot grow without narrower VPT (Round 4 regressed), but the 12-block register cap (forcing REG:40) is wasted headroom. Relaxing it to 4 blocks/SM (~REG:128) is free occupancy-wise and might let ptxas cut the Round 22 selection-sort's `STACK:272` spill.
+- Exact change: `__launch_bounds__(WARPS_PER_CTA*WARP_SIZE_PARAM, <target? 4 : 12>)`, target = `COMM_ONLY && EPSILON_HIGH_IS_ONE && pow2(NUM_EXPERTS) && VPT*sizeof(InputType)==BYTES_PER_LDG`.
+- Correctness result: Dense bf16 old-vs-new vs Round 22 `ids_equal=true`, `max_weight_abs_diff=0.0` (same code, only the register budget changed); generated-counter outputs valid.
+- Baseline runtime: Round 22 source, same-session A/B reference.
+- New runtime: module `laser_routing_eval_b7f7e26806b2`. Interleaved A/B graph replay `new_over_ref=0.9969`.
+- Speedup vs baseline: `-0.31%` (within noise; no meaningful change).
+- Speedup vs previous best: neutral.
+- Resource changes:
+  - registers per thread: `REG:40 -> REG:48` — ptxas took only 8 more registers, nowhere near the ~128 the relaxed cap allowed, i.e. it did not WANT more registers.
+  - stack: `STACK:272 -> STACK:272` (UNCHANGED). The 272 B is not spill; it is irreducible local memory (the `candidate_idx[16]` array has data-dependent indexing `candidate_idx[best_pos]`, which forces local memory regardless of register budget).
+  - shared memory per block: unchanged at `SHARED:1040`; `LOCAL:0`.
+- Decision:
+  - rollback
+- Plot: `experiments/kernel_optimization/notes/plots/h200_comm_only_m7_rounds_2026-07-04.svg`
+- Notes: Reverted to Round 22. This closes the single-kernel occupancy direction: the kernel is not register/spill-limited (relaxing the cap is neutral and ptxas doesn't use the headroom), its `STACK:272` is irreducible runtime-indexed arrays, and its warps/SM is capped by the small 4096-row workload divided by rows/warp — which can only rise with narrower VPT (more shuffles, Round 4 regressed). There is no free single-kernel occupancy lever. A real occupancy/batching win requires MORE rows per launch, i.e. a call-site change that batches routing across MoE layers or fuses routing into the dispatch/expert path (in `vllm/model_executor/layers/fused_moe/`, outside this kernel file), or a workload with more tokens than the 4096-row decode shape.
+- Session-final decision: Stop single-kernel optimization for this target. Across Rounds 22-28 (1 kept, 6 rolled back) the DeepSeek-m7 H200 comm-only fast path is confirmed to be a robust local optimum at Round 22. The kernel is jointly shuffle-throughput-sensitive, grid/occupancy-limited by the small workload, and carries irreducible local-memory candidate state; every structural, geometric, and occupancy lever tried either regresses or is neutral. Productive next work is out-of-kernel (call-site batching/fusion) or blocked on NCU counter access.
