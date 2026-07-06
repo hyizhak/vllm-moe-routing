@@ -47,7 +47,7 @@ def laser_routing_reference(
     topk_mass = base_weights.sum(dim=-1)
     needs_laser = topk_mass < epsilon_high
 
-    threshold = base_weights[:, :1] * t_fix
+    threshold = base_weights[:, top_k - 1 : top_k] * t_fix
     mask_t = probs >= threshold
     mask_t.scatter_(1, base_indices, True)
 

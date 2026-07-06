@@ -33,12 +33,14 @@ from utils.plot_style import (
     LEGEND_HANDLELENGTH,
     LEGEND_HANDLETEXTPAD,
     LEGEND_MARKERSIZE,
-    LEGEND_PLOT_FIGSIZE,
     MARKER_EDGECOLOR,
     MARKER_EDGEWIDTH,
     LARGE_RCPARAMS,
     PLOT_FIGSIZE,
     SCORE_LINEWIDTH,
+    create_legend_canvas,
+    legend_fontsize_for_path,
+    save_legend_pdf,
     set_plot_style,
 )
 
@@ -355,8 +357,7 @@ def _save_legend_only(path: Path, legend_specs: list[dict], plt, sns) -> None:
 
     ncol = len(legend_specs) if len(legend_specs) <= 6 else 6
 
-    fig = plt.figure(figsize=(1.9 * ncol, LEGEND_PLOT_FIGSIZE[1]))
-    ax = fig.add_subplot(111)
+    fig, ax = create_legend_canvas(plt, font_size=legend_fontsize_for_path(path))
 
     handles = []
     labels = []
@@ -376,7 +377,6 @@ def _save_legend_only(path: Path, legend_specs: list[dict], plt, sns) -> None:
         handles.append(handle)
         labels.append(spec["label"])
 
-    ax.axis("off")
     ax.legend(
         handles,
         labels,
@@ -392,7 +392,7 @@ def _save_legend_only(path: Path, legend_specs: list[dict], plt, sns) -> None:
     if sns is not None:
         sns.despine(fig)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=300, bbox_inches="tight", pad_inches=0.02)
+    save_legend_pdf(plt, path)
     plt.close(fig)
     print(f"Saved legend: {path}")
 

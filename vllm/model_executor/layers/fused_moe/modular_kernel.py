@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from math import prod
@@ -15,6 +16,9 @@ from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+from vllm.model_executor.layers.fused_moe.phase_timer import (
+    get_moe_phase_timer,
+)
 from vllm.model_executor.layers.fused_moe.utils import (
     _resize_cache,
     count_expert_num_tokens,
@@ -31,6 +35,12 @@ from vllm.v1.worker.ubatching import (
 )
 
 logger = init_logger(__name__)
+
+
+# Shared no-op context for the timing-disabled hot path: nullcontext is
+# stateless, so one instance serves every phase bracket without per-call
+# allocation.
+_NULL_CTX = nullcontext()
 
 
 def _pplx_clone_chunks_enabled() -> bool:
@@ -757,12 +767,16 @@ class FusedMoEModularKernel(torch.nn.Module):
         fused_experts: FusedMoEPermuteExpertsUnpermute,
         shared_experts: torch.nn.Module | None = None,
         shared_experts_stream: torch.cuda.Stream | None = None,
+        layer_name: str | None = None,
     ):
         super().__init__()
         self.prepare_finalize = prepare_finalize
         self.fused_experts = fused_experts
         self.shared_experts = shared_experts
         self.shared_experts_stream = shared_experts_stream
+        self.layer_name = layer_name
+        self._moe_phase_timer = get_moe_phase_timer()
+        self._dbo_timing_warned = False
 
         self._post_init_setup()
         assert (
@@ -1329,6 +1343,16 @@ class FusedMoEModularKernel(torch.nn.Module):
         else:
             output = torch.zeros_like(hidden_states)
 
+        timer = self._moe_phase_timer
+        if timer is not None and dbo_enabled():
+            if not self._dbo_timing_warned:
+                logger.warning(
+                    "MoE phase timing is disabled under dual batch overlap; "
+                    "phase brackets would not surround the collectives."
+                )
+                self._dbo_timing_warned = True
+            timer = None
+
         use_shared_experts_stream, hidden_states_clone = (
             self._maybe_setup_shared_experts_stream(hidden_states)
         )
@@ -1449,48 +1473,69 @@ class FusedMoEModularKernel(torch.nn.Module):
                 )
                 assert output_chunk is not None
 
-                (
-                    a1q,
-                    a1q_scale,
-                    expert_tokens_meta,
-                    prepared_topk_ids,
-                    prepared_topk_weights,
-                ) = self._prepare(
-                    hidden_states_chunk,
-                    topk_weights_chunk,
-                    topk_ids_chunk,
-                    global_num_experts,
-                    expert_map,
-                    apply_router_weight_on_input,
-                )
+                with (
+                    timer.time(
+                        "dispatch", self.layer_name, hidden_states_chunk.size(0)
+                    )
+                    if timer is not None
+                    else _NULL_CTX
+                ):
+                    (
+                        a1q,
+                        a1q_scale,
+                        expert_tokens_meta,
+                        prepared_topk_ids,
+                        prepared_topk_weights,
+                    ) = self._prepare(
+                        hidden_states_chunk,
+                        topk_weights_chunk,
+                        topk_ids_chunk,
+                        global_num_experts,
+                        expert_map,
+                        apply_router_weight_on_input,
+                    )
 
-                fused_out = self._fused_experts(
-                    in_dtype=hidden_states.dtype,
-                    a1q=a1q,
-                    a1q_scale=a1q_scale,
-                    w1=w1,
-                    w2=w2,
-                    topk_weights=prepared_topk_weights,
-                    topk_ids=prepared_topk_ids,
-                    activation=activation,
-                    global_num_experts=global_num_experts,
-                    local_num_experts=local_num_experts,
-                    expert_map=expert_map,
-                    apply_router_weight_on_input=apply_router_weight_on_input,
-                    expert_tokens_meta=expert_tokens_meta,
-                )
+                with (
+                    timer.time(
+                        "compute", self.layer_name, hidden_states_chunk.size(0)
+                    )
+                    if timer is not None
+                    else _NULL_CTX
+                ):
+                    fused_out = self._fused_experts(
+                        in_dtype=hidden_states.dtype,
+                        a1q=a1q,
+                        a1q_scale=a1q_scale,
+                        w1=w1,
+                        w2=w2,
+                        topk_weights=prepared_topk_weights,
+                        topk_ids=prepared_topk_ids,
+                        activation=activation,
+                        global_num_experts=global_num_experts,
+                        local_num_experts=local_num_experts,
+                        expert_map=expert_map,
+                        apply_router_weight_on_input=apply_router_weight_on_input,
+                        expert_tokens_meta=expert_tokens_meta,
+                    )
 
-                finalized = self._finalize(
-                    output_chunk,
-                    fused_out,
-                    hidden_states_chunk,
-                    prepared_topk_weights,
-                    prepared_topk_ids,
-                    apply_router_weight_on_input,
-                    hidden_states_clone=hidden_states_clone_chunk,
-                    use_shared_experts_stream=use_shared_experts_stream,
-                    run_shared_experts=shared_output is None,
-                )
+                with (
+                    timer.time(
+                        "combine", self.layer_name, hidden_states_chunk.size(0)
+                    )
+                    if timer is not None
+                    else _NULL_CTX
+                ):
+                    finalized = self._finalize(
+                        output_chunk,
+                        fused_out,
+                        hidden_states_chunk,
+                        prepared_topk_weights,
+                        prepared_topk_ids,
+                        apply_router_weight_on_input,
+                        hidden_states_clone=hidden_states_clone_chunk,
+                        use_shared_experts_stream=use_shared_experts_stream,
+                        run_shared_experts=shared_output is None,
+                    )
                 if isinstance(finalized, tuple) and has_real_chunk:
                     shared_output_chunks.append(finalized[0][:real_chunk_tokens])
                 if (
@@ -1512,38 +1557,55 @@ class FusedMoEModularKernel(torch.nn.Module):
                 return shared_output, output
             return torch.cat(shared_output_chunks, dim=0), output
 
-        a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            global_num_experts,
-            expert_map,
-            apply_router_weight_on_input,
-        )
+        with (
+            timer.time("dispatch", self.layer_name, hidden_states.size(0))
+            if timer is not None
+            else _NULL_CTX
+        ):
+            a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = (
+                self._prepare(
+                    hidden_states,
+                    topk_weights,
+                    topk_ids,
+                    global_num_experts,
+                    expert_map,
+                    apply_router_weight_on_input,
+                )
+            )
 
-        fused_out = self._fused_experts(
-            in_dtype=hidden_states.dtype,
-            a1q=a1q,
-            a1q_scale=a1q_scale,
-            w1=w1,
-            w2=w2,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            activation=activation,
-            global_num_experts=global_num_experts,
-            local_num_experts=local_num_experts,
-            expert_map=expert_map,
-            apply_router_weight_on_input=apply_router_weight_on_input,
-            expert_tokens_meta=expert_tokens_meta,
-        )
+        with (
+            timer.time("compute", self.layer_name, hidden_states.size(0))
+            if timer is not None
+            else _NULL_CTX
+        ):
+            fused_out = self._fused_experts(
+                in_dtype=hidden_states.dtype,
+                a1q=a1q,
+                a1q_scale=a1q_scale,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=activation,
+                global_num_experts=global_num_experts,
+                local_num_experts=local_num_experts,
+                expert_map=expert_map,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+                expert_tokens_meta=expert_tokens_meta,
+            )
 
-        return self._finalize(
-            output,
-            fused_out,
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            apply_router_weight_on_input,
-            hidden_states_clone=hidden_states_clone,
-            use_shared_experts_stream=use_shared_experts_stream,
-        )
+        with (
+            timer.time("combine", self.layer_name, hidden_states.size(0))
+            if timer is not None
+            else _NULL_CTX
+        ):
+            return self._finalize(
+                output,
+                fused_out,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                apply_router_weight_on_input,
+                hidden_states_clone=hidden_states_clone,
+                use_shared_experts_stream=use_shared_experts_stream,
+            )

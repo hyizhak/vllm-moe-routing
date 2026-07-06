@@ -302,6 +302,15 @@ def start_server(
     log_f = log_path.open("w", encoding="utf-8")
     print(f"Starting server: {shlex.join(cmd)}")
     print(f"Server log: {log_path}")
+    env = None
+    if args.moe_timing_file:
+        env = dict(os.environ)
+        env["VLLM_MOE_PHASE_TIMING"] = "1"
+        # One stem per server launch (derived from its log name), or a
+        # multi-setting sweep would overwrite the previous run's jsonl.
+        timing_stem = f"{args.moe_timing_file}.{log_path.stem}"
+        env["VLLM_MOE_PHASE_TIMING_FILE"] = timing_stem
+        print(f"MoE phase timing enabled: {timing_stem}.rank*.jsonl")
     proc = subprocess.Popen(
         cmd,
         cwd=REPO_ROOT,
@@ -309,6 +318,7 @@ def start_server(
         stderr=subprocess.STDOUT,
         text=True,
         start_new_session=True,
+        env=env,
     )
     return proc, log_f
 
@@ -456,6 +466,16 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Override vLLM compilation_config.cudagraph_mode, for example "
             "'piecewise' to skip full decode CUDA graph capture."
+        ),
+    )
+    parser.add_argument(
+        "--moe-timing-file",
+        default=None,
+        help=(
+            "Enable MoE phase timing (VLLM_MOE_PHASE_TIMING=1) and write "
+            "per-rank jsonl logs to this path stem. Full dispatch/compute/"
+            "combine coverage needs --cudagraph-mode none; analyze with "
+            "experiments/analyze_time_breakdown.py."
         ),
     )
     parser.add_argument("--host", default=None)

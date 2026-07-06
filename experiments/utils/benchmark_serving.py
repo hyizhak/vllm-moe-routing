@@ -645,12 +645,28 @@ async def benchmark(
         "total_input_tokens": metrics.total_input,
         "total_output_tokens": metrics.total_output,
         "request_throughput": metrics.request_throughput,
-        "request_goodput:": metrics.request_goodput if goodput_config_dict else None,
+        "request_goodput": metrics.request_goodput if goodput_config_dict else None,
+        "slo_attainment": (
+            metrics.request_goodput / metrics.request_throughput
+            if goodput_config_dict and metrics.request_throughput
+            else None
+        ),
+        "goodput_slo": goodput_config_dict or None,
         "output_throughput": metrics.output_throughput,
         "total_token_throughput": metrics.total_token_throughput,
         "input_lens": [output.prompt_len for output in outputs],
         "output_lens": actual_output_lens,
         "ttfts": [output.ttft for output in outputs],
+        "e2els": [output.latency for output in outputs],
+        # Same semantics as calculate_metrics: TPOT counts as 0 when a
+        # request produced <= 1 output token, so offline goodput matches.
+        "tpots": [
+            (output.latency - output.ttft) / (output_len - 1)
+            if output.success and output_len > 1
+            else 0.0
+            for output, output_len in zip(outputs, actual_output_lens)
+        ],
+        "successes": [output.success for output in outputs],
         "itls": [output.itl for output in outputs],
         "generated_texts": [output.generated_text for output in outputs],
         "errors": [output.error for output in outputs],
@@ -1030,11 +1046,12 @@ def main(args: argparse.Namespace):
         result_json = {**result_json, **benchmark_result}
 
         if not args.save_detailed:
-            # Remove fields with too many data points
+            # Remove bulky fields (ITL traces, texts). Per-request scalar
+            # latency lists (ttfts/tpots/e2els/successes) are always kept so
+            # goodput can be recomputed offline for any SLO.
             for field in [
                 "input_lens",
                 "output_lens",
-                "ttfts",
                 "itls",
                 "generated_texts",
                 "errors",

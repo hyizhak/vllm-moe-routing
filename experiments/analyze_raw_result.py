@@ -147,6 +147,16 @@ def main():
 
         df = pd.DataFrame(records)
 
+        # Per-request lists would be stringified into huge CSV cells;
+        # goodput analysis reads them from the raw jsons instead.
+        per_request_columns = [
+            "ttfts", "tpots", "e2els", "itls", "successes",
+            "input_lens", "output_lens", "generated_texts", "errors",
+        ]
+        df = df.drop(
+            columns=[c for c in per_request_columns if c in df.columns]
+        )
+
         # Combined unified table
         combined_csv = os.path.join(output_dir, "all_results_combined.csv")
         cols = list(df.columns)

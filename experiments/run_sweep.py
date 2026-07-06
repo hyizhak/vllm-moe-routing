@@ -127,6 +127,24 @@ def main():
     arrival_rates = cfg.get("arrival_rate", [0])
     warmup_prompts = cfg.get("warmup_prompts", 0)
     request_duration = cfg.get("request_duration", None)
+    slo = cfg.get("slo") or {}
+    save_detailed = bool(cfg.get("save_detailed", False))
+
+    valid_slo_keys = {"ttft_ms", "tpot_ms", "e2el_ms"}
+    unknown_slo_keys = set(slo) - valid_slo_keys
+    if unknown_slo_keys:
+        raise ValueError(
+            f"Unknown slo keys {sorted(unknown_slo_keys)}; "
+            f"expected a subset of {sorted(valid_slo_keys)}"
+        )
+    for key, value in slo.items():
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"slo.{key} must be a number, got {value!r}")
+        if value <= 0:
+            raise ValueError(f"slo.{key} must be positive, got {value}")
+        slo[key] = value
 
     if args.warmup_prompts is not None:
         warmup_prompts = args.warmup_prompts
@@ -149,6 +167,15 @@ def main():
         "--tokenizer", tokenizer,
         "--percentile-metrics", "ttft,tpot,itl,e2el"
     ]
+
+    if slo:
+        # benchmark_serving.py expects "KEY:VALUE" pairs in milliseconds,
+        # e.g. --goodput ttft:200 tpot:100 e2el:30000.
+        common_args += ["--goodput"] + [
+            f"{key[:-3]}:{value}" for key, value in sorted(slo.items())
+        ]
+    if save_detailed:
+        common_args += ["--save-detailed"]
 
     for dataset, dataset_path in datasets:
         for input_len, output_len in io_pairs:

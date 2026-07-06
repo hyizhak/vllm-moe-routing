@@ -1,7 +1,11 @@
 import argparse
+import gc
+import glob
 import json
 import os
 import multiprocessing
+import subprocess
+import sys
 import time
 from queue import Empty
 from typing import Any
@@ -173,6 +177,13 @@ def run_generation_worker(prompts: list[str],
         os.environ["VLLM_DP_SIZE"] = str(dp_size)
         os.environ["VLLM_DP_MASTER_IP"] = dp_master_ip
         os.environ["VLLM_DP_MASTER_PORT"] = str(dp_master_port)
+        # Each DP worker spawns its own engine; disambiguate the MoE phase
+        # timing files before the engine process inherits the environment.
+        if os.environ.get("VLLM_MOE_PHASE_TIMING") == "1":
+            os.environ["VLLM_MOE_PHASE_TIMING_FILE"] = (
+                os.environ.get("VLLM_MOE_PHASE_TIMING_FILE", "moe_phase_timing")
+                + f".dp{dp_rank}"
+            )
 
     rank_prompts = (
         split_prompts_for_dp_rank(prompts, dp_rank, dp_size)
@@ -194,6 +205,11 @@ def run_generation_worker(prompts: list[str],
 
     outputs = llm.generate(rank_prompts, sampling_params)
     total_tokens = sum(len(o.outputs[0].token_ids) for o in outputs)
+
+    # Shut the engine down promptly so its atexit handlers flush the MoE
+    # phase-timing jsonl before the caller analyzes it.
+    del llm
+    gc.collect()
 
     if result_queue is not None:
         result_queue.put({
@@ -278,7 +294,8 @@ def run_single_experiment(model_name: str,
                           locality_bias: float = 5.0,
                           data_parallel_size: int = 1,
                           enable_expert_parallel: bool = False,
-                          all2all_backend: str | None = None) -> None:
+                          all2all_backend: str | None = None,
+                          moe_timing: bool = True) -> None:
     if pure_topk:
         mode_str = "TOPK (epsilon_high=0)"
     elif comm_cost_only:
@@ -342,6 +359,23 @@ def run_single_experiment(model_name: str,
     if os.path.exists(log_file):
         os.remove(log_file)
 
+    # MoE phase time breakdown alongside the balancing log. Generation here
+    # runs with enforce_eager=True, so dispatch/compute/combine coverage is
+    # complete. The env vars are inherited by the engine (and DP worker)
+    # processes; run_generation_worker adds a .dp<rank> suffix per worker.
+    timing_stem = None
+    if moe_timing:
+        timing_stem = os.path.join(
+            log_dir,
+            log_filename.replace("_moe_chunked_log.jsonl", "_moe_timing"),
+        )
+        for stale in glob.glob(timing_stem + "*"):
+            os.remove(stale)
+        os.environ["VLLM_MOE_PHASE_TIMING"] = "1"
+        os.environ["VLLM_MOE_PHASE_TIMING_FILE"] = timing_stem
+    else:
+        os.environ.pop("VLLM_MOE_PHASE_TIMING", None)
+
     # 3) Initialize vLLM and run generation
     try:
         llm_kwargs = build_llm_kwargs(
@@ -375,9 +409,39 @@ def run_single_experiment(model_name: str,
         print(f"DEBUG: Total generated tokens: {total_tokens}")
         print(f"DEBUG: Average tokens per prompt: {total_tokens / total_outputs:.2f}")
 
+        if timing_stem:
+            summarize_time_breakdown(timing_stem)
+
     except Exception as e:
         print(f"[ERROR] Failed: model='{model_name}', dataset='{dataset_key}', mode: {mode_str}: {e}")
         raise
+
+
+def summarize_time_breakdown(timing_stem: str) -> None:
+    """Run analyze_time_breakdown.py on this experiment's timing logs and
+    save the report next to them."""
+    if not glob.glob(timing_stem + "*.jsonl"):
+        print(f"[WARN] No MoE timing logs found at {timing_stem}*.jsonl")
+        return
+    analyzer = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "analyze_time_breakdown.py"
+    )
+    result = subprocess.run(
+        [sys.executable, analyzer, "--log-prefix", timing_stem, "--per-layer"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    summary_path = timing_stem + "_summary.txt"
+    with open(summary_path, "w", encoding="utf-8") as f:
+        f.write(result.stdout)
+        if result.returncode != 0:
+            f.write("\n[analyze_time_breakdown stderr]\n" + result.stderr)
+    print(f"MoE time breakdown summary: {summary_path}")
+    # Echo the headline shares so they land in the experiment stdout too.
+    for line in result.stdout.splitlines():
+        if "comm share" in line or "steps with model_forward" in line:
+            print(f"  {line.strip()}")
 
 
 # ================= CLI / Main =================
@@ -442,6 +506,32 @@ def parse_args() -> argparse.Namespace:
             f"{DEFAULT_ALL2ALL_BACKEND} when expert parallelism is enabled."
         ),
     )
+    parser.add_argument(
+        "--no-moe-timing",
+        action="store_true",
+        help=(
+            "Disable the MoE dispatch/compute/combine time breakdown that "
+            "is captured alongside the balancing logs by default "
+            "(balancing_log/<run>_moe_timing.*.jsonl + _summary.txt)."
+        ),
+    )
+    parser.add_argument(
+        "--skip-topk",
+        action="store_true",
+        help=(
+            "Only run the LASER m_choices sweep. This avoids overwriting the "
+            "shared top-k log file when rerunning one LASER mode."
+        ),
+    )
+    parser.add_argument(
+        "--m-values",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated m_choices values to run. Defaults to the model's "
+            "configured candidate_m_values."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -492,6 +582,12 @@ def main() -> None:
 
         model_cfg = select_model_config(model_name, dataset_key)
         m_candidates = model_cfg["candidate_m_values"]
+        if args.m_values is not None:
+            m_candidates = [
+                int(value.strip())
+                for value in args.m_values.split(",")
+                if value.strip()
+            ]
 
         # 1) Sweep LASER configurations
         for m in m_candidates:
@@ -509,6 +605,7 @@ def main() -> None:
                     data_parallel_size,
                     enable_expert_parallel,
                     args.all2all_backend,
+                    not args.no_moe_timing,
                 ),
             )
             p.start()
@@ -520,6 +617,9 @@ def main() -> None:
             time.sleep(2)
 
         # 2) Baseline experiment: pure Top-K
+        if args.skip_topk:
+            continue
+
         base_m = m_candidates[0] if m_candidates else 1
         p = multiprocessing.Process(
             target=run_single_experiment,
@@ -535,6 +635,7 @@ def main() -> None:
                 data_parallel_size,
                 enable_expert_parallel,
                 args.all2all_backend,
+                not args.no_moe_timing,
             ),
         )
         p.start()

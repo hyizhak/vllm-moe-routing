@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cfloat>
 #include <cstdint>
+#include <optional>
 #include <torch/all.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -57,6 +58,43 @@ constexpr int kMaxMChoicesSupported = 16;
 constexpr int kLaserScoringSoftmax = 0;
 constexpr int kLaserScoringSigmoid = 1;
 static_assert(kMaxMChoicesSupported <= kMaxCandidatesSupported, "m_choices must be <= max_candidates");
+
+// Hierarchical comm-cost tiers for token-locality mode. rank_node_ids maps
+// a (DP-collapsed) rank id to its node id; nullptr preserves the legacy
+// binary same-rank(0)/remote(1) cost (callers then pass tiers 0/1/1). Tier
+// values are small ordinals; combined with the fixed lexicographic
+// separation scale on the Python side, a lower tier always beats a higher
+// tier and the gating score only breaks ties within a tier.
+struct LaserTokenTierParams {
+    const int* rank_node_ids;
+    float tier_local;
+    float tier_intra;
+    float tier_inter;
+};
+
+__device__ __forceinline__ float laser_token_locality_cost(
+    const int expert_rank,
+    const int token_owner_rank,
+    const int token_node,
+    const LaserTokenTierParams& tiers) {
+    if (expert_rank == token_owner_rank) {
+        return tiers.tier_local;
+    }
+    if (tiers.rank_node_ids != nullptr &&
+        tiers.rank_node_ids[expert_rank] == token_node) {
+        return tiers.tier_intra;
+    }
+    return tiers.tier_inter;
+}
+
+// Per-row node id of the token's owner rank (-1 when unavailable, which
+// can never equal a real node id so remote experts fall to tier_inter).
+__device__ __forceinline__ int laser_token_node(
+    const int token_owner_rank, const LaserTokenTierParams& tiers) {
+    return (tiers.rank_node_ids != nullptr && token_owner_rank >= 0)
+               ? tiers.rank_node_ids[token_owner_rank]
+               : -1;
+}
 
 __device__ __forceinline__ uint32_t laser_mix32(uint64_t x) {
     x ^= x >> 30;
@@ -240,6 +278,8 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         const float locality_penalty_scale,
         const bool is_random_mode,
         const bool use_token_locality,
+        const LaserTokenTierParams token_tiers,
+        const bool t_fix_use_topk_ref,
         const bool subsample_noise_is_compact,
         const bool subsample_noise_is_generated,
         const bool subsample_noise_is_device_counter,
@@ -361,6 +401,11 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
             const int fast_start_col = first_elt_read_by_thread;
             static constexpr int FAST_COLS_PER_GROUP_LDG =
                 ELTS_PER_LDG * THREADS_PER_ROW;
+            // t_fix anchor: extraction is score-descending, so index
+            // top_k-1 is s(k); index 0 is s(1). The first top_k
+            // extractions bypass the threshold, so it is always set
+            // before its first use.
+            const int threshold_ref = t_fix_use_topk_ref ? top_k - 1 : 0;
             float threshold = kNegInf;
             int candidate_count = 0;
             // Built during extraction: bits of the first m_choices kept
@@ -391,7 +436,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                 }
 
                 const bool has_candidate = max_val > kNegInf * 0.5f;
-                if (c_idx == 0) {
+                if (c_idx == threshold_ref) {
                     threshold = max_val * t_fix;
                 }
                 const bool keep_candidate =
@@ -506,6 +551,8 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                     ? token_owner_ranks[safe_thread_row]
                     : -1;
             if (use_token_locality) {
+                const int token_node =
+                    laser_token_node(token_owner_rank, token_tiers);
 #pragma unroll
                 for (int ldg = 0, col = fast_start_col; ldg < LDG_PER_THREAD;
                      ++ldg, col += FAST_COLS_PER_GROUP_LDG) {
@@ -517,10 +564,10 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                         float val = kNegInf;
                         if (in_subset) {
                             const float locality_cost =
-                                expert_locality_ranks[col + ii] ==
-                                        token_owner_rank
-                                    ? 0.0f
-                                    : 1.0f;
+                                laser_token_locality_cost(
+                                    expert_locality_ranks[col + ii],
+                                    token_owner_rank, token_node,
+                                    token_tiers);
                             val = row_probs[local_idx] -
                                   locality_cost * locality_penalty_scale;
                         }
@@ -701,6 +748,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     const int token_owner_rank =
         (row_valid && use_token_locality) ? token_owner_ranks[safe_thread_row] : -1;
     if (use_token_locality) {
+        const int token_node = laser_token_node(token_owner_rank, token_tiers);
 #pragma unroll
         for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
              ++ldg, col += COLS_PER_GROUP_LDG) {
@@ -710,10 +758,9 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                 if constexpr (!COMM_ONLY) {
                     row_loads[local_idx] = loads[col + ii];
                 }
-                row_locality_costs[local_idx] =
-                    expert_locality_ranks[col + ii] == token_owner_rank
-                        ? 0.0f
-                        : 1.0f;
+                row_locality_costs[local_idx] = laser_token_locality_cost(
+                    expert_locality_ranks[col + ii], token_owner_rank,
+                    token_node, token_tiers);
             }
         }
     } else {
@@ -747,7 +794,8 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         }
     }
 
-    const float threshold = baseline_max * t_fix;
+    const float threshold =
+        (t_fix_use_topk_ref ? baseline_val[top_k - 1] : baseline_max) * t_fix;
 
     // Optional selection noise load (for random mode).
     float row_sel[VPT];
@@ -1016,6 +1064,8 @@ void laserRoutingGeneric(
     const float locality_penalty_scale,
     const bool is_random_mode,
     const bool use_token_locality,
+    const LaserTokenTierParams token_tiers,
+    const bool t_fix_use_topk_ref,
     const bool subsample_noise_is_compact,
     const bool subsample_noise_is_generated,
     const bool subsample_noise_is_device_counter,
@@ -1035,6 +1085,7 @@ void laserRoutingGeneric(
     __shared__ float row_max;
     __shared__ float row_sum;
     __shared__ float baseline_max;
+    __shared__ float baseline_kth;
     __shared__ unsigned long long generated_row_seed_shared;
     __shared__ int needs_laser;
 
@@ -1072,6 +1123,8 @@ void laserRoutingGeneric(
         generated_row_seed = generated_row_seed_shared;
     }
     const int token_owner_rank = use_token_locality ? token_owner_ranks[row] : -1;
+    const int token_node =
+        use_token_locality ? laser_token_node(token_owner_rank, token_tiers) : -1;
 
     if (scoring_func == kLaserScoringSigmoid) {
         for (int idx = threadIdx.x; idx < num_experts; idx += TPB) {
@@ -1143,6 +1196,9 @@ void laserRoutingGeneric(
             if (k_idx == 0) {
                 baseline_max = result.value;
             }
+            if (k_idx + 1 == top_k) {
+                baseline_kth = result.value;
+            }
             if constexpr (!EPSILON_HIGH_IS_ONE) {
                 topk_mass += result.value;
             }
@@ -1182,7 +1238,8 @@ void laserRoutingGeneric(
         return;
     }
 
-    const float threshold = baseline_max * t_fix;
+    const float threshold =
+        (t_fix_use_topk_ref ? baseline_kth : baseline_max) * t_fix;
     for (int c_idx = 0; c_idx < max_candidates; ++c_idx) {
         cub_kvp thread_kvp;
         thread_kvp.key = -1;
@@ -1266,9 +1323,9 @@ void laserRoutingGeneric(
                 }
                 const float locality_cost =
                     use_token_locality
-                        ? (expert_locality_ranks[idx] == token_owner_rank
-                               ? 0.0f
-                               : 1.0f)
+                        ? laser_token_locality_cost(
+                              expert_locality_ranks[idx], token_owner_rank,
+                              token_node, token_tiers)
                         : locality_costs[idx];
                 float val = probs[idx] - locality_cost * locality_penalty_scale;
                 if constexpr (!COMM_ONLY) {
@@ -1338,6 +1395,8 @@ void laserRoutingLauncherHelper(
     const float locality_penalty_scale,
     const bool is_random_mode,
     const bool use_token_locality,
+    const LaserTokenTierParams token_tiers,
+    const bool t_fix_use_topk_ref,
     const bool subsample_noise_is_compact,
     const bool subsample_noise_is_generated,
     const bool subsample_noise_is_device_counter,
@@ -1362,8 +1421,9 @@ void laserRoutingLauncherHelper(
             output, indices, counts, num_rows, top_k, max_candidates,
             m_choices, epsilon_high, t_fix, load_scale_factor,
             locality_penalty_scale, is_random_mode, use_token_locality,
-            subsample_noise_is_compact, subsample_noise_is_generated,
-            subsample_noise_is_device_counter, subsample_seed, scoring_func);
+            token_tiers, t_fix_use_topk_ref, subsample_noise_is_compact,
+            subsample_noise_is_generated, subsample_noise_is_device_counter,
+            subsample_seed, scoring_func);
 }
 
 #ifndef USE_ROCM
@@ -1375,7 +1435,8 @@ void laserRoutingLauncherHelper(
         expert_locality_ranks, token_owner_ranks, output,                          \
         indices, counts, num_rows, top_k, max_candidates, m_choices, epsilon_high,  \
         t_fix, load_scale_factor, locality_penalty_scale, is_random_mode,           \
-        use_token_locality, subsample_noise_is_compact,                             \
+        use_token_locality, token_tiers, t_fix_use_topk_ref,                        \
+        subsample_noise_is_compact,                                                 \
         subsample_noise_is_generated, subsample_noise_is_device_counter,            \
         subsample_seed, scoring_func, stream);
 #else
@@ -1386,18 +1447,20 @@ void laserRoutingLauncherHelper(
             expert_locality_ranks, token_owner_ranks, output,                        \
             indices, counts, num_rows, top_k, max_candidates, m_choices,              \
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,           \
-            is_random_mode, use_token_locality, subsample_noise_is_compact,            \
-            subsample_noise_is_generated, subsample_noise_is_device_counter,            \
-            subsample_seed, scoring_func, stream);                                      \
+            is_random_mode, use_token_locality, token_tiers, t_fix_use_topk_ref,       \
+            subsample_noise_is_compact, subsample_noise_is_generated,                   \
+            subsample_noise_is_device_counter, subsample_seed, scoring_func,            \
+            stream);                                      \
     } else if (WARP_SIZE == 32) {                                                      \
         laserRoutingLauncherHelper<COMM_ONLY, EPSILON_HIGH_IS_ONE, NUM_EXPERTS, WARPS_PER_TB, 32, MAX_BYTES>( \
             input, select_noise, subsample_noise, loads, locality_costs,             \
             expert_locality_ranks, token_owner_ranks, output,                        \
             indices, counts, num_rows, top_k, max_candidates, m_choices,              \
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,           \
-            is_random_mode, use_token_locality, subsample_noise_is_compact,            \
-            subsample_noise_is_generated, subsample_noise_is_device_counter,            \
-            subsample_seed, scoring_func, stream);                                      \
+            is_random_mode, use_token_locality, token_tiers, t_fix_use_topk_ref,       \
+            subsample_noise_is_compact, subsample_noise_is_generated,                   \
+            subsample_noise_is_device_counter, subsample_seed, scoring_func,            \
+            stream);                                      \
     } else {                                                                           \
         assert(false && "Unsupported warp size. Only 32 and 64 are supported");       \
     }
@@ -1426,6 +1489,8 @@ void laserRoutingKernelLauncherImpl(
     const float locality_penalty_scale,
     const bool is_random_mode,
     const bool use_token_locality,
+    const LaserTokenTierParams token_tiers,
+    const bool t_fix_use_topk_ref,
     const bool subsample_noise_is_compact,
     const bool subsample_noise_is_generated,
     const bool subsample_noise_is_device_counter,
@@ -1517,8 +1582,9 @@ void laserRoutingKernelLauncherImpl(
         output, indices, counts, num_rows,
         num_experts, top_k, max_candidates, m_choices, epsilon_high, t_fix, load_scale_factor,
         locality_penalty_scale, is_random_mode, use_token_locality,
-        subsample_noise_is_compact, subsample_noise_is_generated,
-        subsample_noise_is_device_counter, subsample_seed, scoring_func);
+        token_tiers, t_fix_use_topk_ref, subsample_noise_is_compact,
+        subsample_noise_is_generated, subsample_noise_is_device_counter,
+        subsample_seed, scoring_func);
 }
 
 template <bool COMM_ONLY, typename IndType, typename InputType>
@@ -1544,6 +1610,8 @@ void laserRoutingKernelLauncher(
     const float locality_penalty_scale,
     const bool is_random_mode,
     const bool use_token_locality,
+    const LaserTokenTierParams token_tiers,
+    const bool t_fix_use_topk_ref,
     const bool subsample_noise_is_compact,
     const bool subsample_noise_is_generated,
     const bool subsample_noise_is_device_counter,
@@ -1557,7 +1625,8 @@ void laserRoutingKernelLauncher(
             expert_locality_ranks, token_owner_ranks, output, indices, counts,
             num_rows, num_experts, top_k, max_candidates, m_choices,
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-            is_random_mode, use_token_locality, subsample_noise_is_compact,
+            is_random_mode, use_token_locality, token_tiers, t_fix_use_topk_ref,
+            subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, scoring_func, stream);
     } else {
@@ -1566,7 +1635,8 @@ void laserRoutingKernelLauncher(
             expert_locality_ranks, token_owner_ranks, output, indices, counts,
             num_rows, num_experts, top_k, max_candidates, m_choices,
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-            is_random_mode, use_token_locality, subsample_noise_is_compact,
+            is_random_mode, use_token_locality, token_tiers, t_fix_use_topk_ref,
+            subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, scoring_func, stream);
     }
@@ -1613,6 +1683,8 @@ void dispatch_laser_routing_launch(
     float locality_penalty_scale,
     bool is_random_mode,
     bool use_token_locality,
+    const vllm::moe::LaserTokenTierParams token_tiers,
+    bool t_fix_use_topk_ref,
     bool comm_cost_only,
     bool subsample_noise_is_compact,
     bool subsample_noise_is_generated,
@@ -1636,7 +1708,8 @@ void dispatch_laser_routing_launch(
                 counts.data_ptr<float>(),
                 num_rows, num_experts, top_k, max_candidates, m_choices,
                 epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-                is_random_mode, use_token_locality, subsample_noise_is_compact,
+                is_random_mode, use_token_locality, token_tiers, t_fix_use_topk_ref,
+            subsample_noise_is_compact,
                 subsample_noise_is_generated, subsample_noise_is_device_counter,
                 subsample_seed, scoring_func, stream);
             return;
@@ -1654,7 +1727,8 @@ void dispatch_laser_routing_launch(
             counts.data_ptr<float>(),
             num_rows, num_experts, top_k, max_candidates, m_choices,
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-            is_random_mode, use_token_locality, subsample_noise_is_compact,
+            is_random_mode, use_token_locality, token_tiers, t_fix_use_topk_ref,
+            subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, scoring_func, stream);
     } else if (topk_indices.scalar_type() == at::ScalarType::UInt32) {
@@ -1672,7 +1746,8 @@ void dispatch_laser_routing_launch(
                 counts.data_ptr<float>(),
                 num_rows, num_experts, top_k, max_candidates, m_choices,
                 epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-                is_random_mode, use_token_locality, subsample_noise_is_compact,
+                is_random_mode, use_token_locality, token_tiers, t_fix_use_topk_ref,
+            subsample_noise_is_compact,
                 subsample_noise_is_generated, subsample_noise_is_device_counter,
                 subsample_seed, scoring_func, stream);
             return;
@@ -1690,7 +1765,8 @@ void dispatch_laser_routing_launch(
             counts.data_ptr<float>(),
             num_rows, num_experts, top_k, max_candidates, m_choices,
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-            is_random_mode, use_token_locality, subsample_noise_is_compact,
+            is_random_mode, use_token_locality, token_tiers, t_fix_use_topk_ref,
+            subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, scoring_func, stream);
     } else {
@@ -1709,7 +1785,8 @@ void dispatch_laser_routing_launch(
                 counts.data_ptr<float>(),
                 num_rows, num_experts, top_k, max_candidates, m_choices,
                 epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-                is_random_mode, use_token_locality, subsample_noise_is_compact,
+                is_random_mode, use_token_locality, token_tiers, t_fix_use_topk_ref,
+            subsample_noise_is_compact,
                 subsample_noise_is_generated, subsample_noise_is_device_counter,
                 subsample_seed, scoring_func, stream);
             return;
@@ -1727,7 +1804,8 @@ void dispatch_laser_routing_launch(
             counts.data_ptr<float>(),
             num_rows, num_experts, top_k, max_candidates, m_choices,
             epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
-            is_random_mode, use_token_locality, subsample_noise_is_compact,
+            is_random_mode, use_token_locality, token_tiers, t_fix_use_topk_ref,
+            subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, scoring_func, stream);
     }
@@ -1753,7 +1831,12 @@ void laser_routing(
     double locality_penalty_scale,
     bool is_random_mode,
     bool use_token_locality,
-    int64_t scoring_func)
+    int64_t scoring_func,
+    const std::optional<torch::Tensor>& rank_node_ids,
+    double token_tier_local,
+    double token_tier_intra,
+    double token_tier_inter,
+    bool t_fix_use_topk_ref)
 {
     const int num_experts = gating_output.size(-1);
     const int num_rows = gating_output.numel() / num_experts;
@@ -1872,6 +1955,24 @@ void laser_routing(
     const at::cuda::OptionalCUDAGuard device_guard(device_of(gating_output));
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     const bool comm_cost_only = static_cast<float>(load_scale_factor) == 0.0f;
+
+    // Hierarchical token-locality tiers; absent rank_node_ids preserves the
+    // legacy binary same-rank/remote cost via the 0/1/1 defaults.
+    const int* rank_node_ids_ptr = nullptr;
+    if (rank_node_ids.has_value()) {
+        const torch::Tensor& node_ids = rank_node_ids.value();
+        TORCH_CHECK(node_ids.is_cuda(), "rank_node_ids must be a CUDA tensor");
+        TORCH_CHECK(node_ids.scalar_type() == at::ScalarType::Int,
+                    "rank_node_ids must be int32");
+        TORCH_CHECK(node_ids.dim() == 1 && node_ids.is_contiguous(),
+                    "rank_node_ids must be a contiguous 1-D tensor");
+        rank_node_ids_ptr = node_ids.data_ptr<int>();
+    }
+    const vllm::moe::LaserTokenTierParams token_tiers{
+        rank_node_ids_ptr,
+        static_cast<float>(token_tier_local),
+        static_cast<float>(token_tier_intra),
+        static_cast<float>(token_tier_inter)};
     const int safe_scoring_func = static_cast<int>(scoring_func);
     TORCH_CHECK(safe_scoring_func == vllm::moe::kLaserScoringSoftmax ||
                     safe_scoring_func == vllm::moe::kLaserScoringSigmoid,
@@ -1887,7 +1988,8 @@ void laser_routing(
             static_cast<float>(epsilon_high), static_cast<float>(t_fix),
             static_cast<float>(load_scale_factor),
             static_cast<float>(locality_penalty_scale), is_random_mode,
-            use_token_locality, comm_cost_only, subsample_noise_is_compact,
+            use_token_locality, token_tiers, t_fix_use_topk_ref, comm_cost_only,
+            subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, safe_scoring_func, stream);
     } else if (gating_output.scalar_type() == at::ScalarType::Half) {
@@ -1899,7 +2001,8 @@ void laser_routing(
             static_cast<float>(epsilon_high), static_cast<float>(t_fix),
             static_cast<float>(load_scale_factor),
             static_cast<float>(locality_penalty_scale), is_random_mode,
-            use_token_locality, comm_cost_only, subsample_noise_is_compact,
+            use_token_locality, token_tiers, t_fix_use_topk_ref, comm_cost_only,
+            subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, safe_scoring_func, stream);
     } else if (gating_output.scalar_type() == at::ScalarType::BFloat16) {
@@ -1911,7 +2014,8 @@ void laser_routing(
             static_cast<float>(epsilon_high), static_cast<float>(t_fix),
             static_cast<float>(load_scale_factor),
             static_cast<float>(locality_penalty_scale), is_random_mode,
-            use_token_locality, comm_cost_only, subsample_noise_is_compact,
+            use_token_locality, token_tiers, t_fix_use_topk_ref, comm_cost_only,
+            subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, safe_scoring_func, stream);
     } else {

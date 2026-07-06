@@ -73,7 +73,13 @@ def _build_vllm_serve_command(vllm_args, server_cfg):
     serve_args.setdefault("enable_expert_parallel", True)
     serve_args.setdefault("enable_tokenizer_info_endpoint", True)
 
-    cmd = ["vllm", "serve", str(model_tag)]
+    vllm_command = server_cfg.get("vllm_command")
+    if vllm_command:
+        cmd = shlex.split(str(vllm_command))
+    else:
+        vllm_executable = os.path.join(os.path.dirname(sys.executable), "vllm")
+        cmd = [vllm_executable if os.path.exists(vllm_executable) else "vllm"]
+    cmd.extend(["serve", str(model_tag)])
     cmd.extend(
         [
             "--host",

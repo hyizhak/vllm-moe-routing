@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import functools
+import json
 from dataclasses import dataclass
 from enum import IntEnum, Enum
 from typing import Optional, Union
@@ -951,7 +953,7 @@ class LaserConfig:
     
     Args:
         epsilon_high (float): Threshold for the top-k mass. If the sum of top-k probabilities is greater than this, the distribution is considered "sharp" enough, and we skip LASER (fallback to standard Top-K).
-        t_fix (float): Threshold factor for candidate selection. A generic expert is considered a candidate if its score >= t_fix * max_score.
+        t_fix (float): Threshold factor for candidate selection. A generic expert is considered a candidate if its score >= t_fix * s(k), where s(k) is the kth baseline top-k score.
         max_candidates (int): Maximum number of candidates to consider per token.
         m_choices (int): Number of experts to subsample.
         load_decay (float): Decay factor for updating expert loads over time.
@@ -965,6 +967,18 @@ class LaserConfig:
         comm_cost_only (bool): Whether to ignore the dynamic load-balancing
             cost and route with only communication locality cost plus router
             score tie-breaking.
+        t_fix_reference (str): Which baseline score anchors the candidate
+            threshold: "top1" (legacy, threshold = t_fix * s(1)) or "topk"
+            (threshold = t_fix * s(k), a per-slot regret bound relative to
+            the weakest baseline expert a candidate can displace). The two
+            parameterizations are NOT comparable at the same t_fix value.
+        comm_cost_profile (str): Path to a comm-cost profile JSON produced by
+            experiments/kernel_optimization/profile_comm_cost.py. Its ordinal
+            tiers replace the binary local/remote locality cost.
+        comm_cost_tiers (dict): Inline ordinal cost tiers, e.g.
+            {"local": 0.0, "intra_node": 1.0, "inter_node": 2.0}. Takes
+            precedence over comm_cost_profile. When neither is set, the
+            original binary local(0)/remote(1) cost is used.
     """
     epsilon_high: float = 0.7
     t_fix: float = 0.
@@ -979,3 +993,68 @@ class LaserConfig:
     enable_locality: bool = False
     locality_bias: float = 5.0
     comm_cost_only: bool = False
+    t_fix_reference: str = "top1"
+    comm_cost_profile: Optional[str] = None
+    comm_cost_tiers: Optional[dict] = None
+
+
+COMM_COST_TIER_NAMES = ("local", "intra_node", "inter_node")
+
+# Fixed sort-key separation between comm-cost tiers. With gating scores in
+# [0, 1] (softmax/sigmoid) and tier gaps of 0 or >= 1 (enforced below),
+# score - LASER_COMM_TIER_SEPARATION * tier orders candidates exactly
+# lexicographically: lower tier always wins; the gating score decides only
+# within a tier, at full fp32 resolution.
+LASER_COMM_TIER_SEPARATION = 8.0
+
+
+def normalize_comm_cost_tiers(tiers, origin: str) -> dict[str, float]:
+    """Validate an ordinal tier table (from a profile file or inline
+    config). Tiers must be non-decreasing local <= intra_node <=
+    inter_node; measured latencies/bandwidths live in profile metadata,
+    not in the tiers (see LaserRoutingMixin's lexicographic-safety
+    invariant)."""
+    if not isinstance(tiers, dict) or "local" not in tiers:
+        raise ValueError(f"comm-cost tiers from {origin} lack 'local'")
+    unknown = set(tiers) - set(COMM_COST_TIER_NAMES)
+    if unknown:
+        raise ValueError(
+            f"comm-cost tiers from {origin} have unknown names "
+            f"{sorted(unknown)}; valid: {COMM_COST_TIER_NAMES}"
+        )
+    tiers = {name: float(value) for name, value in tiers.items()}
+    ordered = [
+        tiers[name] for name in COMM_COST_TIER_NAMES if name in tiers
+    ]
+    if any(a > b for a, b in zip(ordered, ordered[1:])):
+        raise ValueError(
+            f"comm-cost tiers from {origin} must be non-decreasing in "
+            f"{COMM_COST_TIER_NAMES} order, got {tiers}"
+        )
+    # Gaps of 0 (merged tiers) or >= 1 keep tier separation strictly larger
+    # than the [0, 1] gating-score range under LASER_COMM_TIER_SEPARATION.
+    if any(0.0 < b - a < 1.0 for a, b in zip(ordered, ordered[1:])):
+        raise ValueError(
+            f"comm-cost tier gaps from {origin} must be 0 or >= 1 "
+            f"(ordinal tiers), got {tiers}"
+        )
+    return tiers
+
+
+@functools.lru_cache(maxsize=8)
+def load_comm_cost_profile(path: str) -> dict[str, float]:
+    """Load the tier table of a comm-cost profile JSON (produced by
+    experiments/kernel_optimization/profile_comm_cost.py). Cached so the
+    ~num_layers LaserConfig instances sharing one profile parse it once.
+
+    The path must be readable on EVERY EP rank (use a shared filesystem):
+    a rank that fails here diverges before the node-topology collectives
+    in _laser_lookup_rank_node_ids and can hang the remaining ranks."""
+    with open(path, encoding="utf-8") as f:
+        profile = json.load(f)
+    if profile.get("schema_version") != 1:
+        raise ValueError(
+            f"Unsupported comm-cost profile schema in {path}: "
+            f"{profile.get('schema_version')!r}"
+        )
+    return normalize_comm_cost_tiers(profile.get("tiers"), path)

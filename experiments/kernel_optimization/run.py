@@ -56,6 +56,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--m-choices", type=int, default=12)
     parser.add_argument("--epsilon-high", type=float, default=0.7)
     parser.add_argument("--t-fix", type=float, default=0.15)
+    parser.add_argument(
+        "--t-fix-reference",
+        choices=("top1", "topk"),
+        default="top1",
+        help="Anchor for the candidate threshold: t_fix * s(1) (legacy) "
+        "or t_fix * s(k).",
+    )
     parser.add_argument("--load-scale-factor", type=float, default=1.0)
     parser.add_argument("--locality-penalty-scale", type=float, default=0.0)
     parser.add_argument("--locality-remote-fraction", type=float, default=0.0)
@@ -108,7 +115,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {{
       "select_noise, Tensor subsample_noise, int top_k, int max_candidates, "
       "int m_choices, float epsilon_high, float t_fix, float "
       "load_scale_factor, float locality_penalty_scale, bool is_random_mode, "
-      "bool use_token_locality, int scoring_func) -> ()");
+      "bool use_token_locality, int scoring_func, "
+      "Tensor? rank_node_ids=None, float token_tier_local=0., "
+      "float token_tier_intra=1., float token_tier_inter=1., "
+      "bool t_fix_use_topk_ref=False) -> ()");
   m.impl("laser_routing", torch::kCUDA, &laser_routing);
 }}
 
@@ -190,6 +200,7 @@ def laser_reference(
     is_random_mode: bool,
     use_token_locality: bool,
     scoring_func: str,
+    t_fix_use_topk_ref: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if scoring_func == "sigmoid":
         probs = torch.sigmoid(gating_output.float())
@@ -199,7 +210,10 @@ def laser_reference(
     base_weights, base_indices = torch.topk(probs, top_k, dim=-1)
     needs_laser = base_weights.sum(dim=-1) < epsilon_high
 
-    threshold = base_weights[:, :1] * t_fix
+    if t_fix_use_topk_ref:
+        threshold = base_weights[:, top_k - 1 : top_k] * t_fix
+    else:
+        threshold = base_weights[:, :1] * t_fix
     mask_t = probs >= threshold
     mask_t.scatter_(1, base_indices, True)
 
@@ -411,6 +425,7 @@ def main() -> None:
         is_random_mode=args.random_mode,
         use_token_locality=args.use_token_locality,
         scoring_func=args.scoring_func,
+        t_fix_use_topk_ref=args.t_fix_reference == "topk",
     )
 
     topk_weights = torch.empty((num_tokens, top_k), device="cuda", dtype=torch.float32)
@@ -449,6 +464,7 @@ def main() -> None:
             args.random_mode,
             args.use_token_locality,
             1 if args.scoring_func == "sigmoid" else 0,
+            t_fix_use_topk_ref=args.t_fix_reference == "topk",
         )
 
     def run_jit() -> None:
@@ -486,6 +502,7 @@ def main() -> None:
                 is_random_mode=args.random_mode,
                 use_token_locality=args.use_token_locality,
                 scoring_func=args.scoring_func,
+                t_fix_use_topk_ref=args.t_fix_reference == "topk",
             )
             topk_weights.copy_(weights)
             topk_indices.copy_(indices.to(dtype=index_dtype))

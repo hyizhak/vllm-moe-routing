@@ -204,17 +204,17 @@ ANALYZE_MODEL_VARIANTS = {
 LASER_MODE_CONFIG = {
     "laser": {
         "folder_prefix": "laser",
-        "label_prefix": "LASER load",
+        "label_prefix": "LASER",
         "filename_tag": "",
     },
     "comm": {
         "folder_prefix": "laser-comm",
-        "label_prefix": "LASER comm",
+        "label_prefix": "LASER",
         "filename_tag": "_comm",
     },
     "comm-only": {
         "folder_prefix": "laser-comm-only",
-        "label_prefix": "LASER comm",
+        "label_prefix": "LASER",
         "filename_tag": "_comm_only",
     },
 }
@@ -398,18 +398,32 @@ def score_json_path_for_setting(
 ) -> str:
     if m_value is None:
         sub_dir = f"{model}-results"
-    elif dataset_key.startswith("arc_"):
+        path = os.path.join(score_dir, sub_dir, "results_all_tasks.json")
+        if os.path.exists(path):
+            return path
+
+        return os.path.join(score_dir, "results", sub_dir, "results_all_tasks.json")
+
+    combined_sub_dir = f"{model}-laser-{c_value}-{m_value}-results"
+    if dataset_key.startswith("arc_"):
         sub_dir = f"{model}-laser-{c_value}-{m_value}-arc-results"
+    elif dataset_key == "mmlu":
+        sub_dir = f"{model}-laser-{c_value}-{m_value}-mmlu-results"
     elif dataset_key.startswith("humaneval"):
         sub_dir = f"{model}-laser-{c_value}-{m_value}-humaneval-results"
     else:
         sub_dir = f"{model}-laser-{c_value}-{m_value}-gsm8k-results"
 
-    path = os.path.join(score_dir, sub_dir, "results_all_tasks.json")
-    if os.path.exists(path):
-        return path
+    for candidate in (
+        os.path.join(score_dir, sub_dir, "results_all_tasks.json"),
+        os.path.join(score_dir, "results", sub_dir, "results_all_tasks.json"),
+        os.path.join(score_dir, combined_sub_dir, "results_all_tasks.json"),
+        os.path.join(score_dir, "results", combined_sub_dir, "results_all_tasks.json"),
+    ):
+        if os.path.exists(candidate):
+            return candidate
 
-    return os.path.join(score_dir, "results", sub_dir, "results_all_tasks.json")
+    return os.path.join(score_dir, sub_dir, "results_all_tasks.json")
 
 
 def infer_step_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -475,3 +489,79 @@ def load_benchmark_records_from_dir(result_dir: str | os.PathLike[str]) -> list[
         records.append(record)
 
     return records
+
+
+GOODPUT_SLO_KEYS = ("ttft", "tpot", "e2el")
+
+# Maps SLO key -> per-request list saved by benchmark_serving.py (seconds).
+_GOODPUT_METRIC_FIELDS = {"ttft": "ttfts", "tpot": "tpots", "e2el": "e2els"}
+
+
+def compute_goodput_from_record(
+    record: dict[str, Any], slo_ms: dict[str, float]
+) -> dict[str, Any] | None:
+    """Recompute goodput for an arbitrary SLO from a saved benchmark record.
+
+    Mirrors calculate_metrics in benchmark_serving.py exactly: only
+    successful requests count, a request is good iff it meets ALL given
+    SLOs, per-request TPOT is 0.0 when <= 1 output token was produced, and
+    goodput = good_requests / benchmark duration (req/s).
+
+    slo_ms uses the --goodput key names with millisecond values, e.g.
+    {"ttft": 200, "tpot": 100, "e2el": 30000}. Returns None when the record
+    predates per-request persistence (old result jsons) or no SLO is given.
+    """
+    if not slo_ms:
+        return None
+    unknown = set(slo_ms) - set(GOODPUT_SLO_KEYS)
+    if unknown:
+        raise ValueError(
+            f"Unknown SLO keys {sorted(unknown)}; "
+            f"expected a subset of {GOODPUT_SLO_KEYS}"
+        )
+
+    duration = record.get("duration")
+    if not duration:
+        return None
+
+    # Old-format records lack the per-request lists; when they flow through
+    # a pandas DataFrame the missing cells arrive as float NaN, not None,
+    # so gate on the value being an actual list.
+    needed_fields = [_GOODPUT_METRIC_FIELDS[key] for key in slo_ms]
+    metric_lists = [record.get(field) for field in needed_fields]
+    if any(not isinstance(values, list) for values in metric_lists):
+        return None
+
+    num_requests = len(metric_lists[0])
+    if any(len(values) != num_requests for values in metric_lists):
+        return None
+
+    # Records with metric lists but no successes predate the current
+    # persistence format (old --save-detailed runs); without success flags
+    # failed requests (ttft=0.0 defaults) would count as good, inflating
+    # goodput — refuse rather than mis-measure.
+    successes = record.get("successes")
+    if not isinstance(successes, list) or len(successes) != num_requests:
+        return None
+
+    slo_seconds = [slo_ms[key] / 1000.0 for key in slo_ms]
+    good_completed = 0
+    completed = 0
+    for i, success in enumerate(successes):
+        if not success:
+            continue
+        completed += 1
+        if all(
+            values[i] <= slo
+            for values, slo in zip(metric_lists, slo_seconds)
+        ):
+            good_completed += 1
+
+    return {
+        "good_completed": good_completed,
+        "completed": completed,
+        "request_goodput": good_completed / duration,
+        "slo_attainment": (
+            good_completed / completed if completed else 0.0
+        ),
+    }

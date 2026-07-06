@@ -28,7 +28,6 @@ from utils.plot_style import (
     LEGEND_COLUMNSPACING,
     LEGEND_HANDLELENGTH,
     LEGEND_HANDLETEXTPAD,
-    LEGEND_PLOT_FIGSIZE,
     MARKER_EDGECOLOR,
     MARKER_EDGEWIDTH,
     MV_LINESTYLES,
@@ -38,6 +37,8 @@ from utils.plot_style import (
     PLOT_FIGSIZE,
     SCORE_LINEWIDTH,
     SCORE_MARKERSIZE,
+    create_legend_canvas,
+    save_legend_pdf,
     set_plot_style,
 )
 
@@ -122,11 +123,33 @@ def _spec_label(spec: dict, include_mode: bool) -> str:
 
     prefix = "LASER"
     if include_mode and spec["mode"] == "comm-only":
-        prefix = "LASER comm"
+        prefix = "LASER"
     elif include_mode and spec["mode"] == "comm":
-        prefix = "LASER comm"
+        prefix = "LASER"
 
     return f"{prefix} (d={spec['m']})"
+
+
+def _comm_only_context(run_summaries: list[dict]) -> bool:
+    non_topk_modes = {
+        summary["spec"]["mode"]
+        for summary in run_summaries
+        if summary["spec"]["mode"] != "topk"
+    }
+    return non_topk_modes == {"comm-only"}
+
+
+def _baseline_label(comm_only_context: bool) -> str:
+    return "Top-k baseline"
+
+
+def _baseline_stat_label(comm_only_context: bool, stat: str | None = None) -> str:
+    label = "Vanilla"
+    return f"{label} {stat}" if stat else label
+
+
+def _score_baseline_label(comm_only_context: bool) -> str:
+    return "Score: Vanilla"
 
 
 def _baseline_score_path(model: str) -> str | None:
@@ -494,10 +517,17 @@ def _plot_remote_fraction_summary_vs_layer(
     markers = itertools.cycle(MV_MARKERS)
     linestyles = itertools.cycle(MV_LINESTYLES)
     include_mode = len({spec["mode"] for spec, _ in series_by_run}) > 1
+    comm_only_context = {
+        spec["mode"] for spec, _ in series_by_run if spec["mode"] != "topk"
+    } == {"comm-only"}
     laser_idx = 0
 
     for spec, series in series_by_run:
-        label = _spec_label(spec, include_mode)
+        label = (
+            _baseline_label(comm_only_context)
+            if spec["mode"] == "topk"
+            else _spec_label(spec, include_mode)
+        )
         if spec["mode"] == "topk":
             style = {
                 "color": BASELINE_COLOR,
@@ -645,6 +675,7 @@ def _plot_remote_fraction_vs_d(
     topk_summary, d_summaries = _d_axis_summaries(run_summaries)
     if not d_summaries:
         return False
+    comm_only_context = _comm_only_context(run_summaries)
 
     x_pos, x_labels = _build_d_axis(d_summaries)
     topk_remote = _summary_mean_remote_fraction(topk_summary)
@@ -684,7 +715,7 @@ def _plot_remote_fraction_vs_d(
             linewidth=IAGG_LINEWIDTH,
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="Vanilla P50",
+            label=_baseline_stat_label(comm_only_context, "P50"),
         )
 
     if _has_finite_value(van_remote_p95):
@@ -698,7 +729,7 @@ def _plot_remote_fraction_vs_d(
             linestyle="--",
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="Vanilla P95",
+            label=_baseline_stat_label(comm_only_context, "P95"),
         )
 
     if _has_finite_value(las_remote):
@@ -711,7 +742,7 @@ def _plot_remote_fraction_vs_d(
             linewidth=IAGG_LINEWIDTH,
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="LASER comm P50",
+            label="LASER P50",
         )
 
     if _has_finite_value(las_remote_p95):
@@ -725,7 +756,7 @@ def _plot_remote_fraction_vs_d(
             linestyle="--",
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="LASER comm P95",
+            label="LASER P95",
         )
 
     ax.set_ylabel("Remote fraction")
@@ -760,6 +791,7 @@ def _plot_score_vs_d(
     topk_summary, d_summaries = _d_axis_summaries(run_summaries)
     if not d_summaries:
         return False
+    comm_only_context = _comm_only_context(run_summaries)
 
     model = d_summaries[0]["spec"]["model"]
     x_pos, x_labels = _build_d_axis(d_summaries)
@@ -799,7 +831,7 @@ def _plot_score_vs_d(
             linewidth=SCORE_LINEWIDTH,
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="Vanilla",
+            label=_baseline_stat_label(comm_only_context),
         )
 
     if _has_finite_value(las_score):
@@ -812,7 +844,7 @@ def _plot_score_vs_d(
             linewidth=SCORE_LINEWIDTH,
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="LASER comm",
+            label="LASER",
         )
 
     ax.set_ylabel("Score")
@@ -833,19 +865,19 @@ def _plot_score_vs_d(
     return True
 
 
-def _save_global_legend_only() -> str:
+def _save_global_legend_only(comm_only_context: bool = False) -> str:
     """
     Save one global legend for remote-fraction and score d-axis plots.
     """
     _set_plot_style()
 
     ncol = 6
-    fig, ax = plt.subplots(1, 1, figsize=(1.9 * ncol, LEGEND_PLOT_FIGSIZE[1]))
-    ax.axis("off")
+    fig, ax = create_legend_canvas(plt)
 
     handles = []
     labels = []
 
+    baseline_label = _baseline_stat_label(comm_only_context)
     h_remote_van, = ax.plot(
         [],
         [],
@@ -855,11 +887,12 @@ def _save_global_legend_only() -> str:
         linewidth=IAGG_LINEWIDTH,
         markeredgewidth=MARKER_EDGEWIDTH,
         markeredgecolor=MARKER_EDGECOLOR,
-        label="Vanilla",
+        label=baseline_label,
     )
     handles.append(h_remote_van)
-    labels.append("Vanilla")
+    labels.append(baseline_label)
 
+    baseline_p95_label = _baseline_stat_label(comm_only_context, "P95")
     h_remote_van_p95, = ax.plot(
         [],
         [],
@@ -870,10 +903,10 @@ def _save_global_legend_only() -> str:
         linestyle="--",
         markeredgewidth=MARKER_EDGEWIDTH,
         markeredgecolor=MARKER_EDGECOLOR,
-        label="Vanilla P95",
+        label=baseline_p95_label,
     )
     handles.append(h_remote_van_p95)
-    labels.append("Vanilla P95")
+    labels.append(baseline_p95_label)
 
     h_remote_laser, = ax.plot(
         [],
@@ -884,10 +917,10 @@ def _save_global_legend_only() -> str:
         linewidth=IAGG_LINEWIDTH,
         markeredgewidth=MARKER_EDGEWIDTH,
         markeredgecolor=MARKER_EDGECOLOR,
-        label="LASER comm",
+        label="LASER",
     )
     handles.append(h_remote_laser)
-    labels.append("LASER comm")
+    labels.append("LASER")
 
     h_remote_laser_p95, = ax.plot(
         [],
@@ -899,11 +932,12 @@ def _save_global_legend_only() -> str:
         linestyle="--",
         markeredgewidth=MARKER_EDGEWIDTH,
         markeredgecolor=MARKER_EDGECOLOR,
-        label="LASER comm P95",
+        label="LASER P95",
     )
     handles.append(h_remote_laser_p95)
-    labels.append("LASER comm P95")
+    labels.append("LASER P95")
 
+    score_baseline_label = _score_baseline_label(comm_only_context)
     h_score_van, = ax.plot(
         [],
         [],
@@ -913,10 +947,10 @@ def _save_global_legend_only() -> str:
         linewidth=SCORE_LINEWIDTH,
         markeredgewidth=MARKER_EDGEWIDTH,
         markeredgecolor=MARKER_EDGECOLOR,
-        label="Score: Vanilla",
+        label=score_baseline_label,
     )
     handles.append(h_score_van)
-    labels.append("Score: Vanilla")
+    labels.append(score_baseline_label)
 
     h_score_laser, = ax.plot(
         [],
@@ -927,10 +961,10 @@ def _save_global_legend_only() -> str:
         linewidth=SCORE_LINEWIDTH,
         markeredgewidth=MARKER_EDGEWIDTH,
         markeredgecolor=MARKER_EDGECOLOR,
-        label="Score: LASER comm",
+        label="Score: LASER",
     )
     handles.append(h_score_laser)
-    labels.append("Score: LASER comm")
+    labels.append("Score: LASER")
 
     ax.legend(
         handles,
@@ -946,7 +980,7 @@ def _save_global_legend_only() -> str:
 
     out_path = os.path.join(PLOT_DIR, "comm_legend_global.pdf")
     sns.despine(fig)
-    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.0)
+    save_legend_pdf(plt, out_path)
     plt.close(fig)
     print(f"Saved global legend-only plot: {out_path}")
     return out_path
@@ -1230,11 +1264,11 @@ def main() -> None:
 
         if generated == 0:
             raise SystemExit("No plots were generated for any dataset.")
-        _save_global_legend_only()
+        _save_global_legend_only(comm_only_context=args.mode == "comm-only")
         return
 
     _process_dataset(args)
-    _save_global_legend_only()
+    _save_global_legend_only(comm_only_context=args.mode == "comm-only")
 
 
 if __name__ == "__main__":
