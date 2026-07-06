@@ -60,6 +60,17 @@ CUDAGRAPH_MODE_CHOICES = (
     "full_and_piecewise",
 )
 
+# Total expert counts (not the LASER-shortlisted max_candidates) for models
+# covered by the all-expert local-routing oracle, i.e.
+# oracle_laser_config("local", num_experts) in
+# experiments/run_oracle_moe_experiments.py. Verified against each model's
+# HF config.json (num_local_experts / n_routed_experts / num_experts).
+ORACLE_NUM_EXPERTS = {
+    "mixtral": 8,
+    "deepseek": 64,
+    "qwen": 128,
+}
+
 
 def parse_int_pair(text: str) -> list[int]:
     for sep in ("x", ",", ":"):
@@ -93,6 +104,57 @@ def parse_float_items(items: list[str] | None) -> list[float] | None:
             if part:
                 values.append(float(part))
     return values
+
+
+def apply_oracle_overrides(args: argparse.Namespace) -> None:
+    """Force args onto the all-expert local-routing oracle upper bound.
+
+    Mirrors oracle_laser_config("local", num_experts) in
+    experiments/run_oracle_moe_experiments.py: every expert is a candidate
+    and every candidate is chosen, so the kernel always routes each token to
+    its single most-local expert.
+    """
+    if not args.local:
+        return
+    if args.model not in ORACLE_NUM_EXPERTS:
+        raise ValueError(
+            "--local requires --model to be one of: "
+            f"{', '.join(sorted(ORACLE_NUM_EXPERTS))} (the models defined in "
+            f"experiments/run_oracle_moe_experiments.py); got {args.model!r}."
+        )
+
+    conflicting = [
+        flag
+        for flag, is_overridden in (
+            ("--mode", args.mode != "comm-only"),
+            ("--epsilon-high", args.epsilon_high != 1.0),
+            ("--t-fix", args.t_fix != 0.4),
+            ("--locality-bias", args.locality_bias != 5.0),
+            ("--max-candidates", args.max_candidates is not None),
+            ("--m-values", args.m_values is not None),
+        )
+        if is_overridden
+    ]
+    if conflicting:
+        raise ValueError(
+            "--local already sets " + ", ".join(conflicting) + " to "
+            "reproduce the all-expert local oracle; remove them or drop "
+            "--local."
+        )
+
+    num_experts = ORACLE_NUM_EXPERTS[args.model]
+    args.mode = "comm-only"
+    args.epsilon_high = 1.0
+    args.t_fix = 0.0
+    args.locality_bias = 5.0
+    args.max_candidates = num_experts
+    args.m_values = [num_experts]
+    print(
+        f"[local] all-expert oracle upper bound for {args.model}: "
+        f"max_candidates=m_choices={num_experts}, mode=comm-only, "
+        "epsilon_high=1.0, t_fix=0.0, locality_bias=5.0",
+        flush=True,
+    )
 
 
 def load_template(path: Path | None) -> dict[str, Any]:
@@ -437,6 +499,22 @@ def parse_args() -> argparse.Namespace:
             "Defaults to the router/model default when omitted."
         ),
     )
+    parser.add_argument(
+        "--local",
+        action="store_true",
+        help=(
+            "Force the all-expert local-routing oracle upper bound: "
+            "mode=comm-only, epsilon-high=1.0, t-fix=0.0, locality-bias=5.0, "
+            "max-candidates=m-values=the model's total expert count (every "
+            "expert is a candidate and every candidate is chosen, so the "
+            "kernel always routes to the single most-local expert). Mirrors "
+            "oracle_laser_config('local', ...) in "
+            "experiments/run_oracle_moe_experiments.py. Requires --model in "
+            f"{{{', '.join(sorted(ORACLE_NUM_EXPERTS))}}}; cannot be combined "
+            "with explicit --mode/--epsilon-high/--t-fix/--locality-bias/"
+            "--max-candidates/--m-values."
+        ),
+    )
     parser.add_argument("--data-parallel-size", type=int, default=1)
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
     parser.add_argument(
@@ -566,6 +644,7 @@ def main() -> None:
     args = parse_args()
     args.m_values = parse_int_items(args.m_values)
     args.arrival_rates = parse_float_items(args.arrival_rates)
+    apply_oracle_overrides(args)
     if args.cudagraph_mode and serve_extra_has_cudagraph_mode(args):
         raise ValueError(
             "Set CUDA graph mode with either --cudagraph-mode or "
