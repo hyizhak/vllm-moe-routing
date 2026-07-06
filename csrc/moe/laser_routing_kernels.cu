@@ -476,8 +476,9 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                         const bool avail =
                             ((selected_mask >> c_idx) & 1u) == 0u;
                         float val = avail ? cand_scores[c_idx] : kNegInf;
-                        if (val > best_val ||
-                            (val == best_val && c_idx < best_pos)) {
+                        // c_idx ascends, so strict > keeps the first (lowest
+                        // index) maximum; an equality tie-break is dead code.
+                        if (val > best_val) {
                             best_val = val;
                             best_pos = c_idx;
                         }
