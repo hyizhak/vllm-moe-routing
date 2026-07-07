@@ -18,11 +18,21 @@ pushd "$WORKSPACE"
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 
 # install dependencies if not installed
+# DeepEP >= EPv2 (post b306af0) needs the NCCL >= 2.28 device API; NCCL minor
+# releases are ABI-compatible with torch's pinned 2.27, so overriding the pin
+# is safe (torch just warns).
 if [ -z "$VIRTUAL_ENV" ]; then
   uv pip install --system cmake torch ninja
+  uv pip install --system nvidia-nccl-cu12==2.30.7
 else
   uv pip install cmake torch ninja
+  uv pip install nvidia-nccl-cu12==2.30.7
 fi
+
+# DeepEP's setup.py links -l:libnccl.so.2 without a matching -L, so expose the
+# nccl wheel's lib dir to the linker explicitly.
+NCCL_LIB_DIR=$(python -c "import importlib.util; print(importlib.util.find_spec('nvidia.nccl').submodule_search_locations[0] + '/lib')")
+export LIBRARY_PATH="$NCCL_LIB_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
 
 # fetch nvshmem
 ARCH=$(uname -m)
@@ -103,6 +113,23 @@ deepep_cuda13_patch() {
     fi
 }
 
+deepep_rocky8_patch() {
+    # Rocky 8 glibc predates SYS_pidfd_open/SYS_pidfd_getfd (Linux 5.3/5.6);
+    # the syscall numbers are ABI-stable on x86_64. Idempotent.
+    local hpp=csrc/kernels/backend/symmetric.hpp
+    if [ -f "$hpp" ] && grep -q "SYS_pidfd_open" "$hpp" \
+        && ! grep -q "#define SYS_pidfd_open" "$hpp"; then
+        sed -i '/#include "..\/..\/utils\/lazy_driver.hpp"/a\
+\
+#ifndef SYS_pidfd_open\
+#define SYS_pidfd_open 434\
+#endif\
+#ifndef SYS_pidfd_getfd\
+#define SYS_pidfd_getfd 438\
+#endif' "$hpp"
+    fi
+}
+
 do_build() {
     local repo=$1
     local name=$2
@@ -116,6 +143,7 @@ do_build() {
 
     if [ "$name" == "DeepEP" ]; then
         deepep_cuda13_patch
+        deepep_rocky8_patch
     fi
 
     if [ "$MODE" = "install" ]; then
@@ -129,11 +157,18 @@ do_build() {
 }
 
 # build DeepEP
+# 099d5f2 = main as of 2026-07-06 ("Merge some updates (#674)"): includes the
+# EPv2 kernels and the LOW_LATENCY_COMBINE_RECV TMA fence fix (d4f41e4).
+# Note: the DP+EP deepep_low_latency capture-time IMA once blamed on the
+# previous pin (73b6ea4) was version-independent and ultimately traced to a
+# vLLM bug (batched CUTLASS per-tensor scale pointers, fixed in
+# fused_moe/cutlass_moe.py); the newer pin is kept for the EPv2 kernels and
+# fence fix, not as an IMA remedy.
 do_build \
     "https://github.com/deepseek-ai/DeepEP" \
     "DeepEP" \
     "setup.py" \
-    "73b6ea4" \
+    "099d5f2" \
     "export NVSHMEM_DIR=$WORKSPACE/nvshmem; "
 
 if [ "$MODE" = "wheel" ]; then
