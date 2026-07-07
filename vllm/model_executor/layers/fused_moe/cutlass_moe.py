@@ -159,7 +159,20 @@ def run_cutlass_moe_fp8(
         w1_scale = w1_scale.reshape(w1_scale.size(0), -1)
         w2_scale = w2_scale.reshape(w2_scale.size(0), -1)
         a1q = a1q.reshape(-1, a1q.size(2))
-        a1q_scale = a1q_scale.reshape(-1, a1q_scale.size(2)).contiguous()
+        if not per_act_token:
+            # A per-tensor scale must reach cutlass_moe_mm with numel==1:
+            # run_get_group_gemm_starts re-derives per_act_token as
+            # a_scales.numel() != 1 (ignoring the flag we pass) and would
+            # otherwise build per-expert scale pointers at
+            # base + e * padded_M on this tiny tensor while the epilogue,
+            # armed scalar by our flag, dereferences them -> out-of-bounds
+            # read (IMA when the page is unmapped, silent garbage scale for
+            # expert groups e > 0 when it is not). The batched prepare
+            # inflated the scalar to one copy per local expert
+            # (normalize_batched_scales_shape), so collapse it back.
+            a1q_scale = a1q_scale.reshape(-1)[:1].reshape(1, 1).contiguous()
+        else:
+            a1q_scale = a1q_scale.reshape(-1, a1q_scale.size(2)).contiguous()
         # c3x get_group_gemm_starts expects int64 to avoid overflow
         # during offset calculations
         expert_offsets = expert_offsets.to(torch.int64)
