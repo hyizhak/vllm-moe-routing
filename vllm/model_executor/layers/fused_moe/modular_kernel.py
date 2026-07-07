@@ -55,9 +55,35 @@ def _pplx_torch_combine_enabled() -> bool:
     return os.environ.get("VLLM_PPLX_TORCH_COMBINE") == "1"
 
 
-def _max_chunks_across_ep(num_chunks: int, device: torch.device) -> int:
+def _max_chunks_across_ep(
+    num_chunks: int,
+    device: torch.device,
+    max_tokens_per_rank: int | None = None,
+) -> int:
     if not _pplx_align_chunks_enabled():
         return num_chunks
+    # Prefer the DP-synchronized token count from the forward context: no
+    # collective, capture-safe, and identical on every rank in every step.
+    # The eager allreduce fallback below is skipped inside replayed FULL
+    # cudagraphs, so at serving time it can pair with a different layer's
+    # allreduce on a rank that is replaying graphs this step.
+    if max_tokens_per_rank is not None:
+        try:
+            from vllm.forward_context import get_forward_context
+
+            dp_metadata = get_forward_context().dp_metadata
+        except AssertionError:
+            dp_metadata = None
+        if dp_metadata is not None:
+            # Inside forward_impl_chunked's per-chunk context, local_sizes
+            # holds this chunk's per-rank token counts — using the whole-batch
+            # max here would double-chunk within an outer chunk and emit
+            # dummy 1-token dispatch/combine rounds.
+            if dp_metadata.local_sizes is not None:
+                max_tokens = max(dp_metadata.local_sizes)
+            else:
+                max_tokens = int(dp_metadata.max_tokens_across_dp_cpu.item())
+            return max(num_chunks, cdiv(max_tokens, max_tokens_per_rank))
     try:
         from vllm.distributed import get_ep_group
 
@@ -1367,7 +1393,7 @@ class FusedMoEModularKernel(torch.nn.Module):
         if max_tokens_per_rank is not None:
             local_num_chunks = cdiv(hidden_states.size(0), max_tokens_per_rank)
             num_collective_chunks = _max_chunks_across_ep(
-                local_num_chunks, hidden_states.device
+                local_num_chunks, hidden_states.device, max_tokens_per_rank
             )
         if max_tokens_per_rank is not None and (
             num_collective_chunks > 1
