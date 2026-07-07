@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CUTLASS based Fused MoE kernels."""
 
+import os
 from collections.abc import Callable
 
 import torch
@@ -200,6 +201,41 @@ def run_cutlass_moe_fp8(
         ops.get_cutlass_moe_mm_problem_sizes(
             local_topk_ids, problem_sizes1, problem_sizes2, global_num_experts, N, K
         )
+
+    if (
+        use_batched_format
+        and os.environ.get("VLLM_DEBUG_MM1_METADATA") == "1"
+        # D2H copies would invalidate an active stream capture
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        # In-vivo probe for the DeepEP-LL DP4 IMA: the device-side metadata
+        # mm1 consumes is computed from expert_num_tokens moments earlier;
+        # if it is corrupt here while counts are valid, an agent outside this
+        # stream (a peer rank's one-sided write) scribbled it in flight.
+        ent_cpu = expert_num_tokens.cpu()
+        ps1_cpu = problem_sizes1.cpu()
+        ps2_cpu = problem_sizes2.cpu()
+        eo_cpu = expert_offsets.cpu()
+        bad = []
+        for e in range(local_E):
+            m1, m2 = int(ps1_cpu[e, 0]), int(ps2_cpu[e, 0])
+            ent = int(ent_cpu[e])
+            if not (0 <= ent <= padded_M and m1 == ent and m2 == ent):
+                bad.append(
+                    dict(
+                        expert=e,
+                        expert_num_tokens=ent,
+                        problem_sizes1=ps1_cpu[e].tolist(),
+                        problem_sizes2=ps2_cpu[e].tolist(),
+                        expert_offset=int(eo_cpu[e]),
+                    )
+                )
+        if bad:
+            raise RuntimeError(
+                f"[mm1-metadata] CORRUPT device metadata before mm1: {bad} "
+                f"(padded_M={padded_M} N={N} K={K} local_E={local_E}, "
+                f"offsets={eo_cpu.tolist()})"
+            )
 
     if not per_act_token and (expert_map is not None or use_batched_format):
         # this is necessary to avoid imprecise scale calculation caused by
