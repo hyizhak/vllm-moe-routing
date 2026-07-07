@@ -41,6 +41,7 @@ from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
 from vllm.distributed.parallel_state import (
     get_dcp_group,
+    get_ep_group,
     get_pp_group,
     get_tp_group,
     graph_capture,
@@ -4300,6 +4301,27 @@ class GPUModelRunner(
                 ),
             )
 
+        # Keep EP ranks phase-aligned across this loop, which otherwise has
+        # no cross-rank coordination: drain the device and barrier before
+        # each capture so one rank's eager-warmup all2all rounds cannot
+        # overlap a peer still executing a previous size's. Added while
+        # chasing the capture-phase IMA (whose root cause turned out to be
+        # the batched CUTLASS scale-pointer bug fixed in cutlass_moe.py);
+        # kept as cheap hygiene that also confines any future one-sided-
+        # comms fault to a single capture size. Serving is unaffected:
+        # per-step DP coordination already bounds the skew there.
+        align_ep_ranks = (
+            self.parallel_config.data_parallel_size > 1
+            and self.parallel_config.all2all_backend == "deepep_low_latency"
+        )
+
+        def _ep_capture_barrier():
+            if align_ep_ranks:
+                torch.cuda.synchronize()
+                torch.distributed.barrier(group=get_ep_group().cpu_group)
+
+        _ep_capture_barrier()
+
         # We skip EPLB here since we don't want to record dummy metrics
         for num_tokens, activate_lora in compilation_cases:
             # We currently only capture ubatched graphs when its a FULL
@@ -4334,6 +4356,7 @@ class GPUModelRunner(
                     remove_lora=False,
                     activate_lora=activate_lora,
                 )
+            _ep_capture_barrier()
             self._dummy_run(
                 num_tokens,
                 cudagraph_runtime_mode=cudagraph_runtime_mode,
