@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Callable
 
 import deep_ep
@@ -28,6 +29,14 @@ logger = init_logger(__name__)
 # DeepEP kernels quantize dispatch inputs in 128 element chunks.
 DEEPEP_QUANT_BLOCK_SIZE = 128
 DEEPEP_QUANT_BLOCK_SHAPE = [DEEPEP_QUANT_BLOCK_SIZE, DEEPEP_QUANT_BLOCK_SIZE]
+
+
+def _no_recv_hook() -> bool:
+    # DeepEP documents allow_nvlink_for_low_latency_mode as "somehow
+    # incompatible with the hook-based overlapping"; this switch runs
+    # dispatch/combine recv inline (single fused kernel launch) instead of
+    # via recv hooks. DBO structurally requires hooks, so it wins if enabled.
+    return os.environ.get("VLLM_DEEPEP_LL_NO_RECV_HOOK", "0") == "1"
 
 logger = init_logger(__name__)
 
@@ -270,6 +279,7 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         # Dispatch
         dispatch_topk_ids = self._map_global_to_physical_ids(topk_ids)
         self.dispatch_topk_ids[a2a_idx] = dispatch_topk_ids
+        use_recv_hook = not _no_recv_hook() or dbo_enabled()
         expert_x, expert_num_tokens, handle, _, hook = self.buffer.low_latency_dispatch(
             a1,
             dispatch_topk_ids,
@@ -280,9 +290,12 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
             round_scale=self.use_ue8m0_dispatch,
             use_ue8m0=self.use_ue8m0_dispatch,
             async_finish=False,
-            return_recv_hook=True,
+            return_recv_hook=use_recv_hook,
         )
         self.handles[a2a_idx] = handle
+        if not use_recv_hook:
+            # recv already completed inline on the current stream
+            hook = lambda: None  # noqa: E731
 
         return (
             hook,
@@ -348,7 +361,7 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         )
 
         a2a_idx = dbo_current_ubatch_id()
-        do_recv_hook = dbo_enabled() or do_async
+        do_recv_hook = dbo_enabled() or (do_async and not _no_recv_hook())
         handle = self.handles[a2a_idx]
         assert handle is not None
 
@@ -376,6 +389,9 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         finally:
             self.dispatch_topk_ids[a2a_idx] = None
 
+        if recv_hook is None:
+            # return_recv_hook was off: combine recv completed inline
+            recv_hook = lambda: None  # noqa: E731
         return recv_hook, lambda: None
 
     def finalize_async(

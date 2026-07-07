@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from typing import Any
 
 import torch
@@ -451,13 +452,17 @@ class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
         )
 
         assert num_rdma_bytes is not None
+        # DeepEP documents NVLink-for-LL as "somehow incompatible with the
+        # hook-based overlapping"; this switch forces LL traffic off NVLink
+        # (through IBGDA) as a diagnostic/workaround arm.
+        allow_nvlink = os.environ.get("VLLM_DEEPEP_LL_NO_NVLINK", "0") != "1"
         return dict(
             group=self.cpu_group,
             num_nvl_bytes=num_nvl_bytes,
             num_rdma_bytes=num_rdma_bytes,
             low_latency_mode=True,
             num_qps_per_rank=num_qps_per_rank,
-            allow_nvlink_for_low_latency_mode=True,
+            allow_nvlink_for_low_latency_mode=allow_nvlink,
             allow_mnnvl=envs.VLLM_DEEPEP_LOW_LATENCY_USE_MNNVL,
         )
 
