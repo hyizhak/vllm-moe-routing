@@ -213,7 +213,9 @@ class Llama4MoE(nn.Module):
                 if laser_cfg is not None:
                     log_entry.update({
                         "laser_enable_locality": bool(
-                            getattr(laser_cfg, "enable_locality", False)
+                            getattr(
+                                self.experts, "laser_locality_enabled", False
+                            )
                         ),
                         "laser_comm_cost_only": bool(
                             getattr(laser_cfg, "comm_cost_only", False)

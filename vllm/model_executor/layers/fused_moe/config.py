@@ -956,29 +956,96 @@ class LaserConfig:
         t_fix (float): Threshold factor for candidate selection. A generic expert is considered a candidate if its score >= t_fix * s(k), where s(k) is the kth baseline top-k score.
         max_candidates (int): Maximum number of candidates to consider per token.
         m_choices (int): Number of experts to subsample.
-        load_decay (float): Decay factor for updating expert loads over time.
+        load_decay (float): Decay of the cross-step load EMA (see
+            load_ema_weight). The EMA is updated once per routing call from
+            the finalized assignments and frozen while a batch routes, so
+            it stays batch-preserving. Rank-local on DeepEP-style paths
+            (each rank observes its own tokens).
         mode (LaserMode): The LASER mode to use, either TOP or RANDOM.
         log_metrics (bool): Whether to compute and log LASER metrics.
         load_scale_factor (float): A large constant used to construct the sort key to ensure load balancing takes precedence over score.
-        enable_locality (bool): Whether to add a rank-locality penalty when
-            all-to-all expert parallel kernels are active.
+        enable_locality (bool | None): Whether to add a comm-locality
+            penalty when all-to-all expert parallel kernels are active.
+            None (default) resolves automatically: on when comm_cost_only
+            is set, off otherwise. An explicit false always wins — with
+            comm_cost_only + load_ema_weight this gives pure EMA load
+            balancing with no comm term (and no chunking).
         locality_bias (float): Remote-expert penalty in units of one expected
             routed-token load step when locality is enabled.
-        comm_cost_only (bool): Whether to ignore the dynamic load-balancing
-            cost and route with only communication locality cost plus router
-            score tie-breaking.
+        comm_cost_only (bool): Drop the dynamic within-batch load term and
+            route the whole batch in a single kernel launch (no chunking;
+            CUDA-graph-friendly fast path). Despite the name this is the
+            switch for ALL batch-preserving-only routing: combine with
+            load_ema_weight for cross-step EMA load balancing, and with
+            enable_locality: false to run pure EMA load with no comm term.
         t_fix_reference (str): Which baseline score anchors the candidate
             threshold: "top1" (legacy, threshold = t_fix * s(1)) or "topk"
             (threshold = t_fix * s(k), a per-slot regret bound relative to
             the weakest baseline expert a candidate can displace). The two
             parameterizations are NOT comparable at the same t_fix value.
+        load_granularity (str): Unit at which the dynamic load term is
+            measured. "ep_rank" (default) sums the per-expert counts over
+            each EP rank's local experts and charges every expert its owner
+            rank's total — the compute straggler that sets step time is the
+            slowest EP rank, not the hottest expert. "expert" is the legacy
+            per-expert count. Behaves as "expert" when ep_size == 1 (rank
+            totals would be constant across experts and carry no signal).
         comm_cost_profile (str): Path to a comm-cost profile JSON produced by
             experiments/kernel_optimization/profile_comm_cost.py. Its ordinal
-            tiers replace the binary local/remote locality cost.
-        comm_cost_tiers (dict): Inline ordinal cost tiers, e.g.
+            tiers replace the binary local/remote locality cost. With
+            comm_cost_continuous the profile's measured pairwise p2p costs
+            (metadata.pairwise_us_per_mb) are used instead: each rank takes
+            its row of the normalized round-trip cost matrix, so per-expert
+            comm costs reflect the real link asymmetries rather than 3
+            tiers. Falls back to the tier magnitudes derived from
+            metadata.measured_us_per_mb when the matrix is absent or was
+            profiled at a different world size.
+        comm_cost_tiers (dict): Inline cost tiers, e.g.
             {"local": 0.0, "intra_node": 1.0, "inter_node": 2.0}. Takes
-            precedence over comm_cost_profile. When neither is set, the
-            original binary local(0)/remote(1) cost is used.
+            precedence over comm_cost_profile. When neither is set,
+            ordinal mode uses the binary local(0)/remote(1) cost; in
+            continuous mode the automatically detected rank->node map is
+            consulted first — a multi-node EP group gets default
+            magnitudes local 0 / intra_node 0.5 / inter_node 1.0, a
+            single-node group keeps binary (which is exact there).
+            Ordinal mode requires tier gaps of 0 or >= 1; with
+            comm_cost_continuous any non-decreasing non-negative values
+            are accepted.
+        comm_cost_continuous (bool): Rank candidates by an integrated
+            SYSTEM cost built only from batch-preserving metrics — values
+            computable per token at batch start, independent of other
+            tokens' routing decisions in the same batch:
+
+                raw_cost_e = comm_cost_e + load_ema_weight * ema_term_e
+
+            The raw cost is quantized to buckets of cost_quantum and made
+            lexicographically dominant in the sort key; the gating score
+            never trades against system cost (accuracy is guaranteed by
+            the stage-1 candidate pool) and only breaks ties within a
+            cost bucket. The dynamic within-batch load term is NOT part
+            of this blend — it depends on preceding routing decisions and
+            keeps its own separate, dominant scale when enabled.
+        load_ema_only (bool): Pure EMA load balancing as a single flag:
+            routes each batch in one kernel launch (no chunking, no
+            dynamic within-batch load), drops the comm term entirely, and
+            balances load only through the cross-step EMA. Equivalent to
+            comm_cost_only + enable_locality: false + a positive
+            load_ema_weight (which defaults to 1.0 under this flag).
+            Incompatible with enable_locality: true and with
+            comm_cost_tiers/comm_cost_profile — those describe a comm
+            term this mode does not have.
+        load_ema_weight (float): Weight of the cross-step load-EMA
+            congestion term inside the integrated cost, in units of the
+            (normalized, max 1.0) comm cost. 0 disables the term (except
+            under load_ema_only, where it defaults to 1.0). The EMA
+            tracks realized expert popularity across steps (decay =
+            load_decay), is frozen during each batch, and is aggregated to
+            EP-rank totals when load_granularity is "ep_rank". Setting it
+            > 0 implies comm_cost_continuous.
+        cost_quantum (float): Bucket width for quantizing the integrated
+            cost. Cost differences below this are considered equal and
+            resolved by the gating score; differences above it always win
+            regardless of score. Default 1/16.
     """
     epsilon_high: float = 0.7
     t_fix: float = 0.
@@ -990,12 +1057,17 @@ class LaserConfig:
     log_metrics: bool = False
     load_scale_factor: float = 1e6
     noise_multiplier: float = 0.0
-    enable_locality: bool = False
+    enable_locality: Optional[bool] = None
     locality_bias: float = 5.0
     comm_cost_only: bool = False
     t_fix_reference: str = "top1"
+    load_granularity: str = "ep_rank"
     comm_cost_profile: Optional[str] = None
     comm_cost_tiers: Optional[dict] = None
+    comm_cost_continuous: bool = False
+    load_ema_only: bool = False
+    load_ema_weight: float = 0.0
+    cost_quantum: float = 0.0625
 
 
 COMM_COST_TIER_NAMES = ("local", "intra_node", "inter_node")
@@ -1008,12 +1080,23 @@ COMM_COST_TIER_NAMES = ("local", "intra_node", "inter_node")
 LASER_COMM_TIER_SEPARATION = 8.0
 
 
-def normalize_comm_cost_tiers(tiers, origin: str) -> dict[str, float]:
-    """Validate an ordinal tier table (from a profile file or inline
-    config). Tiers must be non-decreasing local <= intra_node <=
-    inter_node; measured latencies/bandwidths live in profile metadata,
-    not in the tiers (see LaserRoutingMixin's lexicographic-safety
-    invariant)."""
+def normalize_comm_cost_tiers(
+    tiers,
+    origin: str,
+    *,
+    continuous: bool = False,
+) -> dict[str, float]:
+    """Validate a tier table (from a profile file or inline config).
+
+    Ordinal mode (default): tiers must be non-decreasing local <=
+    intra_node <= inter_node with gaps of 0 or >= 1; measured
+    latencies/bandwidths live in profile metadata, not in the tiers (see
+    LaserRoutingMixin's lexicographic-safety invariant).
+
+    Continuous mode: tiers are relative cost magnitudes entering the
+    quantized integrated system cost, so the ordinal gap rule is dropped
+    — any non-negative, non-decreasing values are valid.
+    """
     if not isinstance(tiers, dict) or "local" not in tiers:
         raise ValueError(f"comm-cost tiers from {origin} lack 'local'")
     unknown = set(tiers) - set(COMM_COST_TIER_NAMES)
@@ -1023,6 +1106,11 @@ def normalize_comm_cost_tiers(tiers, origin: str) -> dict[str, float]:
             f"{sorted(unknown)}; valid: {COMM_COST_TIER_NAMES}"
         )
     tiers = {name: float(value) for name, value in tiers.items()}
+    if any(value < 0.0 for value in tiers.values()):
+        raise ValueError(
+            f"comm-cost tiers from {origin} must be non-negative, "
+            f"got {tiers}"
+        )
     ordered = [
         tiers[name] for name in COMM_COST_TIER_NAMES if name in tiers
     ]
@@ -1031,6 +1119,8 @@ def normalize_comm_cost_tiers(tiers, origin: str) -> dict[str, float]:
             f"comm-cost tiers from {origin} must be non-decreasing in "
             f"{COMM_COST_TIER_NAMES} order, got {tiers}"
         )
+    if continuous:
+        return tiers
     # Gaps of 0 (merged tiers) or >= 1 keep tier separation strictly larger
     # than the [0, 1] gating-score range under LASER_COMM_TIER_SEPARATION.
     if any(0.0 < b - a < 1.0 for a, b in zip(ordered, ordered[1:])):
@@ -1041,15 +1131,46 @@ def normalize_comm_cost_tiers(tiers, origin: str) -> dict[str, float]:
     return tiers
 
 
-@functools.lru_cache(maxsize=8)
-def load_comm_cost_profile(path: str) -> dict[str, float]:
-    """Load the tier table of a comm-cost profile JSON (produced by
-    experiments/kernel_optimization/profile_comm_cost.py). Cached so the
-    ~num_layers LaserConfig instances sharing one profile parse it once.
+def _continuous_tiers_from_profile_metadata(
+    profile: dict,
+    path: str,
+) -> dict[str, float]:
+    """Relative continuous costs from a profile's measured magnitudes,
+    normalized so the most expensive tier is 1.0. Local stays 0: a token
+    routed to a local expert never enters dispatch/combine, so its
+    marginal comm cost is ~zero regardless of the measured local copy
+    bandwidth."""
+    metadata = profile.get("metadata")
+    measured = (
+        metadata.get("measured_us_per_mb")
+        if isinstance(metadata, dict)
+        else None
+    )
+    if not isinstance(measured, dict):
+        raise ValueError(
+            f"comm-cost profile {path} lacks metadata.measured_us_per_mb; "
+            "re-run profile_comm_cost.py or provide inline comm_cost_tiers "
+            "for continuous mode"
+        )
+    intra = measured.get("intra_node")
+    inter = measured.get("inter_node")
+    tiers: dict[str, float] = {"local": 0.0}
+    if inter:
+        tiers["inter_node"] = 1.0
+        if intra:
+            tiers["intra_node"] = min(max(float(intra) / float(inter), 0.0), 1.0)
+    elif intra:
+        tiers["intra_node"] = 1.0
+    else:
+        raise ValueError(
+            f"comm-cost profile {path} has no remote measurements in "
+            "metadata.measured_us_per_mb; continuous mode needs at least "
+            "one of intra_node/inter_node"
+        )
+    return tiers
 
-    The path must be readable on EVERY EP rank (use a shared filesystem):
-    a rank that fails here diverges before the node-topology collectives
-    in _laser_lookup_rank_node_ids and can hang the remaining ranks."""
+
+def _read_comm_cost_profile(path: str) -> dict:
     with open(path, encoding="utf-8") as f:
         profile = json.load(f)
     if profile.get("schema_version") != 1:
@@ -1057,4 +1178,77 @@ def load_comm_cost_profile(path: str) -> dict[str, float]:
             f"Unsupported comm-cost profile schema in {path}: "
             f"{profile.get('schema_version')!r}"
         )
-    return normalize_comm_cost_tiers(profile.get("tiers"), path)
+    return profile
+
+
+@functools.lru_cache(maxsize=8)
+def load_comm_cost_profile(
+    path: str,
+    continuous: bool = False,
+) -> dict[str, float]:
+    """Load the tier table of a comm-cost profile JSON (produced by
+    experiments/kernel_optimization/profile_comm_cost.py). Cached so the
+    ~num_layers LaserConfig instances sharing one profile parse it once.
+
+    Ordinal mode returns the profile's `tiers`; continuous mode derives
+    relative magnitudes from `metadata.measured_us_per_mb` instead.
+
+    The path must be readable on EVERY EP rank (use a shared filesystem):
+    a rank that fails here diverges before the node-topology collectives
+    in _laser_lookup_rank_node_ids and can hang the remaining ranks."""
+    profile = _read_comm_cost_profile(path)
+    if continuous:
+        tiers = _continuous_tiers_from_profile_metadata(profile, path)
+    else:
+        tiers = profile.get("tiers")
+    return normalize_comm_cost_tiers(tiers, path, continuous=continuous)
+
+
+@functools.lru_cache(maxsize=8)
+def load_comm_cost_pair_matrix(path: str) -> tuple[tuple[float, ...], ...] | None:
+    """Normalized round-trip rank-pair cost matrix from a comm-cost
+    profile's measured pairwise p2p costs (metadata.pairwise_us_per_mb).
+
+    matrix[src][dst] = us/MB(src->dst) + us/MB(dst->src) at the largest
+    measured message size (bandwidth regime; dispatch plus combine both
+    cross the link), normalized so the most expensive pair costs 1.0.
+    The diagonal is 0: a token routed to a local expert never enters
+    dispatch/combine. Returns None when the profile carries no pairwise
+    data. The matrix is indexed by the profiling run's ranks, so it is
+    only valid when the serving EP size (and host/GPU order) matches the
+    profiling world size — callers must check len(matrix) == ep_size."""
+    profile = _read_comm_cost_profile(path)
+    metadata = profile.get("metadata") or {}
+    pair_costs = metadata.get("pairwise_us_per_mb")
+    world_size = metadata.get("world_size")
+    if not isinstance(pair_costs, dict) or not world_size:
+        return None
+    n = int(world_size)
+    one_way = [[0.0] * n for _ in range(n)]
+    seen: set[tuple[int, int]] = set()
+    for pair, per_size in pair_costs.items():
+        src_str, dst_str = pair.split("->")
+        src, dst = int(src_str), int(dst_str)
+        largest = max(per_size, key=float)
+        one_way[src][dst] = float(per_size[largest])
+        seen.add((src, dst))
+    missing = [
+        f"{s}->{d}"
+        for s in range(n)
+        for d in range(n)
+        if s != d and (s, d) not in seen
+    ]
+    if missing:
+        raise ValueError(
+            f"comm-cost profile {path} pairwise data is missing rank "
+            f"pairs {missing}"
+        )
+    matrix = [
+        [one_way[s][d] + one_way[d][s] for d in range(n)] for s in range(n)
+    ]
+    peak = max(max(row) for row in matrix)
+    if peak <= 0.0:
+        return None
+    return tuple(
+        tuple(value / peak for value in row) for row in matrix
+    )

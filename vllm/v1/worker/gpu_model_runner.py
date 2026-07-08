@@ -51,6 +51,9 @@ from vllm.distributed.parallel_state import (
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.fused_moe.laser_tuner import (
+    get_laser_tuner,
+)
 from vllm.model_executor.layers.fused_moe.phase_timer import (
     get_moe_phase_timer,
 )
@@ -2671,6 +2674,12 @@ class GPUModelRunner(
             scheduler_output = deepcopy(scheduler_output)
 
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        # LASER online tuner: per-step hook OUTSIDE any CUDA graph. It
+        # times steps for reward and, at epoch boundaries, retargets the
+        # device-side lambda buffers that captured graphs read at replay.
+        laser_tuner = get_laser_tuner()
+        if laser_tuner is not None:
+            laser_tuner.on_step(num_scheduled_tokens)
         with record_function_or_nullcontext("gpu_model_runner: preprocess"):
             with self.synchronize_input_prep():
                 # Update persistent batch states.

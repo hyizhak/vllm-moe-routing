@@ -37,10 +37,15 @@ from vllm.model_executor.layers.fused_moe.config import (
     LaserConfig,
     LaserMode,
     LASER_COMM_TIER_SEPARATION,
+    load_comm_cost_pair_matrix,
     load_comm_cost_profile,
     normalize_comm_cost_tiers,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe import zero_experts_compute_triton
+from vllm.model_executor.layers.fused_moe.laser_tuner import (
+    get_laser_tuner,
+    maybe_init_laser_tuner,
+)
 from vllm.model_executor.layers.fused_moe.modular_kernel import (
     FusedMoEPermuteExpertsUnpermute,
     FusedMoEPrepareAndFinalize,
@@ -2170,6 +2175,22 @@ class LaserRoutingMixin:
     _laser_m_choices = 3
     _laser_penalty_numerator = 0.0
     _laser_dynamic_load_scale = 0.0
+    _laser_load_use_ep_rank = False
+    _laser_comm_cost_continuous = False
+    _laser_cost_quantum = 0.0625
+    _laser_ema_weight = 0.0
+    _laser_ema_decay = 0.9
+    _laser_ema_enabled = False
+    _laser_expert_ep_ranks_ref = None
+    _laser_comm_base_costs_ref = None
+    _laser_load_ema_ref = None
+    _laser_ema_weight_buf_ref = None
+    _laser_rank_loads_cache = None
+    _laser_cost_vector_cache = None
+    _laser_ema_counts_cache = None
+    _laser_ema_rank_cache = None
+    _laser_ema_flat_ids_cache = None
+    _laser_ema_ones_cache = None
     _laser_debug_sync = False
     _laser_debug_validate = False
     _laser_torch_subsample_noise = False
@@ -2236,6 +2257,10 @@ class LaserRoutingMixin:
         Call this AFTER super().__init__ because it relies on self.global_num_experts
         and requires the nn.Module to be initialized to register buffers.
         """
+        # 0. Create the online tuner (once per process) BEFORE the first
+        # routing-plan rebuild so _laser_ema_enabled can account for it.
+        maybe_init_laser_tuner()
+
         # 1. Load CUDA kernel
         self.cuda_kernel = None
         if current_platform.is_cuda_alike():
@@ -2320,10 +2345,15 @@ class LaserRoutingMixin:
         self.laser_locality_enabled = False
         self._refresh_laser_locality_state()
 
+        tuner = get_laser_tuner()
+        if tuner is not None:
+            tuner.register_layer(self)
+
         self._laser_subsample_noise_cache: torch.Tensor | None = None
         self._laser_select_noise_cache: torch.Tensor | None = None
         self._laser_chunk_counts_cache: torch.Tensor | None = None
         self._laser_normalized_loads_cache: torch.Tensor | None = None
+        self._laser_rank_loads_cache: torch.Tensor | None = None
         self._laser_topk_weights_cache: torch.Tensor | None = None
         self._laser_topk_ids_cache: torch.Tensor | None = None
         self._laser_token_owner_ranks_cache: torch.Tensor | None = None
@@ -2342,16 +2372,63 @@ class LaserRoutingMixin:
         parallel_config = getattr(moe_config, "moe_parallel_config", None)
         return bool(getattr(parallel_config, "use_all2all_kernels", False))
 
-    def _laser_resolve_comm_tiers(self):
-        """Ordinal cost tiers from the config (inline > profile file), or
-        None for the original binary local/remote cost."""
+    def _laser_ema_load_only(self) -> bool:
+        return bool(getattr(self.laser_config, "load_ema_only", False))
+
+    def _laser_resolved_ema_weight(self) -> float:
+        """load_ema_weight, defaulting to 1.0 under load_ema_only (a
+        pure-EMA mode with weight 0 would balance nothing)."""
+        weight = float(getattr(self.laser_config, "load_ema_weight", 0.0))
+        if weight == 0.0 and self._laser_ema_load_only():
+            return 1.0
+        return weight
+
+    def _laser_continuous_enabled(self) -> bool:
+        """Continuous integrated-cost mode: explicit flag, load_ema_only,
+        or implied by a positive load_ema_weight (the EMA term only
+        exists in the continuous cost, so asking for it is opting in)."""
         cfg = self.laser_config
+        if self._laser_ema_load_only():
+            return True
+        if bool(getattr(cfg, "comm_cost_continuous", False)):
+            return True
+        if float(getattr(cfg, "load_ema_weight", 0.0)) > 0.0:
+            logger.info_once(
+                "[%s] load_ema_weight > 0 implies comm_cost_continuous; "
+                "enabling the continuous integrated system cost.",
+                self.__class__.__name__,
+            )
+            return True
+        return False
+
+    def _laser_locality_requested(self) -> bool:
+        """load_ema_only has no comm term. Otherwise None (default)
+        resolves to comm_cost_only (its legacy implication); an explicit
+        true/false always wins, so enable_locality: false under
+        comm_cost_only yields a pure-EMA cost with no comm term."""
+        cfg = self.laser_config
+        if self._laser_ema_load_only():
+            return False
+        explicit = getattr(cfg, "enable_locality", None)
+        if explicit is None:
+            return bool(getattr(cfg, "comm_cost_only", False))
+        return bool(explicit)
+
+    def _laser_resolve_comm_tiers(self):
+        """Cost tiers from the config (inline > profile file), or None for
+        the original binary local/remote cost. With comm_cost_continuous
+        the values are continuous relative magnitudes (profile-measured)
+        instead of lexicographic ordinals."""
+        cfg = self.laser_config
+        continuous = self._laser_continuous_enabled()
         tiers = getattr(cfg, "comm_cost_tiers", None)
         if tiers is not None:
-            return normalize_comm_cost_tiers(tiers, "laser_configs")
+            return normalize_comm_cost_tiers(
+                tiers, "laser_configs", continuous=continuous
+            )
         profile_path = getattr(cfg, "comm_cost_profile", None)
         if profile_path:
-            return load_comm_cost_profile(profile_path)
+            return load_comm_cost_profile(profile_path, continuous)
         return None
 
     def _laser_lookup_rank_node_ids(self) -> list[int]:
@@ -2394,11 +2471,12 @@ class LaserRoutingMixin:
         self,
         local_experts: torch.Tensor,
         tiers: dict[str, float],
+        out: torch.Tensor | None = None,
     ) -> None:
-        """Fill laser_locality_costs with ordinal tier values per expert:
-        local rank -> tiers['local'], same node -> tiers['intra_node'],
-        other node -> tiers['inter_node']."""
-        costs = self.laser_locality_costs
+        """Fill `out` (default laser_locality_costs) with tier values per
+        expert: local rank -> tiers['local'], same node ->
+        tiers['intra_node'], other node -> tiers['inter_node']."""
+        costs = self.laser_locality_costs if out is None else out
         expert_ids = torch.arange(
             self.global_num_experts, device=costs.device, dtype=torch.long
         )
@@ -2439,10 +2517,79 @@ class LaserRoutingMixin:
                 expert_locality_ranks.to(dtype=torch.int32),
             )
 
-        enable_locality = (
-            bool(getattr(self.laser_config, "enable_locality", False))
-            or bool(getattr(self.laser_config, "comm_cost_only", False))
+        # Expert -> owning EP rank, for rank-granularity load aggregation
+        # (int64: scatter_add_/gather index). Unlike
+        # laser_expert_locality_ranks this is never DP-collapsed — the
+        # compute straggler is the physical EP rank. Registered lazily so
+        # pre-existing LaserRoutingMixin hosts (tests) need no new setup.
+        ep_owner_ranks = self._laser_expert_owner_ranks(
+            torch.arange(
+                self.global_num_experts,
+                device=self.laser_locality_costs.device,
+                dtype=torch.long,
+            )
         )
+        if hasattr(self, "laser_expert_ep_ranks"):
+            self.laser_expert_ep_ranks.copy_(ep_owner_ranks)
+        else:
+            self.register_buffer(
+                "laser_expert_ep_ranks",
+                ep_owner_ranks,
+                persistent=False,
+            )
+        self._laser_expert_ep_ranks_ref = None
+
+        # Continuous-mode state (lazily registered like the buffer above).
+        # laser_comm_base_costs holds the raw (unquantized) comm costs;
+        # laser_load_ema is the cross-step popularity EMA and deliberately
+        # survives refreshes: expert identity is stable across expert-map
+        # updates, only ownership moves.
+        if hasattr(self, "laser_comm_base_costs"):
+            self.laser_comm_base_costs.zero_()
+        else:
+            self.register_buffer(
+                "laser_comm_base_costs",
+                torch.zeros(
+                    self.global_num_experts,
+                    dtype=torch.float32,
+                    device=self.laser_locality_costs.device,
+                ),
+                persistent=False,
+            )
+        self._laser_comm_base_costs_ref = None
+        if not hasattr(self, "laser_load_ema"):
+            self.register_buffer(
+                "laser_load_ema",
+                torch.zeros(
+                    self.global_num_experts,
+                    dtype=torch.float32,
+                    device=self.laser_locality_costs.device,
+                ),
+                persistent=False,
+            )
+        self._laser_load_ema_ref = None
+        # The EMA weight lives in device memory so captured CUDA graphs
+        # read the LIVE value at replay — this is what lets the online
+        # tuner retarget lambda between steps without re-capturing.
+        # Refresh resets it to the config value; an active tuner rewrites
+        # it at every epoch boundary anyway.
+        ema_weight_value = self._laser_resolved_ema_weight()
+        if hasattr(self, "laser_ema_weight"):
+            self.laser_ema_weight.fill_(ema_weight_value)
+        else:
+            self.register_buffer(
+                "laser_ema_weight",
+                torch.full(
+                    (1,),
+                    ema_weight_value,
+                    dtype=torch.float32,
+                    device=self.laser_locality_costs.device,
+                ),
+                persistent=False,
+            )
+        self._laser_ema_weight_buf_ref = None
+
+        enable_locality = self._laser_locality_requested()
         use_all2all_kernels = self._laser_use_all2all_kernels()
         if enable_locality and not use_all2all_kernels:
             logger.warning_once(
@@ -2454,21 +2601,108 @@ class LaserRoutingMixin:
 
         expert_map = getattr(self, "expert_map", None)
         self._laser_comm_tiers = None
+        continuous = self._laser_continuous_enabled()
         if enable_locality and use_all2all_kernels and expert_map is not None:
             expert_map = expert_map[:self.global_num_experts].to(
                 device=self.laser_locality_costs.device,
             )
             local_experts = expert_map != -1
-            tiers = self._laser_resolve_comm_tiers()
-            if tiers is None:
-                self.laser_locality_costs.fill_(1.0)
-                self.laser_locality_costs.masked_fill_(local_experts, 0.0)
+            if continuous:
+                # Raw continuous costs; _laser_comm_tiers stays None so the
+                # ordinal token-tier machinery remains inert.
+                self._laser_fill_continuous_comm_base(local_experts)
             else:
-                self._laser_apply_comm_tiers(local_experts, tiers)
-                self._laser_comm_tiers = tiers
+                tiers = self._laser_resolve_comm_tiers()
+                if tiers is None:
+                    self.laser_locality_costs.fill_(1.0)
+                    self.laser_locality_costs.masked_fill_(local_experts, 0.0)
+                else:
+                    self._laser_apply_comm_tiers(local_experts, tiers)
+                    self._laser_comm_tiers = tiers
             self.laser_locality_enabled = True
 
+        if continuous:
+            # Static cost buckets: round(raw / quantum). This is what the
+            # kernels consume when the EMA term is off; with the EMA on,
+            # laser_routing assembles the full integrated cost per step.
+            quantum = float(getattr(self.laser_config, "cost_quantum", 0.0625))
+            if quantum > 0.0:
+                self.laser_locality_costs.copy_(self.laser_comm_base_costs)
+                self.laser_locality_costs.div_(quantum).round_()
+
         self._laser_rebuild_routing_plan()
+
+    def _laser_fill_continuous_comm_base(
+        self,
+        local_experts: torch.Tensor,
+    ) -> None:
+        """Raw continuous comm costs into laser_comm_base_costs.
+
+        Preference order: measured pairwise p2p matrix from the profile
+        (this rank's row of the normalized round-trip matrix, capturing
+        real link asymmetries) > continuous tier values (inline tiers, or
+        derived from the profile's measured tier magnitudes) > node-aware
+        default tiers (local 0 / intra 0.5 / inter 1.0, using the
+        automatically detected rank->node map) when EP spans multiple
+        nodes > binary local/remote on a single node (where binary is
+        exact)."""
+        cfg = self.laser_config
+        comm_base = self.laser_comm_base_costs
+        inline_tiers = getattr(cfg, "comm_cost_tiers", None)
+        profile_path = getattr(cfg, "comm_cost_profile", None)
+
+        if inline_tiers is None and profile_path:
+            matrix = load_comm_cost_pair_matrix(profile_path)
+            if matrix is not None:
+                ep_size = max(int(self.ep_size), 1)
+                if len(matrix) == ep_size:
+                    row = torch.tensor(
+                        matrix[int(getattr(self, "ep_rank", 0))],
+                        dtype=torch.float32,
+                        device=comm_base.device,
+                    )
+                    # Diagonal is 0, so local experts cost 0 by construction.
+                    torch.gather(
+                        row,
+                        0,
+                        self.laser_expert_ep_ranks,
+                        out=comm_base,
+                    )
+                    return
+                logger.warning_once(
+                    "[%s] comm-cost profile pairwise matrix was measured at "
+                    "world size %d but ep_size is %d; falling back to tier "
+                    "magnitudes.",
+                    self.__class__.__name__,
+                    len(matrix),
+                    max(int(self.ep_size), 1),
+                )
+
+        tiers = self._laser_resolve_comm_tiers()
+        if tiers is None:
+            # Node membership is detected automatically (gloo collectives);
+            # only the cost magnitudes need measurement. Across nodes, an
+            # unmeasured 0/0.5/1.0 hierarchy beats pretending every remote
+            # link costs the same; on a single node binary IS exact.
+            node_ids = self._laser_lookup_rank_node_ids()
+            if len(set(node_ids)) > 1:
+                tiers = {
+                    "local": 0.0,
+                    "intra_node": 0.5,
+                    "inter_node": 1.0,
+                }
+                logger.info_once(
+                    "[%s] comm_cost_continuous with no profile or tiers on "
+                    "a multi-node EP group: using detected node topology "
+                    "with default magnitudes local=0/intra=0.5/inter=1.0. "
+                    "Run profile_comm_cost.py for measured costs.",
+                    self.__class__.__name__,
+                )
+        if tiers is None:
+            comm_base.fill_(1.0)
+            comm_base.masked_fill_(local_experts, 0.0)
+        else:
+            self._laser_apply_comm_tiers(local_experts, tiers, out=comm_base)
 
     def _laser_rebuild_routing_plan(self):
         """Precompute the per-call invariants read by laser_routing().
@@ -2479,7 +2713,26 @@ class LaserRoutingMixin:
         so expert-map updates recompute the locality-dependent flags.
         """
         cfg = self.laser_config
-        comm_cost_only = bool(getattr(cfg, "comm_cost_only", False))
+        ema_load_only = self._laser_ema_load_only()
+        if ema_load_only:
+            if getattr(cfg, "enable_locality", None) is True:
+                raise ValueError(
+                    "load_ema_only routes with no comm term; remove "
+                    "enable_locality: true (or drop load_ema_only)"
+                )
+            if (
+                getattr(cfg, "comm_cost_tiers", None) is not None
+                or getattr(cfg, "comm_cost_profile", None)
+            ):
+                raise ValueError(
+                    "load_ema_only routes with no comm term; "
+                    "comm_cost_tiers/comm_cost_profile have no effect — "
+                    "remove them (or drop load_ema_only)"
+                )
+        # load_ema_only implies single-launch batch-preserving routing.
+        comm_cost_only = (
+            bool(getattr(cfg, "comm_cost_only", False)) or ema_load_only
+        )
         self._laser_comm_cost_only = comm_cost_only
         self._laser_is_random_mode = cfg.mode == LaserMode.RANDOM
         self._laser_log_metrics = bool(cfg.log_metrics)
@@ -2495,13 +2748,58 @@ class LaserRoutingMixin:
         self._laser_chunk_size = int(getattr(cfg, "chunk_size", 0))
         self._laser_max_candidates = int(cfg.max_candidates)
         self._laser_m_choices = int(cfg.m_choices)
-        # Lexicographic-safety invariant: locality costs are small ordinal
-        # tiers (e.g. 0/1/2), never raw measured latencies. The sort key
-        # score - locality_penalty_scale*cost with the huge scale makes the
-        # cost tier strictly dominate the gating score, which only breaks
-        # ties within a tier; sub-integer tier gaps or huge tier values
-        # would collapse against float32 resolution. (The kernel-side
-        # two-key compare that removes this numeric blending entirely is a
+        load_granularity = getattr(cfg, "load_granularity", "ep_rank")
+        if load_granularity not in ("expert", "ep_rank"):
+            raise ValueError(
+                f"load_granularity must be 'expert' or 'ep_rank', "
+                f"got {load_granularity!r}"
+            )
+        self._laser_load_use_ep_rank = (
+            load_granularity == "ep_rank"
+            and int(getattr(self, "ep_size", 1)) > 1
+        )
+        self._laser_comm_cost_continuous = self._laser_continuous_enabled()
+        cost_quantum = float(getattr(cfg, "cost_quantum", 0.0625))
+        if cost_quantum <= 0.0:
+            raise ValueError(f"cost_quantum must be > 0, got {cost_quantum}")
+        self._laser_cost_quantum = cost_quantum
+        if float(getattr(cfg, "load_ema_weight", 0.0)) < 0.0:
+            raise ValueError(
+                "load_ema_weight must be >= 0, got "
+                f"{getattr(cfg, 'load_ema_weight', 0.0)}"
+            )
+        ema_weight = self._laser_resolved_ema_weight()
+        self._laser_ema_weight = ema_weight
+        ema_decay = float(getattr(cfg, "load_decay", 0.9))
+        if not 0.0 <= ema_decay < 1.0:
+            raise ValueError(
+                f"load_decay must be in [0, 1), got {ema_decay}"
+            )
+        self._laser_ema_decay = ema_decay
+        # An active tuner may raise lambda from 0 at any epoch, so the
+        # assembly + EMA-update ops must be part of the (captured) step
+        # whenever it could tune this layer — not only when the static
+        # config weight is positive.
+        tuner = get_laser_tuner()
+        tuner_may_tune = tuner is not None and tuner.is_active
+        # ema_weight > 0 implies continuous mode (see
+        # _laser_continuous_enabled), so the EMA term is never silently
+        # ignored.
+        self._laser_ema_enabled = self._laser_comm_cost_continuous and (
+            ema_weight > 0.0 or tuner_may_tune
+        )
+        # Lexicographic-safety invariant (ordinal mode only): locality
+        # costs are small ordinal tiers (e.g. 0/1/2), never raw measured
+        # latencies. The sort key score - locality_penalty_scale*cost with
+        # the huge scale makes the cost tier strictly dominate the gating
+        # score, which only breaks ties within a tier; sub-integer tier
+        # gaps or huge tier values would collapse against float32
+        # resolution. comm_cost_continuous keeps the same lexicographic
+        # structure but generates the tiers automatically: the integrated
+        # batch-preserving cost (comm + load-EMA) is quantized to
+        # cost_quantum buckets, so cost still strictly dominates and the
+        # score still only breaks ties. (The kernel-side two-key compare
+        # that removes the load-term numeric blending entirely is a
         # planned follow-up.)
         load_scale_factor = float(cfg.load_scale_factor)
         self._laser_penalty_numerator = (
@@ -2546,7 +2844,23 @@ class LaserRoutingMixin:
             and all2all_backend == "allgather_reducescatter"
             and self.dp_size > 1
             and self.ep_size % self.dp_size == 0
+            # Token locality routes through the 3-scalar tier params, which
+            # cannot carry the continuous per-expert cost vector; the
+            # continuous mode uses static per-expert costs instead.
+            and not self._laser_comm_cost_continuous
         )
+        if (
+            self._laser_comm_cost_continuous
+            and bool(self.laser_locality_enabled)
+            and all2all_backend == "allgather_reducescatter"
+            and self.dp_size > 1
+        ):
+            logger.warning_once(
+                "[%s] comm_cost_continuous disables token-level locality "
+                "(AgRs DP+EP); continuous costs are applied per expert "
+                "from this rank's view.",
+                self.__class__.__name__,
+            )
 
         # Token-locality hierarchical state: node ids per DP-collapsed rank
         # (a DP group's node is taken from its first EP rank) plus the tier
@@ -2694,6 +3008,169 @@ class LaserRoutingMixin:
 
     def _laser_dynamic_load_scale_factor(self) -> float:
         return self._laser_dynamic_load_scale
+
+    def _laser_normalized_loads_fraction(
+        self,
+        working_loads: torch.Tensor,
+        normalized_loads: torch.Tensor,
+        expected_load_per_expert: float,
+    ) -> torch.Tensor:
+        """Per-expert normalized load pressure for the sort key.
+
+        "expert" granularity: count_e / expected_per_expert. "ep_rank"
+        granularity: each expert is charged its owner rank's summed count
+        normalized by the expected per-rank load — the compute straggler
+        that sets step time is the slowest EP rank, not the hottest
+        expert. All ops are fixed-shape writes into cached scratch, so
+        both paths are CUDA-graph-capture safe once warmed up.
+        """
+        if not self._laser_load_use_ep_rank:
+            return torch.div(
+                working_loads,
+                expected_load_per_expert,
+                out=normalized_loads,
+            )
+
+        device = working_loads.device
+        expert_ep_ranks = self._laser_get_expert_ep_ranks(device)
+        rank_loads = self._get_laser_scratch(
+            "_laser_rank_loads_cache",
+            (max(int(self.ep_size), 1),),
+            dtype=torch.float32,
+            device=device,
+        )
+        rank_loads.zero_()
+        rank_loads.scatter_add_(0, expert_ep_ranks, working_loads)
+        torch.gather(rank_loads, 0, expert_ep_ranks, out=normalized_loads)
+        experts_per_rank = self.global_num_experts / max(int(self.ep_size), 1)
+        normalized_loads.div_(expected_load_per_expert * experts_per_rank)
+        return normalized_loads
+
+    def _laser_get_expert_ep_ranks(self, device: torch.device) -> torch.Tensor:
+        expert_ep_ranks = self._laser_expert_ep_ranks_ref
+        if expert_ep_ranks is None or expert_ep_ranks.device != device:
+            expert_ep_ranks = self._laser_runtime_buffer(
+                "laser_expert_ep_ranks",
+                device,
+            )
+            self._laser_expert_ep_ranks_ref = expert_ep_ranks
+        return expert_ep_ranks
+
+    def _laser_assemble_cost_vector(self, device: torch.device) -> torch.Tensor:
+        """Integrated batch-preserving cost buckets for this step:
+
+            round((comm_base + load_ema_weight * ema_term) / cost_quantum)
+
+        ema_term is the frozen cross-step popularity EMA, aggregated to
+        EP-rank totals under load_granularity="ep_rank". Fixed-shape ops
+        on cached buffers only, so the assembly is CUDA-graph safe and
+        replays read the live EMA."""
+        num_experts = self.global_num_experts
+        comm_base = self._laser_comm_base_costs_ref
+        if comm_base is None or comm_base.device != device:
+            comm_base = self._laser_runtime_buffer(
+                "laser_comm_base_costs",
+                device,
+            )
+            self._laser_comm_base_costs_ref = comm_base
+        ema = self._laser_load_ema_ref
+        if ema is None or ema.device != device:
+            ema = self._laser_runtime_buffer("laser_load_ema", device)
+            self._laser_load_ema_ref = ema
+        # Device-resident lambda: multiplied as a tensor (not a baked
+        # Python float) so graph replays pick up tuner updates.
+        ema_weight = self._laser_ema_weight_buf_ref
+        if ema_weight is None or ema_weight.device != device:
+            ema_weight = self._laser_runtime_buffer(
+                "laser_ema_weight",
+                device,
+            )
+            self._laser_ema_weight_buf_ref = ema_weight
+
+        cost_vector = self._get_laser_scratch(
+            "_laser_cost_vector_cache",
+            (num_experts,),
+            dtype=torch.float32,
+            device=device,
+        )
+        if self._laser_load_use_ep_rank:
+            expert_ep_ranks = self._laser_get_expert_ep_ranks(device)
+            rank_ema = self._get_laser_scratch(
+                "_laser_ema_rank_cache",
+                (max(int(self.ep_size), 1),),
+                dtype=torch.float32,
+                device=device,
+            )
+            rank_ema.zero_()
+            rank_ema.scatter_add_(0, expert_ep_ranks, ema)
+            torch.gather(rank_ema, 0, expert_ep_ranks, out=cost_vector)
+            experts_per_rank = (
+                num_experts / max(int(self.ep_size), 1)
+            )
+            cost_vector.mul_(ema_weight)
+            cost_vector.mul_(1.0 / experts_per_rank)
+        else:
+            torch.mul(ema, ema_weight, out=cost_vector)
+        cost_vector.add_(comm_base)
+        cost_vector.div_(self._laser_cost_quantum).round_()
+        return cost_vector
+
+    def _laser_set_ema_weight(self, value: float) -> None:
+        """Runtime lambda update (used by the online tuner). Writes the
+        device buffer that assembled cost vectors — including ones inside
+        captured CUDA graphs — read at execution time. Must be called
+        outside graph capture/replay, e.g. between engine steps."""
+        value = float(value)
+        if value < 0.0:
+            raise ValueError(f"load_ema_weight must be >= 0, got {value}")
+        self._laser_ema_weight = value
+        buffer = getattr(self, "laser_ema_weight", None)
+        if buffer is not None:
+            buffer.fill_(value)
+
+    def _laser_update_load_ema(
+        self,
+        topk_ids: torch.Tensor,
+        num_rows: int,
+        topk: int,
+        device: torch.device,
+    ) -> None:
+        """Fold this call's finalized assignments into the cross-step
+        popularity EMA (relative popularity: 1.0 = perfectly balanced
+        expert). Runs after routing, so the EMA stays frozen while a
+        batch routes — the metric remains batch-preserving."""
+        ema = self._laser_load_ema_ref
+        if ema is None or ema.device != device:
+            ema = self._laser_runtime_buffer("laser_load_ema", device)
+            self._laser_load_ema_ref = ema
+        num_experts = self.global_num_experts
+        counts = self._get_laser_scratch(
+            "_laser_ema_counts_cache",
+            (num_experts,),
+            dtype=torch.float32,
+            device=device,
+        )
+        counts.zero_()
+        num_assignments = num_rows * topk
+        scratch_len = self._laser_scratch_rows(num_rows, device) * topk
+        flat_ids = self._get_laser_scratch(
+            "_laser_ema_flat_ids_cache",
+            (scratch_len,),
+            dtype=torch.int64,
+            device=device,
+        ).narrow(0, 0, num_assignments)
+        flat_ids.copy_(topk_ids.reshape(-1))
+        ones = self._get_laser_scratch(
+            "_laser_ema_ones_cache",
+            (scratch_len,),
+            dtype=torch.float32,
+            device=device,
+        ).narrow(0, 0, num_assignments)
+        ones.fill_(1.0)
+        counts.scatter_add_(0, flat_ids, ones)
+        decay = self._laser_ema_decay
+        alpha = (1.0 - decay) * num_experts / max(num_assignments, 1)
+        ema.mul_(decay).add_(counts, alpha=alpha)
 
     def _laser_topk_ids_dtype(self) -> torch.dtype:
         quant_method = getattr(self, "quant_method", None)
@@ -2998,6 +3475,12 @@ class LaserRoutingMixin:
             )
             self._laser_expert_locality_ranks_ref = expert_locality_ranks
 
+        if self._laser_ema_enabled:
+            # Integrated batch-preserving cost (comm + frozen load EMA),
+            # assembled once per call; every routing path below consumes
+            # it through the locality-costs pointer.
+            locality_costs = self._laser_assemble_cost_vector(device)
+
         if comm_cost_only:
             # COMM_ONLY CUDA/Triton specializations do not read loads or write
             # counts. Reuse an existing runtime buffer as a validated dummy
@@ -3029,7 +3512,16 @@ class LaserRoutingMixin:
             )
 
         expected_load_per_expert = (M * topk) / self.global_num_experts
-        if self._laser_comm_tiers is not None:
+        if self._laser_comm_cost_continuous:
+            # Continuous integrated system cost: the per-expert cost
+            # values are quantized buckets round(raw / cost_quantum) of
+            # the batch-preserving blend (comm + load-EMA), so with the
+            # fixed separation scale distinct buckets differ by >= the
+            # full [0, 1] score range and cost is exactly lexicographic:
+            # score never trades against system cost, it only breaks
+            # ties within a bucket.
+            locality_penalty_scale = LASER_COMM_TIER_SEPARATION
+        elif self._laser_comm_tiers is not None:
             # Hierarchical tiers: a small fixed separation keeps the
             # additive sort key exactly lexicographic (tier gap >= 1 vs
             # score range <= 1) while preserving full fp32 resolution of
@@ -3126,6 +3618,8 @@ class LaserRoutingMixin:
                     )
                     torch.sum(topk_weights, dim=-1, keepdim=True, out=row_sums)
                     topk_weights.div_(row_sums)
+                if self._laser_ema_enabled:
+                    self._laser_update_load_ema(topk_ids, M, topk, device)
                 return topk_weights, topk_ids
             except Exception as e:
                 if os.environ.get("VLLM_LASER_DISABLE_FALLBACK") == "1":
@@ -3314,18 +3808,19 @@ class LaserRoutingMixin:
                         s_out_weights = topk_weights[start_idx:end_idx]
                         s_out_ids = topk_ids[start_idx:end_idx]
 
-                    # Chunk 0 loads are all-zeros; dividing them is a no-op,
-                    # so the zeroed working_loads can be passed directly —
-                    # but only while the kernel is not also accumulating
-                    # counts into working_loads (loads must not alias counts).
+                    # Chunk 0 loads are all-zeros; normalizing them is a
+                    # no-op, so the zeroed working_loads can be passed
+                    # directly — but only while the kernel is not also
+                    # accumulating counts into working_loads (loads must
+                    # not alias counts).
                     working_loads_fraction = (
                         loads_for_kernel
                         if comm_cost_only
                         or (start_idx == 0 and not update_loads_in_cuda)
-                        else torch.div(
+                        else self._laser_normalized_loads_fraction(
                             working_loads,
+                            normalized_loads,
                             expected_load_per_expert,
-                            out=normalized_loads,
                         )
                     )
                     # Positional call into the raw op (see torch_bindings.cpp).
@@ -3446,10 +3941,10 @@ class LaserRoutingMixin:
                     working_loads_fraction = (
                         loads_for_kernel
                         if comm_cost_only
-                        else torch.div(
+                        else self._laser_normalized_loads_fraction(
                             working_loads,
+                            normalized_loads,
                             expected_load_per_expert,
-                            out=normalized_loads,
                         )
                     )
                     self.triton_kernel[grid](
@@ -3670,7 +4165,11 @@ class LaserRoutingMixin:
                     sort_keys = locality_term - chunk_probs
                 else:
                     working_loads_fraction = (
-                        working_loads / expected_load_per_expert
+                        self._laser_normalized_loads_fraction(
+                            working_loads,
+                            normalized_loads,
+                            expected_load_per_expert,
+                        )
                     )
                     current_loads_term = (
                         working_loads_fraction.unsqueeze(0)
@@ -3948,6 +4447,9 @@ class LaserRoutingMixin:
                 
                 self.laser_I_L.copy_(new_I_L)
                 self.laser_MV.copy_(new_MV)
+
+        if self._laser_ema_enabled:
+            self._laser_update_load_ema(topk_ids, M, topk, device)
 
         return topk_weights, topk_ids
 

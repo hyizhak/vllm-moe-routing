@@ -562,3 +562,487 @@ def test_t_fix_reference_flag_flows_to_plan() -> None:
         raise AssertionError("expected ValueError for bad t_fix_reference")
     except ValueError:
         pass
+
+
+# ---------------------------------------------------------------------------
+# EP-rank load granularity
+# ---------------------------------------------------------------------------
+
+
+def test_load_granularity_flag_flows_to_plan() -> None:
+    router = _DummyLaserRouter(
+        num_experts=4,
+        expert_map=torch.tensor([0, 1, -1, -1]),
+        enable_locality=False,
+        use_all2all_kernels=True,
+    )
+    # Default is ep_rank and ep_size is 2 here.
+    assert router._laser_load_use_ep_rank is True
+    # Expert -> owner EP rank map (linear placement, 2 experts per rank).
+    assert router.laser_expert_ep_ranks.tolist() == [0, 0, 1, 1]
+
+    router.laser_config.load_granularity = "expert"
+    router._refresh_laser_locality_state()
+    assert router._laser_load_use_ep_rank is False
+
+    router.laser_config.load_granularity = "bogus"
+    try:
+        router._refresh_laser_locality_state()
+        raise AssertionError("expected ValueError for bad load_granularity")
+    except ValueError:
+        pass
+
+
+def test_load_granularity_is_inert_without_ep() -> None:
+    router = _DummyLaserRouter(
+        num_experts=4,
+        expert_map=None,
+        enable_locality=False,
+        use_all2all_kernels=False,
+    )
+    assert router.laser_config.load_granularity == "ep_rank"
+    assert router._laser_load_use_ep_rank is False
+
+
+def test_ep_rank_load_balances_ranks_not_experts() -> None:
+    """With chunked loads, per-expert granularity happily stacks a rank:
+    after token 0 goes to expert 0 (rank 0), expert 1 (also rank 0) still
+    has zero load and wins token 1 on score. EP-rank granularity charges
+    expert 1 with rank 0's total and moves token 1 to rank 1's expert 2,
+    which trails expert 1 only slightly in score."""
+    logits = torch.tensor(
+        [
+            [2.0, 0.0, 0.0, -4.0],
+            [0.0, 1.0, 0.9, -4.0],
+        ]
+    )
+
+    def build(load_granularity: str) -> _DummyLaserRouter:
+        router = _DummyLaserRouter(
+            num_experts=4,
+            expert_map=torch.tensor([0, 1, -1, -1]),
+            enable_locality=False,
+            use_all2all_kernels=True,
+            load_scale_factor=1e6,
+        )
+        router.laser_config.load_granularity = load_granularity
+        router.laser_config.chunk_size = 1
+        router._refresh_laser_locality_state()
+        return router
+
+    _, expert_ids = _route(build("expert"), logits)
+    assert expert_ids[0].item() == 0
+    assert expert_ids[1].item() == 1
+
+    _, rank_ids = _route(build("ep_rank"), logits)
+    assert rank_ids[0].item() == 0
+    assert rank_ids[1].item() == 2
+
+
+# ---------------------------------------------------------------------------
+# Continuous comm costs (integrated batch-preserving utility)
+# ---------------------------------------------------------------------------
+
+
+def _make_continuous(
+    router: _DummyLaserRouter,
+    **config_overrides,
+) -> _DummyLaserRouter:
+    router.laser_config.comm_cost_continuous = True
+    for name, value in config_overrides.items():
+        setattr(router.laser_config, name, value)
+    router._laser_rank_node_ids_cache = [0, 0]
+    router._refresh_laser_locality_state()
+    return router
+
+
+def test_continuous_tiers_accept_fractional_gaps() -> None:
+    from vllm.model_executor.layers.fused_moe.config import (
+        normalize_comm_cost_tiers,
+    )
+
+    tiers = {"local": 0.0, "intra_node": 0.25, "inter_node": 1.0}
+    assert normalize_comm_cost_tiers(tiers, "test", continuous=True) == tiers
+    try:
+        normalize_comm_cost_tiers(tiers, "test")
+        raise AssertionError("expected ordinal gap rejection")
+    except ValueError:
+        pass
+    try:
+        normalize_comm_cost_tiers(
+            {"local": -0.5, "intra_node": 1.0}, "test", continuous=True
+        )
+        raise AssertionError("expected negative-tier rejection")
+    except ValueError:
+        pass
+
+
+def test_quantized_cost_dominates_and_score_breaks_bucket_ties() -> None:
+    """Continuous mode never trades score against system cost: the
+    integrated cost is quantized to buckets that dominate the sort key
+    lexicographically. With one local expert (bucket 0) and three remote
+    experts at cost 0.25 (bucket 4 at the default 1/16 quantum), top-2
+    must take the local expert first — even though remote expert 2 has
+    ~2.7x its gating score — and then pick among the equal-cost remotes
+    by score."""
+    router = _make_continuous(
+        _DummyLaserRouter(
+            num_experts=4,
+            expert_map=torch.tensor([0, -1, -1, -1]),
+            enable_locality=True,
+            use_all2all_kernels=True,
+        ),
+        comm_cost_tiers={"local": 0.0, "intra_node": 0.25},
+    )
+    torch.testing.assert_close(
+        router.laser_comm_base_costs,
+        torch.tensor([0.0, 0.25, 0.25, 0.25]),
+    )
+    # Static buckets: round(0.25 / 0.0625) = 4.
+    torch.testing.assert_close(
+        router.laser_locality_costs,
+        torch.tensor([0.0, 4.0, 4.0, 4.0]),
+    )
+
+    _, topk_ids = _route(
+        router, torch.tensor([[0.0, 0.0, 1.0, 0.5]]), topk=2
+    )
+    assert sorted(topk_ids.view(-1).tolist()) == [0, 2]
+
+
+def test_continuous_default_is_node_aware_without_profile() -> None:
+    """No profile, no tiers, continuous mode: node membership is detected
+    automatically, so a multi-node EP group gets default magnitudes
+    local 0 / intra 0.5 / inter 1.0; a single node keeps the exact
+    binary local/remote cost."""
+    multi_node = _DummyLaserRouter(
+        num_experts=8,
+        expert_map=torch.tensor([0, 1, -1, -1, -1, -1, -1, -1]),
+        enable_locality=True,
+        use_all2all_kernels=True,
+    )
+    multi_node.laser_config.comm_cost_continuous = True
+    multi_node.ep_size = 4
+    multi_node.ep_rank = 0
+    multi_node._laser_rank_node_ids_cache = [0, 0, 1, 1]
+    multi_node._refresh_laser_locality_state()
+    torch.testing.assert_close(
+        multi_node.laser_comm_base_costs,
+        torch.tensor([0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0]),
+    )
+    # Buckets at the default 1/16 quantum: intra 8, inter 16.
+    torch.testing.assert_close(
+        multi_node.laser_locality_costs,
+        torch.tensor([0.0, 0.0, 8.0, 8.0, 16.0, 16.0, 16.0, 16.0]),
+    )
+
+    single_node = _make_continuous(
+        _DummyLaserRouter(
+            num_experts=4,
+            expert_map=torch.tensor([0, 1, -1, -1]),
+            enable_locality=True,
+            use_all2all_kernels=True,
+        ),
+    )
+    torch.testing.assert_close(
+        single_node.laser_comm_base_costs,
+        torch.tensor([0.0, 0.0, 1.0, 1.0]),
+    )
+
+
+def test_load_ema_shifts_subsequent_batches() -> None:
+    """The frozen cross-step load EMA is batch-preserving: batch 1 routes
+    purely by score (EMA is zero) and both tokens hit expert 0; the EMA
+    update then charges rank 0, so batch 2 — with identical logits —
+    moves to the best-scoring expert on rank 1. No locality, single
+    chunk: only the EMA term differentiates the batches."""
+    router = _make_continuous(
+        _DummyLaserRouter(
+            num_experts=4,
+            expert_map=None,
+            enable_locality=False,
+            use_all2all_kernels=True,
+        ),
+        load_ema_weight=1.0,
+        load_decay=0.5,
+    )
+    assert router._laser_ema_enabled is True
+    logits = torch.tensor([[3.0, 0.0, 0.0, -2.0], [3.0, 0.0, 0.0, -2.0]])
+
+    _, first_ids = _route(router, logits)
+    assert first_ids.view(-1).tolist() == [0, 0]
+    # counts [2,0,0,0], alpha = (1-0.5)*E/(M*k) = 1.0
+    torch.testing.assert_close(
+        router.laser_load_ema,
+        torch.tensor([2.0, 0.0, 0.0, 0.0]),
+    )
+
+    _, second_ids = _route(router, logits)
+    # Rank-0 experts carry EMA congestion 1.0 -> bucket 16 (dominant);
+    # expert 2 beats expert 3 on score within the zero-cost bucket.
+    assert second_ids.view(-1).tolist() == [2, 2]
+    torch.testing.assert_close(
+        router.laser_load_ema,
+        torch.tensor([1.0, 0.0, 2.0, 0.0]),
+    )
+
+
+def test_pure_ema_load_mode_without_comm_term() -> None:
+    """comm_cost_only + explicit enable_locality: false + load_ema_weight
+    is the intended "EMA load only, no chunking" configuration:
+    continuous mode is implied by the weight (comm_cost_continuous left
+    unset), the comm term is dropped despite comm_cost_only, and load
+    balancing happens purely through the cross-step EMA."""
+    router = _DummyLaserRouter(
+        num_experts=4,
+        expert_map=torch.tensor([0, 1, -1, -1]),
+        enable_locality=False,
+        use_all2all_kernels=True,
+    )
+    router.laser_config.comm_cost_only = True
+    router.laser_config.load_ema_weight = 1.0
+    router.laser_config.load_decay = 0.5
+    router._refresh_laser_locality_state()
+
+    assert router._laser_comm_cost_continuous is True  # implied
+    assert router._laser_ema_enabled is True
+    assert not router.laser_locality_enabled
+    torch.testing.assert_close(
+        router.laser_comm_base_costs, torch.zeros(4)
+    )
+
+    logits = torch.tensor([[3.0, 0.0, 0.0, -2.0], [3.0, 0.0, 0.0, -2.0]])
+    _, first_ids = _route(router, logits)
+    assert first_ids.view(-1).tolist() == [0, 0]
+    _, second_ids = _route(router, logits)
+    assert second_ids.view(-1).tolist() == [2, 2]
+
+
+def test_load_ema_only_flag() -> None:
+    """load_ema_only is the one-flag spelling of pure EMA load balancing:
+    it implies single-launch routing (comm_cost_only), continuous mode,
+    no comm term, and a default weight of 1.0 — and rejects contradictory
+    comm settings."""
+    router = _DummyLaserRouter(
+        num_experts=4,
+        expert_map=torch.tensor([0, 1, -1, -1]),
+        enable_locality=None,  # unset: the flag decides everything
+        use_all2all_kernels=True,
+    )
+    router.laser_config.load_ema_only = True
+    router.laser_config.load_decay = 0.5
+    router._refresh_laser_locality_state()
+
+    assert router._laser_comm_cost_only is True  # no chunking
+    assert router._laser_comm_cost_continuous is True
+    assert router._laser_ema_enabled is True
+    assert router._laser_ema_weight == 1.0  # defaulted
+    assert router.laser_ema_weight.item() == 1.0
+    assert not router.laser_locality_enabled
+    torch.testing.assert_close(
+        router.laser_comm_base_costs, torch.zeros(4)
+    )
+
+    logits = torch.tensor([[3.0, 0.0, 0.0, -2.0], [3.0, 0.0, 0.0, -2.0]])
+    _, first_ids = _route(router, logits)
+    assert first_ids.view(-1).tolist() == [0, 0]
+    _, second_ids = _route(router, logits)
+    assert second_ids.view(-1).tolist() == [2, 2]
+
+    router.laser_config.enable_locality = True
+    try:
+        router._refresh_laser_locality_state()
+        raise AssertionError("expected enable_locality conflict rejection")
+    except ValueError:
+        pass
+
+
+def test_runtime_ema_weight_change_applies_without_refresh() -> None:
+    """_laser_set_ema_weight writes the device-side lambda buffer that
+    cost assembly reads per step (the online tuner's mechanism): routing
+    behavior must follow the buffer immediately, with no config rebuild
+    or locality refresh in between."""
+    router = _make_continuous(
+        _DummyLaserRouter(
+            num_experts=4,
+            expert_map=None,
+            enable_locality=False,
+            use_all2all_kernels=True,
+        ),
+        load_ema_weight=1.0,
+        load_decay=0.5,
+    )
+    logits = torch.tensor([[3.0, 0.0, 0.0, -2.0], [3.0, 0.0, 0.0, -2.0]])
+
+    _, first_ids = _route(router, logits)
+    assert first_ids.view(-1).tolist() == [0, 0]  # EMA still zero
+
+    # lambda -> 0: expert 0's accumulated EMA must stop mattering.
+    router._laser_set_ema_weight(0.0)
+    _, second_ids = _route(router, logits)
+    assert second_ids.view(-1).tolist() == [0, 0]
+
+    # lambda -> 4: the (now larger) EMA on rank 0 dominates again.
+    router._laser_set_ema_weight(4.0)
+    _, third_ids = _route(router, logits)
+    assert third_ids.view(-1).tolist() == [2, 2]
+
+
+def test_pair_matrix_replaces_tier_costs(tmp_path) -> None:
+    import json
+
+    from vllm.model_executor.layers.fused_moe.config import (
+        load_comm_cost_pair_matrix,
+    )
+
+    profile_path = tmp_path / "pairwise_profile.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "tiers": {"local": 0.0, "intra_node": 1.0},
+                "metadata": {
+                    "world_size": 2,
+                    "pairwise_us_per_mb": {
+                        "0->1": {"1": 50.0, "64": 40.0},
+                        "1->0": {"64": 40.0},
+                    },
+                    "measured_us_per_mb": {"intra_node": 40.0},
+                },
+            }
+        )
+    )
+    matrix = load_comm_cost_pair_matrix(str(profile_path))
+    # Round trip 80 us/MB both ways, normalized to 1.0; diagonal 0.
+    assert matrix == ((0.0, 1.0), (1.0, 0.0))
+
+    router = _make_continuous(
+        _DummyLaserRouter(
+            num_experts=4,
+            expert_map=torch.tensor([0, 1, -1, -1]),
+            enable_locality=True,
+            use_all2all_kernels=True,
+        ),
+        comm_cost_profile=str(profile_path),
+    )
+    torch.testing.assert_close(
+        router.laser_comm_base_costs,
+        torch.tensor([0.0, 0.0, 1.0, 1.0]),
+    )
+    torch.testing.assert_close(
+        router.laser_locality_costs,
+        torch.tensor([0.0, 0.0, 16.0, 16.0]),
+    )
+
+    incomplete_path = tmp_path / "incomplete_pairs.json"
+    incomplete_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "tiers": {"local": 0.0, "intra_node": 1.0},
+                "metadata": {
+                    "world_size": 2,
+                    "pairwise_us_per_mb": {"0->1": {"64": 40.0}},
+                },
+            }
+        )
+    )
+    try:
+        load_comm_cost_pair_matrix(str(incomplete_path))
+        raise AssertionError("expected missing-pair rejection")
+    except ValueError:
+        pass
+
+
+def test_pair_matrix_size_mismatch_falls_back_to_tiers(tmp_path) -> None:
+    """A matrix profiled at a different world size cannot be indexed by
+    the serving EP ranks; the fill must fall back to the measured tier
+    magnitudes (local 0, intra 10/40, inter 40/40)."""
+    import json
+
+    pairwise = {
+        f"{s}->{d}": {"64": 40.0}
+        for s in range(4)
+        for d in range(4)
+        if s != d
+    }
+    profile_path = tmp_path / "mismatched_world.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "tiers": {"local": 0.0, "intra_node": 1.0, "inter_node": 2.0},
+                "metadata": {
+                    "world_size": 4,
+                    "pairwise_us_per_mb": pairwise,
+                    "measured_us_per_mb": {
+                        "intra_node": 10.0,
+                        "inter_node": 40.0,
+                    },
+                },
+            }
+        )
+    )
+    router = _make_continuous(
+        _DummyLaserRouter(
+            num_experts=4,
+            expert_map=torch.tensor([0, 1, -1, -1]),
+            enable_locality=True,
+            use_all2all_kernels=True,
+        ),
+        comm_cost_profile=str(profile_path),
+    )
+    # ep_size is 2 but the matrix is 4x4 -> tier fallback: continuous
+    # tiers {local: 0, intra: 0.25, inter: 1.0} on a single node.
+    torch.testing.assert_close(
+        router.laser_comm_base_costs,
+        torch.tensor([0.0, 0.0, 0.25, 0.25]),
+    )
+
+
+def test_continuous_profile_derives_relative_costs(tmp_path) -> None:
+    import json
+
+    from vllm.model_executor.layers.fused_moe.config import (
+        load_comm_cost_profile,
+    )
+
+    profile_path = tmp_path / "continuous_profile.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "tiers": {"local": 0.0, "intra_node": 1.0, "inter_node": 2.0},
+                "metadata": {
+                    "measured_us_per_mb": {
+                        "local": 2.0,
+                        "intra_node": 10.0,
+                        "inter_node": 40.0,
+                    }
+                },
+            }
+        )
+    )
+    tiers = load_comm_cost_profile(str(profile_path), True)
+    assert tiers == {"local": 0.0, "intra_node": 0.25, "inter_node": 1.0}
+    # Ordinal loading of the same profile still returns the ordinal tiers.
+    assert load_comm_cost_profile(str(profile_path)) == {
+        "local": 0.0,
+        "intra_node": 1.0,
+        "inter_node": 2.0,
+    }
+
+    bare_path = tmp_path / "no_metadata.json"
+    bare_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "tiers": {"local": 0.0, "intra_node": 1.0},
+            }
+        )
+    )
+    try:
+        load_comm_cost_profile(str(bare_path), True)
+        raise AssertionError("expected missing-metadata rejection")
+    except ValueError:
+        pass

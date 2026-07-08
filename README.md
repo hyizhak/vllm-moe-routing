@@ -129,8 +129,57 @@ LASER is enabled via `additional_config.laser_configs`. You can set stage-specif
 | `m_choices` (`d`) | Number of candidates subsampled before selecting final Top‑K by load. |
 | `chunk_size` | Tokens per routing chunk (affects how quickly load is updated within a batch). |
 | `mode` | `top` (default) or `random` for candidate selection. |
-| `enable_locality` | Opt-in locality-aware LASER scoring. Only active for DP+EP all-to-all MoE kernels; TP-only EP keeps standard rank-consistent routing. |
+| `load_granularity` | `ep_rank` (default) charges each expert its owner EP rank's total load (the step-time straggler is the slowest rank); `expert` is the legacy per-expert count. Behaves as `expert` when EP is off. |
+| `comm_cost_only` | Drop the dynamic within-batch load term and route each batch in a single kernel launch — no chunking, CUDA-graph-friendly. This is the switch for all batch-preserving-only routing (comm and/or EMA terms). |
+| `load_ema_only` | **Pure EMA load balancing in one flag**: no comm term, no chunking, load balanced only via the cross-step EMA. Implies `comm_cost_only` + continuous mode; `load_ema_weight` defaults to 1.0. Rejects `enable_locality: true` and comm tiers/profile. |
+| `enable_locality` | Comm-locality penalty for DP+EP all-to-all kernels. Unset = auto (on when `comm_cost_only` is set); an explicit `false` always wins, which combined with `comm_cost_only` + `load_ema_weight` gives pure EMA load balancing with no comm term. |
 | `locality_bias` | Remote-expert penalty scale when locality is enabled. `1.0` treats a remote expert as roughly one routed token of load pressure. |
+| `comm_cost_continuous` | Rank candidates by an integrated system cost built from batch-preserving metrics (`comm + load_ema_weight × load-EMA`), quantized to `cost_quantum` buckets that dominate the sort key lexicographically. The gating score never trades against system cost — it only breaks ties within a bucket. Profile-derived comm costs use the measured pairwise p2p matrix (this rank's row of the normalized round-trip costs), falling back to measured tier magnitudes. |
+| `comm_cost_profile` | Path to a comm-cost profile JSON produced by the **manual** profiling step below. Not required: without it, costs come from `comm_cost_tiers` or the binary local/remote default. |
+| `comm_cost_tiers` | Inline cost tiers, e.g. `{"local": 0, "intra_node": 1, "inter_node": 2}`. Takes precedence over `comm_cost_profile`. |
+| `load_ema_weight` | Weight of the cross-step load-EMA congestion term inside the integrated cost, in units of the normalized comm cost (0 disables it). The EMA decays with `load_decay`, is updated once per routing call from finalized assignments, and stays frozen while a batch routes. |
+| `cost_quantum` | Bucket width for quantizing the integrated cost (default 1/16). Cost differences below it are resolved by score; above it, cost always wins. |
+
+### Comm-cost profiling (manual step — NOT automatic)
+
+**The server never profiles the hardware itself.** Communication costs are measured by a
+standalone script that you run **once per hardware topology, before serving**; the server only
+reads the resulting JSON at startup when `comm_cost_profile` is set:
+
+```bash
+# 1) Profile (run once per cluster/GPU layout; same layout you will serve on)
+torchrun --standalone --nproc-per-node=<EP_SIZE> \
+    experiments/kernel_optimization/profile_comm_cost.py --output comm_cost_profile.json
+
+# 2) Serve, pointing LASER at the profile
+vllm serve <model> ... --additional-config '{
+  "laser_configs": {
+    "comm_cost_continuous": true,
+    "comm_cost_profile": "/abs/path/comm_cost_profile.json",
+    ...
+  }
+}'
+```
+
+If `comm_cost_profile` is not set (or the profile is unusable), the server still starts normally:
+continuous mode falls back to inline `comm_cost_tiers`, then to automatically detected node
+topology. Node *membership* (which EP ranks share a physical node) is always detected at startup
+without configuration — only the cost *magnitudes* require profiling. So the no-profile,
+no-tiers continuous default is: `local 0 / intra_node 0.5 / inter_node 1.0` when EP spans
+multiple nodes, and binary `local 0 / remote 1` on a single node (where binary is exact). No
+profiling happens implicitly at any point.
+
+Caveats when using a profile:
+
+- **Rank correspondence.** The pairwise matrix is indexed by the *profiling run's* ranks. It is
+  only valid if the serving EP ranks map to the same GPUs in the same order (same hosts, same
+  `CUDA_VISIBLE_DEVICES` ordering, same world size). A world-size mismatch is detected and falls
+  back to tier magnitudes with a warning; a same-size run with a *different GPU ordering* cannot
+  be detected — re-profile after any topology change.
+- **Shared filesystem.** The profile path must be readable on **every** EP rank; a rank that
+  fails to read it can hang the others during startup collectives.
+- **Reproducibility.** Pin one profile per experiment series — re-profiling yields slightly
+  different measurements run to run.
 
 **Example (Mixtral + GSM8K)**  
 This is the exact structure used in `lm-eval/configs/mixtral-gsm8k/mixtral_laser-6-3_eval_config.yaml`:
@@ -149,6 +198,82 @@ additional_config:
       t_fix: 0.2
     max_candidates: 6
     m_choices: 3
+```
+
+### Online tuner (experimental)
+
+An optional bandit tuner adjusts `load_ema_weight` **between engine steps, under CUDA graph
+mode**: the lambda lives in a device-side buffer that captured graphs read at replay, so arm
+switches take effect on the next step with no re-capture. Enable it by adding a `laser_tuner`
+block next to `laser_configs` inside `additional_config`:
+
+```json
+{
+  "laser_configs": { "comm_cost_continuous": true, "...": "..." },
+  "laser_tuner": {
+    "arms": [0.0, 0.5, 1.0, 2.0, 4.0],
+    "interval_steps": 64,
+    "warmup_steps": 128,
+    "log_file": "experiments/balancing_log/laser_tuner.jsonl"
+  }
+}
+```
+
+How it works: every engine step, the model runner hook times the step (host clock) and records
+the negated per-token time as reward, bucketed into decode/prefill contexts
+(`decode_token_threshold`, default 256) with idle-gap outliers dropped (`outlier_factor`). Each
+`interval_steps` epoch, the tuner picks the next arm — round-robin over all arms first
+(`round_robin_rounds`, default 2 passes), then discounted Gaussian Thompson sampling
+(`discount`, default 0.98) — and writes it into every LASER layer's lambda buffer.
+
+Scope and safety:
+
+- Requires `comm_cost_continuous`; the arms only reorder candidates **within** the stage-1
+  accuracy-preserving pool (score is never traded), so no online accuracy signal is needed.
+- Under **TP > 1**, epoch decisions are broadcast from the first TP rank (`sync_tp`, default
+  true) so replicated routing stays rank-consistent.
+- Under **allgather_reducescatter DP+EP** the tuner deactivates itself: those ranks must route
+  the union batch identically and DP ranks cannot be kept in lockstep. DeepEP-style paths route
+  rank-locally pre-dispatch, where per-rank lambda is safe.
+- During `warmup_steps` the config's own `load_ema_weight` runs untouched and no rewards are
+  recorded.
+
+**Example (continuous integrated system cost, DP+EP with DeepEP)**  
+All routing knobs added for the batch-preserving integrated cost, with their defaults spelled
+out. Requires the manual profiling step above for `comm_cost_profile`; drop that key to use
+`comm_cost_tiers` or the binary local/remote fallback instead.
+
+```yaml
+additional_config:
+  laser_configs:
+    epsilon_high: 0.6
+    t_fix: 0.1
+    max_candidates: 6
+    m_choices: 3
+    # System-aware stage
+    comm_cost_only: true                # skip the dynamic within-batch load term
+    enable_locality: true
+    comm_cost_continuous: true          # integrated cost: comm + load_ema_weight x load-EMA,
+                                        # quantized buckets dominate; score only breaks ties
+    comm_cost_profile: /abs/path/comm_cost_profile.json  # pairwise p2p matrix (manual step)
+    load_ema_weight: 1.0                # cross-step load-EMA term; 0.0 disables (default 0.0)
+    load_decay: 0.9                     # EMA decay (default)
+    cost_quantum: 0.0625                # bucket width for cost quantization (default 1/16)
+    load_granularity: ep_rank           # load measured per EP rank (default; "expert" = legacy)
+```
+
+**Example (pure EMA load balancing — one flag, no comm term, no chunking)**
+
+```yaml
+additional_config:
+  laser_configs:
+    epsilon_high: 0.6
+    t_fix: 0.1
+    max_candidates: 6
+    m_choices: 3
+    load_ema_only: true   # balances load purely via the cross-step EMA in a
+                          # single launch per batch; load_ema_weight defaults
+                          # to 1.0, tune load_decay (default 0.9) for memory
 ```
 
 **Python API example**
