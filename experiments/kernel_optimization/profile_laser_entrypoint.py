@@ -200,7 +200,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-candidates", type=int, default=12)
     parser.add_argument("--m-choices", type=int, default=12)
     parser.add_argument("--epsilon-high", type=float, default=1.0)
-    parser.add_argument("--t-fix", type=float, default=0.4)
+    parser.add_argument("--t-fix", type=float, default=0.3)
     parser.add_argument("--load-scale-factor", type=float, default=0.0)
     parser.add_argument("--locality-bias", type=float, default=1.0)
     parser.add_argument("--chunk-size", type=int, default=0)

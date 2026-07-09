@@ -1073,10 +1073,10 @@ class LaserConfig:
             ep_size > 1.
     """
     epsilon_high: float = 0.7
-    t_fix: float = 0.
+    t_fix: float = 0.3
     max_candidates: int = 4
     m_choices: int = 3
-    chunk_size: int = 32
+    chunk_size: int = 128
     load_decay: float = 0.9
     mode: LaserMode = LaserMode.TOP
     log_metrics: bool = False

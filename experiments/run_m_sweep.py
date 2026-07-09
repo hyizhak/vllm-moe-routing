@@ -15,7 +15,9 @@ from typing import Any
 import yaml
 
 from utils.laser_common import (
+    LASER_MODE_CONFIG,
     MODEL_ROUTING_CONFIGS,
+    build_laser_tuner_config,
     build_server_laser_config,
     resolve_benchmark_dataset,
     sanitize_tag,
@@ -59,6 +61,16 @@ CUDAGRAPH_MODE_CHOICES = (
     "full_decode_only",
     "full_and_piecewise",
 )
+
+# LASER routing modes selectable via --mode. "comm"/"comm-only"/"load" are the
+# original assignment modes; the post-balance/tuner modes layer the
+# post-balancing stage (LaserConfig.post_balance/post_balance_only) or the
+# online tuner on top of the comm-only single-launch fast path.
+MODE_CHOICES = ("load", "comm", "comm-only", "post-balance", "post-balance-only", "tuner")
+
+# Modes that require the comm-only single-launch CUDA fast path (and real EP)
+# for post-balancing to take effect.
+POST_BALANCE_MODES = frozenset({"post-balance", "post-balance-only", "tuner"})
 
 # Total expert counts (not the LASER-shortlisted max_candidates) for models
 # covered by the all-expert local-routing oracle, i.e.
@@ -128,7 +140,7 @@ def apply_oracle_overrides(args: argparse.Namespace) -> None:
         for flag, is_overridden in (
             ("--mode", args.mode != "comm-only"),
             ("--epsilon-high", args.epsilon_high != 1.0),
-            ("--t-fix", args.t_fix != 0.4),
+            ("--t-fix", args.t_fix != 0.3),
             ("--locality-bias", args.locality_bias != 5.0),
             ("--max-candidates", args.max_candidates is not None),
             ("--m-values", args.m_values is not None),
@@ -197,8 +209,15 @@ def resolve_model(args: argparse.Namespace) -> tuple[str, str, int, list[int], s
     return model_path, served_model_name, max_candidates, m_values, model_tag
 
 
-def resolve_dataset(args: argparse.Namespace) -> list[str]:
-    return resolve_benchmark_dataset(args.dataset, args.dataset_path)
+def resolve_dataset(args: argparse.Namespace) -> list:
+    entry = resolve_benchmark_dataset(args.dataset, args.dataset_path)
+    if entry and entry[0] == "imbalanced-random":
+        # run_sweep.py reads an optional 3rd field as the imbalance fraction:
+        # the share of tokens routed to a fixed hot expert set (drives MoE
+        # expert-load skew). Default 0.95 when not overridden via --imbalance.
+        imbalance = args.imbalance if args.imbalance is not None else 0.95
+        entry = [entry[0], entry[1] if len(entry) > 1 else "", imbalance]
+    return entry
 
 
 def parallelism_label(args: argparse.Namespace) -> str:
@@ -238,12 +257,55 @@ def serve_extra_has_cudagraph_mode(args: argparse.Namespace) -> bool:
     return any(arg.startswith("-O.cudagraph_mode") for arg in extra_args)
 
 
+def summary_mode(mode: str) -> str:
+    """Map a --mode value to its LASER_MODE_CONFIG key (used by the win
+    summary and plots). Only "load" is renamed; every other mode is its own
+    key."""
+    return "laser" if mode == "load" else mode
+
+
 def variant_tag(args: argparse.Namespace, max_candidates: int, m_choices: int) -> str:
-    if args.mode == "comm-only":
-        return f"laser-comm-only-{max_candidates}-{m_choices}"
-    if args.mode == "comm":
-        return f"laser-comm-{max_candidates}-{m_choices}"
-    return f"laser-{max_candidates}-{m_choices}"
+    folder_prefix = LASER_MODE_CONFIG[summary_mode(args.mode)]["folder_prefix"]
+    return f"{folder_prefix}-{max_candidates}-{m_choices}"
+
+
+def base_assignment_mode(mode: str) -> str:
+    """Assignment mode handed to build_server_laser_config. Post-balancing and
+    the online tuner run on the comm-only single-launch fast path, so those
+    modes assemble a comm-only base (post_balance_only builds its own plain
+    top-k assignment and ignores this)."""
+    if mode in ("post-balance", "post-balance-only", "tuner"):
+        return "comm-only"
+    return mode
+
+
+def build_tuner_config(args: argparse.Namespace) -> dict[str, Any]:
+    """additional_config["laser_tuner"] block for --mode tuner. By default the
+    tuner picks between the two post-balancing strategies (post-balance off vs.
+    on at the capacity factor) on the comm-only base; --tuner-arms-json fully
+    overrides the arm set."""
+    strategy_arms = None
+    if args.tuner_arms_json:
+        strategy_arms = json.loads(args.tuner_arms_json)
+        if not isinstance(strategy_arms, list) or not strategy_arms:
+            raise ValueError(
+                "--tuner-arms-json must be a non-empty JSON list of arm dicts"
+            )
+    factor = (
+        args.tuner_post_balance_factor
+        if args.tuner_post_balance_factor is not None
+        else args.post_balance_capacity_factor
+    )
+    return build_laser_tuner_config(
+        post_balance_factor=factor,
+        interval_steps=args.tuner_interval_steps,
+        warmup_steps=args.tuner_warmup_steps,
+        strategy_arms=strategy_arms,
+    )
+
+
+def topk_m_choices(args: argparse.Namespace, m_values: list[int]) -> int:
+    return args.topk_m_value if args.topk_m_value is not None else m_values[0]
 
 
 def make_run_sweep_config(
@@ -282,6 +344,7 @@ def build_server_cmd(
     model_path: str,
     served_model_name: str,
     laser_config: dict[str, Any] | None,
+    tuner_config: dict[str, Any] | None = None,
 ) -> list[str]:
     cmd = [
         "vllm",
@@ -293,8 +356,10 @@ def build_server_cmd(
         str(args.data_parallel_size),
     ]
     if laser_config is not None:
-        additional_config = json.dumps({"laser_configs": laser_config})
-        cmd += ["--additional-config", additional_config]
+        additional: dict[str, Any] = {"laser_configs": laser_config}
+        if tuner_config is not None:
+            additional["laser_tuner"] = tuner_config
+        cmd += ["--additional-config", json.dumps(additional)]
 
     if args.host:
         cmd += ["--host", args.host]
@@ -359,8 +424,11 @@ def start_server(
     served_model_name: str,
     laser_config: dict[str, Any] | None,
     log_path: Path,
+    tuner_config: dict[str, Any] | None = None,
 ) -> tuple[subprocess.Popen, Any]:
-    cmd = build_server_cmd(args, model_path, served_model_name, laser_config)
+    cmd = build_server_cmd(
+        args, model_path, served_model_name, laser_config, tuner_config
+    )
     log_f = log_path.open("w", encoding="utf-8")
     print(f"Starting server: {shlex.join(cmd)}")
     print(f"Server log: {log_path}")
@@ -416,11 +484,14 @@ def run_win_summary(
     max_candidates: int,
     m_values: list[int],
 ) -> None:
-    if not args.include_vanilla:
-        print("Skipping LASER win summary because --include-vanilla is disabled.")
+    if not args.include_vanilla and not args.include_topk:
+        print(
+            "Skipping LASER win summary because neither --include-vanilla "
+            "nor --include-topk is enabled."
+        )
         return
 
-    summary_mode = "laser" if args.mode == "load" else args.mode
+    baseline_kind = "topk" if args.include_topk else "vanilla"
     cmd = [
         sys.executable,
         SUMMARY_SCRIPT.name,
@@ -432,8 +503,10 @@ def run_win_summary(
         str(args.result_root),
         "--parallelism-label",
         parallelism_label(args),
+        "--baseline-kind",
+        baseline_kind,
         "--mode",
-        summary_mode,
+        summary_mode(args.mode),
         "--max-candidates",
         str(max_candidates),
         "--m-values",
@@ -450,8 +523,9 @@ def run_win_summary(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Start vLLM for a vanilla baseline and each LASER m_choices value, "
-            "then run experiments/run_sweep.py against the requested model and dataset."
+            "Start vLLM for optional vanilla/TOPK baselines and each LASER "
+            "m_choices value, then run experiments/run_sweep.py against the "
+            "requested model and dataset."
         )
     )
     parser.add_argument("--model", required=True, help="Model alias or HF model id.")
@@ -474,21 +548,38 @@ def parse_args() -> argparse.Namespace:
         "--dataset",
         required=True,
         help=(
-            "Dataset alias/name. Known aliases: gsm8k, humaneval, random. "
-            "HF ids like openai/gsm8k are treated as --dataset hf."
+            "Dataset alias/name. Known aliases: gsm8k, humaneval, random, "
+            "imbalanced-random. HF ids like openai/gsm8k are treated as "
+            "--dataset hf."
         ),
     )
     parser.add_argument("--dataset-path", default=None)
+    parser.add_argument(
+        "--imbalance",
+        type=float,
+        default=None,
+        help=(
+            "Imbalance fraction in [0, 1] for --dataset imbalanced-random: "
+            "share of tokens routed to a fixed hot expert set. Ignored for "
+            "other datasets. Default: 0.95."
+        ),
+    )
     parser.add_argument("--m-values", nargs="+", default=None)
     parser.add_argument("--max-candidates", type=int, default=None)
     parser.add_argument(
         "--mode",
-        choices=["load", "comm", "comm-only"],
+        choices=list(MODE_CHOICES),
         default="comm-only",
-        help="LASER routing mode for additional_config. Default matches comm-only runs.",
+        help=(
+            "LASER routing mode for additional_config. load/comm/comm-only are "
+            "the assignment modes; post-balance adds the hard EP-rank rebalance "
+            "on the comm-only fast path; post-balance-only is plain top-k then "
+            "rebalance; tuner runs the online tuner over post-balance on/off on "
+            "a comm-only base. Default matches comm-only runs."
+        ),
     )
     parser.add_argument("--epsilon-high", type=float, default=1.0)
-    parser.add_argument("--t-fix", type=float, default=0.4)
+    parser.add_argument("--t-fix", type=float, default=0.3)
     parser.add_argument("--locality-bias", type=float, default=5.0)
     parser.add_argument(
         "--laser-chunk-size",
@@ -497,6 +588,52 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Optional LASER chunk_size override for serving additional_config. "
             "Defaults to the router/model default when omitted."
+        ),
+    )
+    parser.add_argument(
+        "--post-balance-capacity-factor",
+        type=float,
+        default=1.1,
+        help=(
+            "Capacity multiple of mean per-rank load above which a rank sheds "
+            "excess tokens. Used by --mode post-balance/post-balance-only and "
+            "as the default post-balance-on capacity for --mode tuner. "
+            "Must be >= 1.0."
+        ),
+    )
+    parser.add_argument(
+        "--tuner-post-balance-factor",
+        type=float,
+        default=None,
+        help=(
+            "Capacity factor for the tuner's post-balance-ON arm (--mode "
+            "tuner). Defaults to --post-balance-capacity-factor. Must be >= 1.0."
+        ),
+    )
+    parser.add_argument(
+        "--tuner-interval-steps",
+        type=int,
+        default=64,
+        help="Engine steps the online tuner holds each arm fixed (--mode tuner).",
+    )
+    parser.add_argument(
+        "--tuner-warmup-steps",
+        type=int,
+        default=128,
+        help=(
+            "Engine steps before the online tuner starts recording rewards "
+            "(--mode tuner)."
+        ),
+    )
+    parser.add_argument(
+        "--tuner-arms-json",
+        type=str,
+        default=None,
+        help=(
+            "Optional JSON list of strategy arms overriding the default "
+            "post-balance off/on pair for --mode tuner, e.g. "
+            '\'[{"ema_lambda": 0.0}, {"ema_lambda": 0.0, '
+            '"post_balance_factor": 1.25}]\'.'
         ),
     )
     parser.add_argument(
@@ -520,10 +657,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--all2all-backend",
         choices=ALL2ALL_BACKEND_CHOICES,
-        default="deepep_low_latency",
+        default="deepep_high_throughput",
         help=(
             "MoE all-to-all backend passed to vLLM serve when expert "
-            "parallelism is enabled. Defaults to deepep_low_latency for "
+            "parallelism is enabled. Defaults to deepep_high_throughput for "
             "LASER sweeps."
         ),
     )
@@ -565,6 +702,17 @@ def parse_args() -> argparse.Namespace:
         help="Tokenizer used by run_sweep/benchmark_serving. Defaults to the served model path.",
     )
     parser.add_argument("--startup-timeout", type=int, default=900)
+    parser.add_argument(
+        "--server-launch-retries",
+        type=int,
+        default=1,
+        help=(
+            "Relaunch the vLLM server this many times if it exits before "
+            "becoming healthy. DP+EP deepep_low_latency startups can crash "
+            "on a cold torch-compile cache (DeepEP LL kernel race during "
+            "cudagraph capture warmups); the retry runs with a warm cache."
+        ),
+    )
     parser.add_argument("--sleep-after-stop", type=int, default=15)
     parser.add_argument(
         "--config-template",
@@ -597,15 +745,41 @@ def parse_args() -> argparse.Namespace:
         "--request-duration",
         type=float,
         default=None,
-        help="Measured duration in seconds for each finite-QPS run. Defaults to the template or 120.",
+        help="Measured duration in seconds for each finite-QPS run. Defaults to the template or 60.",
     )
     parser.add_argument(
         "--include-vanilla",
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            "Also run a vanilla/top-k baseline with no LASER additional_config. "
+            "Also run a vanilla baseline with no LASER additional_config. "
             "Enabled by default."
+        ),
+    )
+    parser.add_argument(
+        "--include-topk",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Also run one TOPK baseline through the LASER config path with "
+            "--topk-epsilon-high, while preserving the current mode, t_fix, "
+            "locality, max_candidates, chunk_size, and all serving settings. "
+            "Disabled by default."
+        ),
+    )
+    parser.add_argument(
+        "--topk-epsilon-high",
+        type=float,
+        default=0.0,
+        help="epsilon_high used for --include-topk. Defaults to 0.0.",
+    )
+    parser.add_argument(
+        "--topk-m-value",
+        type=int,
+        default=None,
+        help=(
+            "m_choices used for the single --include-topk run. Defaults to "
+            "the first selected/default m value."
         ),
     )
     parser.add_argument(
@@ -654,10 +828,30 @@ def main() -> None:
         raise ValueError("--repeats must be at least 1")
     if args.laser_chunk_size is not None and args.laser_chunk_size <= 0:
         raise ValueError("--laser-chunk-size must be positive")
+    if args.topk_m_value is not None and args.topk_m_value <= 0:
+        raise ValueError("--topk-m-value must be positive")
     if args.warmup_prompts is not None and args.warmup_prompts < 0:
         raise ValueError("--warmup-prompts must be non-negative")
     if args.request_duration is not None and args.request_duration <= 0:
         args.request_duration = None
+    if args.post_balance_capacity_factor < 1.0:
+        raise ValueError("--post-balance-capacity-factor must be >= 1.0")
+    if (
+        args.tuner_post_balance_factor is not None
+        and args.tuner_post_balance_factor < 1.0
+    ):
+        raise ValueError("--tuner-post-balance-factor must be >= 1.0")
+    if args.tuner_interval_steps < 1:
+        raise ValueError("--tuner-interval-steps must be >= 1")
+    if args.tuner_warmup_steps < 0:
+        raise ValueError("--tuner-warmup-steps must be >= 0")
+    if args.mode in POST_BALANCE_MODES and not args.enable_expert_parallel:
+        print(
+            f"[warning] --mode {args.mode} needs expert parallelism "
+            "(ep_size > 1) for post-balancing to take effect; it is a no-op "
+            "without --enable-expert-parallel.",
+            flush=True,
+        )
     if args.base_url is None:
         args.base_url = f"http://localhost:{args.port}"
 
@@ -678,6 +872,7 @@ def main() -> None:
             result_dir: Path,
             cfg_stem: str,
             laser_config: dict[str, Any] | None,
+            tuner_config: dict[str, Any] | None = None,
         ) -> None:
             result_dir.mkdir(parents=True, exist_ok=True)
 
@@ -705,6 +900,7 @@ def main() -> None:
                             model_path,
                             served_model_name,
                             laser_config,
+                            tuner_config,
                         )
                     )
                 )
@@ -712,21 +908,47 @@ def main() -> None:
                 if laser_config is None:
                     print("additional_config: <none>")
                 else:
-                    print(json.dumps({"laser_configs": laser_config}, indent=2))
+                    additional: dict[str, Any] = {"laser_configs": laser_config}
+                    if tuner_config is not None:
+                        additional["laser_tuner"] = tuner_config
+                    print(json.dumps(additional, indent=2))
                 if args.repeats > 1:
                     for repeat_idx in range(1, args.repeats + 1):
                         print(f"repeat_result_dir: {result_dir / f'repeat-{repeat_idx}'}")
                 return
 
-            proc, log_f = start_server(
-                args,
-                model_path,
-                served_model_name,
-                laser_config,
-                server_log,
-            )
+            for launch_attempt in range(args.server_launch_retries + 1):
+                proc, log_f = start_server(
+                    args,
+                    model_path,
+                    served_model_name,
+                    laser_config,
+                    server_log,
+                    tuner_config,
+                )
+                try:
+                    wait_for_server(
+                        args.base_url, proc, args.startup_timeout, server_log
+                    )
+                    break
+                except (RuntimeError, TimeoutError) as exc:
+                    stop_server(proc, log_f)
+                    if (
+                        isinstance(exc, TimeoutError)
+                        or launch_attempt >= args.server_launch_retries
+                    ):
+                        raise
+                    crash_log = server_log.with_suffix(
+                        f".crash-{launch_attempt + 1}{server_log.suffix}"
+                    )
+                    server_log.rename(crash_log)
+                    print(
+                        f"[{setting_label}] server exited before healthy "
+                        f"(crash log: {crash_log}); retrying launch "
+                        f"{launch_attempt + 2}/{args.server_launch_retries + 1}"
+                    )
+                    time.sleep(args.sleep_after_stop)
             try:
-                wait_for_server(args.base_url, proc, args.startup_timeout, server_log)
                 for repeat_idx in range(1, args.repeats + 1):
                     repeat_result_dir = (
                         result_dir
@@ -753,6 +975,31 @@ def main() -> None:
                 laser_config=None,
             )
 
+        if args.include_topk:
+            m_choices = topk_m_choices(args, m_values)
+            topk_result_dir = result_root / (
+                f"{model_tag}-topk-{parallelism_label(args)}-results"
+            )
+            # The top-k baseline is a plain-top-k reference (epsilon_high ~ 0)
+            # on the same assignment path, without post-balancing or the tuner.
+            topk_config = build_server_laser_config(
+                max_candidates=max_candidates,
+                m_choices=m_choices,
+                epsilon_high=args.topk_epsilon_high,
+                t_fix=args.t_fix,
+                mode=base_assignment_mode(args.mode),
+                locality_bias=args.locality_bias,
+                chunk_size=args.laser_chunk_size,
+            )
+            run_setting(
+                setting_label="topk",
+                result_dir=topk_result_dir,
+                cfg_stem="combos_topk",
+                laser_config=topk_config,
+            )
+
+        tuner_config = build_tuner_config(args) if args.mode == "tuner" else None
+
         for m_choices in m_values:
             run_tag = variant_tag(args, max_candidates, m_choices)
             result_dir = result_root / (
@@ -763,15 +1010,23 @@ def main() -> None:
                 m_choices=m_choices,
                 epsilon_high=args.epsilon_high,
                 t_fix=args.t_fix,
-                mode=args.mode,
+                mode=base_assignment_mode(args.mode),
                 locality_bias=args.locality_bias,
                 chunk_size=args.laser_chunk_size,
+                post_balance=(args.mode == "post-balance"),
+                post_balance_only=(args.mode == "post-balance-only"),
+                post_balance_capacity_factor=(
+                    args.post_balance_capacity_factor
+                    if args.mode in ("post-balance", "post-balance-only")
+                    else None
+                ),
             )
             run_setting(
                 setting_label=f"m={m_choices}",
                 result_dir=result_dir,
                 cfg_stem=f"combos_m{m_choices}",
                 laser_config=laser_config,
+                tuner_config=tuner_config,
             )
 
         if args.summarize_wins and not args.dry_run:

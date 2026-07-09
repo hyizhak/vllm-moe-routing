@@ -499,16 +499,27 @@ class LaserTuner:
         active_total = sum(active.values())
         if active_total <= 0.0:
             return self._applied_arm if self._applied_arm is not None else 0
-        # Optimistic but FINITE reward for an arm never observed in an
-        # active context: the best mean seen anywhere, or 0.0 (the
-        # unreachable zero-latency bound) if nothing is seen yet. Weighted
-        # by the context's share below, so an unseen arm is explored when
-        # the context matters — not force-selected by a marginal one, and
-        # not turned into an inf that dominates every other arm.
-        optimistic = max(
-            (p.mean for p in self._posteriors.values() if p.seen),
-            default=0.0,
-        )
+        # Optimistic but FINITE reward for an arm never observed in a given
+        # context: the best mean seen IN THAT CONTEXT, or 0.0 (the
+        # unreachable zero-latency bound) if that context has no samples yet.
+        # Per-context because decode and prefill per-token rewards live on
+        # very different scales — a single global max would let an unseen
+        # decode arm inherit prefill's much-less-negative optimum (or vice
+        # versa) and be explored out of turn. Weighted by the context's share
+        # below, so an unseen arm is explored when the context matters — not
+        # force-selected by a marginal one, and not turned into an inf that
+        # dominates every other arm.
+        optimistic = {
+            ctx: max(
+                (
+                    p.mean
+                    for (c, _), p in self._posteriors.items()
+                    if c == ctx and p.seen
+                ),
+                default=0.0,
+            )
+            for ctx in active
+        }
         best_idx = 0
         best_score = -float("inf")
         for arm_idx in range(self._num_arms):
@@ -516,7 +527,7 @@ class LaserTuner:
             for ctx, weight in active.items():
                 draw = self._posterior(ctx, arm_idx).sample(self._rng)
                 if math.isinf(draw):
-                    draw = optimistic
+                    draw = optimistic[ctx]
                 score += (weight / active_total) * draw
             if score > best_score:
                 best_score = score

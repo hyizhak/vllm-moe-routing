@@ -84,9 +84,9 @@ MODEL_ROUTING_CONFIGS = {
     "mixtral": {
         "model_path": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
         "laser_stage_params": {
-            "early": {"epsilon_high": 1, "t_fix": 0.4},
-            "middle": {"epsilon_high": 1, "t_fix": 0.4},
-            "final": {"epsilon_high": 1, "t_fix": 0.4},
+            "early": {"epsilon_high": 1, "t_fix": 0.3},
+            "middle": {"epsilon_high": 1, "t_fix": 0.3},
+            "final": {"epsilon_high": 1, "t_fix": 0.3},
         },
         "laser_common_params": {
             "max_candidates": 6,
@@ -101,9 +101,9 @@ MODEL_ROUTING_CONFIGS = {
     "deepseek": {
         "model_path": "deepseek-ai/deepseek-moe-16b-chat",
         "laser_stage_params": {
-            "early": {"epsilon_high": 1, "t_fix": 0.4},
-            "middle": {"epsilon_high": 1, "t_fix": 0.4},
-            "final": {"epsilon_high": 1, "t_fix": 0.4},
+            "early": {"epsilon_high": 1, "t_fix": 0.3},
+            "middle": {"epsilon_high": 1, "t_fix": 0.3},
+            "final": {"epsilon_high": 1, "t_fix": 0.3},
         },
         "laser_common_params": {
             "max_candidates": 12,
@@ -118,9 +118,9 @@ MODEL_ROUTING_CONFIGS = {
     "qwen": {
         "model_path": "Qwen/Qwen3-30B-A3B-Instruct-2507",
         "laser_stage_params": {
-            "early": {"epsilon_high": 1, "t_fix": 0.4},
-            "middle": {"epsilon_high": 1, "t_fix": 0.4},
-            "final": {"epsilon_high": 1, "t_fix": 0.4},
+            "early": {"epsilon_high": 1, "t_fix": 0.3},
+            "middle": {"epsilon_high": 1, "t_fix": 0.3},
+            "final": {"epsilon_high": 1, "t_fix": 0.3},
         },
         "laser_common_params": {
             "max_candidates": 16,
@@ -135,9 +135,9 @@ MODEL_ROUTING_CONFIGS = {
     "llama4": {
         "model_path": "nvidia/Llama-4-Scout-17B-16E-Instruct-FP8",
         "laser_stage_params": {
-            "early": {"epsilon_high": 1, "t_fix": 0.4},
-            "middle": {"epsilon_high": 1, "t_fix": 0.4},
-            "final": {"epsilon_high": 1, "t_fix": 0.4},
+            "early": {"epsilon_high": 1, "t_fix": 0.3},
+            "middle": {"epsilon_high": 1, "t_fix": 0.3},
+            "final": {"epsilon_high": 1, "t_fix": 0.3},
         },
         "laser_common_params": {
             "max_candidates": 8,
@@ -217,6 +217,26 @@ LASER_MODE_CONFIG = {
         "label_prefix": "LASER",
         "filename_tag": "_comm_only",
     },
+    # Comm-only assignment followed by the hard EP-rank post-balancing stage
+    # (LaserConfig.post_balance).
+    "post-balance": {
+        "folder_prefix": "laser-comm-pb",
+        "label_prefix": "LASER+PB",
+        "filename_tag": "_comm_pb",
+    },
+    # Plain top-k assignment, then post-balancing (LaserConfig.post_balance_only).
+    "post-balance-only": {
+        "folder_prefix": "laser-pb-only",
+        "label_prefix": "TopK+PB",
+        "filename_tag": "_pb_only",
+    },
+    # Comm-only base with the online tuner (additional_config["laser_tuner"])
+    # picking post-balance on/off per decode/prefill context.
+    "tuner": {
+        "folder_prefix": "laser-tuner",
+        "label_prefix": "LASER-Tuner",
+        "filename_tag": "_tuner",
+    },
 }
 
 
@@ -287,10 +307,13 @@ def build_server_laser_config(
     max_candidates: int,
     m_choices: int,
     epsilon_high: float = 1.0,
-    t_fix: float = 0.4,
+    t_fix: float = 0.3,
     mode: str = "comm-only",
     locality_bias: float = 5.0,
     chunk_size: int | None = None,
+    post_balance: bool = False,
+    post_balance_only: bool = False,
+    post_balance_capacity_factor: float | None = None,
 ) -> dict[str, Any]:
     laser_config: dict[str, Any] = {
         stage: {"epsilon_high": epsilon_high, "t_fix": t_fix}
@@ -303,13 +326,63 @@ def build_server_laser_config(
     if chunk_size is not None:
         laser_config["chunk_size"] = chunk_size
 
+    # "Plain top-k, then rebalance" is a self-contained flag: it implies
+    # comm_cost_only + post_balance and forces the candidate pool to top_k,
+    # so it must NOT carry a comm term (enable_locality) — the server rejects
+    # that combination. Emit only post_balance_only (+ capacity) and let the
+    # LaserConfig derive the rest.
+    if post_balance_only:
+        laser_config["post_balance_only"] = True
+        if post_balance_capacity_factor is not None:
+            laser_config["post_balance_capacity_factor"] = (
+                post_balance_capacity_factor
+            )
+        return laser_config
+
     if mode in {"comm", "comm-only"}:
         laser_config["enable_locality"] = True
         laser_config["locality_bias"] = locality_bias
     if mode == "comm-only":
         laser_config["comm_cost_only"] = True
 
+    # Post-balancing only runs on the single-launch comm-only CUDA fast path
+    # (comm_cost_only), so callers pair post_balance with mode="comm-only".
+    if post_balance:
+        laser_config["post_balance"] = True
+        if post_balance_capacity_factor is not None:
+            laser_config["post_balance_capacity_factor"] = (
+                post_balance_capacity_factor
+            )
+
     return laser_config
+
+
+def build_laser_tuner_config(
+    post_balance_factor: float = 1.1,
+    ema_lambda: float = 0.0,
+    interval_steps: int = 64,
+    warmup_steps: int = 128,
+    strategy_arms: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build the additional_config["laser_tuner"] block for the online tuner.
+
+    Sits alongside additional_config["laser_configs"] and is parsed by
+    LaserTunerConfig.from_dict. By default the tuner arbitrates between the
+    two post-balancing strategies on a comm-only base — post-balance OFF vs.
+    post-balance ON at post_balance_factor — per decode/prefill context.
+    Pass strategy_arms to override the arm set explicitly (a list of
+    {"ema_lambda": float, "post_balance_factor"?: float} dicts).
+    """
+    if strategy_arms is None:
+        strategy_arms = [
+            {"ema_lambda": ema_lambda},
+            {"ema_lambda": ema_lambda, "post_balance_factor": post_balance_factor},
+        ]
+    return {
+        "strategy_arms": strategy_arms,
+        "interval_steps": interval_steps,
+        "warmup_steps": warmup_steps,
+    }
 
 
 def resolve_benchmark_dataset(dataset: str, dataset_path: str | None = None) -> list[str]:
