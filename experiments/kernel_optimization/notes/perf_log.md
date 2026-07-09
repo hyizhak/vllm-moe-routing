@@ -1554,3 +1554,49 @@ Fresh log started on 2026-05-28.
   - Outputs: `notes/pb_final_{deepseek,mixtral}_4096.json`.
 - Remaining bottleneck (not pursued; low single-kernel headroom): count_and_mark and place are each ~12-18us and **occupancy-limited** — a small workload (num_rows[*top_k] threads) on a ~188-SM GPU runs in a single wave with only a few warps/SM, so their latency is ~independent of token count and dominated by launch + dependent-load latency, not throughput. The only material further lever is stage-level: run the independent countAndMark and derivePools concurrently on separate streams (they share no data; place waits for both), which is output-identical but adds CUDA-graph-capture complexity on the serving path. Deferred.
 - Harness/repro: `experiments/kernel_optimization/bench_post_balance.py` (`--check` per-kernel bit-exact vs golden, `--bench` per-kernel latency, `--ab <ref.cu>` interleaved same-process A/B, `--e2e` full-op production-path invariants). Plot: `notes/plots/post_balance_derive_pools_rounds_2026-07-09.svg`. ncu remained blocked (`ERR_NVGPUCTRPERM`, `RmProfilingAdminOnly:1`, no root); classification used cuobjdump resource usage + A/B timing + cross-shape scaling.
+
+## Post-Balancing Re-Audit After "Enable LASER pool" (2026-07-09, RTX PRO 6000 Blackwell)
+
+- Context: after the PB rounds were merged, commit `1b4bae40f` "Enable LASER pool for post balancing" extended `laserPostBalanceDerivePools` to reconstruct the full LASER C->M subset: it still extracts the top `max_candidates` (C) by gating value clearing t_fix (warp-parallel, as PB Round 2), but then ALSO selects `m_choices` (M) from that pool by subsample noise, and the pool is now `m_choices`-wide. `place` now breaks load ties by higher pool prob. The op grew to 32 args (`post_balance_max_candidates`, `post_balance_m_choices`); `_moe_C` already rebuilt to match.
+- Harness updated (`bench_post_balance.py`): new `pb_derive_pools` signature (adds subsample_noise + m_choices + noise-mode flags; driven with explicit full-width per-expert noise for a bit-exact golden), `pb_place` takes pool_width, full-op schema to 32 args, golden reworked for C->M + the new place tiebreak, `shapes_for` carries m_choices (deepseek 9, mixtral 4, qwen 12).
+- Re-baseline correctness: PASS for deepseek/mixtral x {bf16,fp32}. derive_pools pool_ids bit-exact (prob diff <= 1.2e-7), count_and_mark rank_load + mover-count invariant, place bit-exact incl. the new higher-prob tie-break.
+- Re-baseline latency (bf16, 4096 tok, cap 1.25, t_fix 0.3, softmax; warmup 60 iters 400):
+  - deepseek: derive_pools `36.20us` (51.6%), count_and_mark `20.22us`, place `13.79us`, TOTAL `70.21us`.
+  - mixtral: derive_pools `22.84us`, count_and_mark `20.99us`, place `13.16us`, TOTAL `56.99us`.
+  - Outputs: `notes/pb2_baseline_{deepseek,mixtral}_4096.json`.
+- Resource usage: `laserPostBalanceDerivePools` now `REG:63 STACK:0 LOCAL:0 SHARED:1040` (was REG:36 at PB Round 2). The `cand_ids[16]`/`cand_probs[16]` arrays are register-promoted (no spill) but held by ALL 32 lanes redundantly; the C->M subsample selection is a serial loop on lane 0 while lanes 1-31 idle.
+- Bottleneck: derive_pools regressed 18.8->36.2us from the added C->M work. Target: parallelize the lane-0-serial C->M subsample selection across the warp (each lane owns one candidate; the candidate arrays are already broadcast to every lane).
+
+### PB Round 4: warp-parallel C->M subsample selection in derivePools
+- Date: 2026-07-09
+- Changed file: `csrc/moe/laser_routing_kernels.cu` (derivePools C->M block only).
+- Commit before change: `1b4bae40f` ("Enable LASER pool for post balancing").
+- Optimisation hypothesis: after "Enable LASER pool", the C->M subsample selection runs as a serial `for s in m_choices: for c in max_candidates` scan on lane 0 (with per-candidate subsample-noise loads) while lanes 1-31 idle. Since the extraction butterfly already broadcasts the full cand_ids/cand_probs to every lane, lane c can own candidate c and the m_choices selection rounds can each be a single warp butterfly (max noise, ties -> lowest index), parallelising both the selection and the noise loads.
+- Bottleneck targeted: lane-0 serial C->M selection + serial per-candidate noise gathers.
+- Exact change: replaced the lane-0 `else` (subsample) branch with a warp-parallel selection: lane c computes its candidate's noise once, then each of m_choices rounds does a `VLLM_SHFL_XOR_SYNC` butterfly reducing (noise desc, index asc) with a `selected_mask` updated identically on every lane; lane 0 writes the winner. The `candidate_count <= m_choices` fast path stays lane-0. Bit-identical selection (same tie-break, same kNegInf guard).
+- Correctness result: PASS (bit-exact pool_ids) across deepseek/mixtral x {bf16,fp32} x t_fix {0.0 (forces the subsample path, candidate_count=12>m_choices=9), 0.9 (fast path)}. prob diff <= 1.2e-7. count_and_mark/place unchanged.
+- Runtime (derive_pools, bf16 4096 tok, interleaved A/B vs `1b4bae40f`): deepseek `36.7us -> 30.6us` (`new/ref=0.834`), confirmed `t_fix=0.0` `0.836` and `t_fix=0.3` `0.848` (mean ~ -16%); mixtral `22.4us -> 21.3us` (`0.951`). count_and_mark/place `~1.00` (unchanged).
+- Speedup vs pool-base: deepseek derive_pools ~ -16% (1.19x); mixtral ~ -5%.
+- Resource: derivePools REG unchanged at 63 (cand arrays still held by all lanes for the extraction; the parallel selection reads them), STACK 0, LOCAL 0.
+- Decision: keep (reproduced >3% in two independent A/Bs, zero regression, bit-exact).
+- Outputs: `notes/pb2_round4_{deepseek,mixtral}_ab.json`.
+- Bottleneck shift: deepseek stage now derive ~30.6us + count_and_mark ~20us + place ~14us. count_and_mark (~20us, occupancy/latency-bound) is now close to derive; next candidate is removing its per-thread fp64 cap computation (RTX PRO 6000 Blackwell fp64 rate is 1:64).
+
+### PB Round 5: once-per-block cap in countAndMark (ROLLED BACK)
+- Date: 2026-07-09
+- Changed file: `csrc/moe/laser_routing_kernels.cu` (countAndMark only).
+- Commit before change: PB Round 4 (working tree).
+- Optimisation hypothesis: countAndMark computes `cap` with fp64 (2 divides + ceils) on every one of the num_rows*top_k threads; on RTX PRO 6000 Blackwell fp64 is 1:64, so the redundant fp64 might be oversubscribing the fp64 pipe. Compute `cap` once per block (thread 0 -> shared, before the early return) to remove the per-thread fp64.
+- Exact change: moved the cap fp64 formula into a `if (threadIdx.x==0){...s_cap=...}` + `__syncthreads()` + `const int cap=s_cap`, before the `i>=n` early return. Bit-identical cap.
+- Correctness result: PASS (rank_load + mover-count invariant preserved; cap identical).
+- Runtime (count_and_mark, bf16 4096 tok, interleaved A/B vs pool-base): `new/ref=0.9806` (`-1.9%`), within the 3% noise floor; derive_pools/place unchanged.
+- Decision: ROLLBACK. The gain is below noise and the change adds a `__syncthreads` + shared word. This is decisive evidence that countAndMark is NOT fp64-bound: it is launch/latency-floor-bound (its ~20us is ~independent of slot count and dominated by grid-launch + the topk_ids->rank_of_expert dependent load on a small single-wave workload). Reverted to the pool-base countAndMark (kept only PB Round 4).
+- Consequence: countAndMark and place (~20us / ~14us) have no cheap single-kernel lever left; the only material remaining option is fusing/overlapping the independent countAndMark and derivePools launches (output-identical, but CUDA-graph-capture-risky on the serving path), deferred.
+
+### PB Re-Audit Summary (2026-07-09)
+- Target: the post-"Enable LASER pool" (`1b4bae40f`) kernels. Baseline (bf16, 4096 tok): deepseek derive 36.2 / count 20.2 / place 13.8 us (TOTAL 70.2); mixtral 22.8 / 21.0 / 13.2 (TOTAL 57.0).
+- PB Round 4 (KEPT): warp-parallel C->M subsample selection in derivePools. deepseek derive_pools -16% (36.7 -> 30.6us, reproduced at t_fix 0.0 and 0.3), mixtral -5%. Bit-exact pool_ids across both C->M paths x {bf16,fp32}; count_and_mark/place unchanged. Deepseek stage ~70 -> ~64.6us.
+- PB Round 5 (ROLLED BACK): once-per-block fp64 cap in count_and_mark gave only -1.9% (within noise) -> count_and_mark is launch/latency-floor-bound, not fp64-bound.
+- Kept diff vs `1b4bae40f`: only the derivePools C->M block (warp-parallel selection). count_and_mark and place identical to HEAD. Final correctness PASS (rebuild from a clean module dir; an earlier hang was a stale JIT ninja lock, not a code issue).
+- Plot: `notes/plots/post_balance_reaudit_2026-07-09.svg`.
+- Remaining (deferred): count_and_mark (~20us) and place (~14us) are single-wave launch/latency-floor-bound; the only material lever is fusing/overlapping the independent count_and_mark and derivePools launches (output-identical, CUDA-graph-capture-risky).

@@ -100,9 +100,11 @@ void pb_count_and_mark(torch::Tensor& topk_ids, torch::Tensor& rank_of_expert,
 }}
 
 template <typename InputType>
-void pb_derive_pools_typed(const torch::Tensor& gating, torch::Tensor& pool_ids,
-                           torch::Tensor& pool_prob, int64_t top_k,
-                           int64_t max_candidates, double t_fix,
+void pb_derive_pools_typed(const torch::Tensor& gating,
+                           const torch::Tensor& subsample_noise,
+                           torch::Tensor& pool_ids, torch::Tensor& pool_prob,
+                           int64_t top_k, int64_t max_candidates,
+                           int64_t m_choices, double t_fix,
                            bool t_fix_use_topk_ref, int64_t scoring_func) {{
   const int num_experts = gating.size(1);
   const int num_rows = gating.size(0);
@@ -110,39 +112,46 @@ void pb_derive_pools_typed(const torch::Tensor& gating, torch::Tensor& pool_ids,
   constexpr int TPB = 256;
   // derivePools runs one warp per token; give it 32x the blocks. (A stale
   // one-thread-per-token launch would only process every 32nd row.)
-  const int rblk = (num_rows + (TPB / 32) - 1) / (TPB / 32);
-  vllm::moe::laserPostBalanceDerivePools<InputType><<<rblk, TPB, 0, stream>>>(
+  const int dblk = (num_rows + (TPB / 32) - 1) / (TPB / 32);
+  // Drive with explicit full-width (per-expert) subsample noise so the golden
+  // is bit-exact (no generated-hash / device-counter path).
+  vllm::moe::laserPostBalanceDerivePools<InputType><<<dblk, TPB, 0, stream>>>(
       reinterpret_cast<const InputType*>(gating.data_ptr()),
+      reinterpret_cast<const InputType*>(subsample_noise.data_ptr()),
       pool_ids.data_ptr<int>(), pool_prob.data_ptr<float>(), num_rows,
       num_experts, static_cast<int>(top_k), static_cast<int>(max_candidates),
-      static_cast<float>(t_fix), t_fix_use_topk_ref,
+      static_cast<int>(m_choices), static_cast<float>(t_fix),
+      t_fix_use_topk_ref, /*is_compact=*/false, /*is_generated=*/false,
+      /*is_device_counter=*/false, /*subsample_seed=*/0ull,
       static_cast<int>(scoring_func));
 }}
 
-void pb_derive_pools(torch::Tensor& gating, torch::Tensor& pool_ids,
-                     torch::Tensor& pool_prob, int64_t top_k,
-                     int64_t max_candidates, double t_fix,
-                     bool t_fix_use_topk_ref, int64_t scoring_func) {{
+void pb_derive_pools(torch::Tensor& gating, torch::Tensor& subsample_noise,
+                     torch::Tensor& pool_ids, torch::Tensor& pool_prob,
+                     int64_t top_k, int64_t max_candidates, int64_t m_choices,
+                     double t_fix, bool t_fix_use_topk_ref,
+                     int64_t scoring_func) {{
   if (gating.scalar_type() == at::ScalarType::Float) {{
-    pb_derive_pools_typed<float>(gating, pool_ids, pool_prob, top_k,
-                                 max_candidates, t_fix, t_fix_use_topk_ref,
-                                 scoring_func);
+    pb_derive_pools_typed<float>(gating, subsample_noise, pool_ids, pool_prob,
+                                 top_k, max_candidates, m_choices, t_fix,
+                                 t_fix_use_topk_ref, scoring_func);
   }} else if (gating.scalar_type() == at::ScalarType::Half) {{
-    pb_derive_pools_typed<__half>(gating, pool_ids, pool_prob, top_k,
-                                  max_candidates, t_fix, t_fix_use_topk_ref,
-                                  scoring_func);
+    pb_derive_pools_typed<__half>(gating, subsample_noise, pool_ids, pool_prob,
+                                  top_k, max_candidates, m_choices, t_fix,
+                                  t_fix_use_topk_ref, scoring_func);
   }} else {{
     TORCH_CHECK(gating.scalar_type() == at::ScalarType::BFloat16);
-    pb_derive_pools_typed<__nv_bfloat16>(gating, pool_ids, pool_prob, top_k,
-                                         max_candidates, t_fix,
-                                         t_fix_use_topk_ref, scoring_func);
+    pb_derive_pools_typed<__nv_bfloat16>(gating, subsample_noise, pool_ids,
+                                         pool_prob, top_k, max_candidates,
+                                         m_choices, t_fix, t_fix_use_topk_ref,
+                                         scoring_func);
   }}
 }}
 
 void pb_place(torch::Tensor& topk_ids, torch::Tensor& topk_weights,
               torch::Tensor& rank_load, torch::Tensor& mover_mask,
               torch::Tensor& rank_of_expert, torch::Tensor& pool_ids,
-              torch::Tensor& pool_prob, int64_t max_candidates) {{
+              torch::Tensor& pool_prob, int64_t pool_width) {{
   const int num_rows = topk_ids.size(0);
   const int top_k = topk_ids.size(1);
   const int num_experts = rank_of_expert.size(0);
@@ -155,7 +164,7 @@ void pb_place(torch::Tensor& topk_ids, torch::Tensor& topk_weights,
         rank_load.data_ptr<int>(), mover_mask.data_ptr<int>(),
         rank_of_expert.data_ptr<int>(), pool_ids.data_ptr<int>(),
         pool_prob.data_ptr<float>(), num_rows, top_k, num_experts,
-        static_cast<int>(max_candidates));
+        static_cast<int>(pool_width));
   }});
 }}
 
@@ -174,7 +183,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {{
       "token_tier_inter=1., bool t_fix_use_topk_ref=False, bool "
       "post_balance=False, float post_balance_capacity_factor=1.25, int "
       "post_balance_num_ranks=0, Tensor? post_balance_expert_ranks=None, "
-      "Tensor? post_balance_capacity=None) -> ()");
+      "Tensor? post_balance_capacity=None, int post_balance_max_candidates=0, "
+      "int post_balance_m_choices=0) -> ()");
   m.impl("laser_routing", torch::kCUDA, &laser_routing);
 
   m.def("pb_count_and_mark(Tensor! topk_ids, Tensor rank_of_expert, Tensor! "
@@ -182,14 +192,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {{
         "-> ()");
   m.impl("pb_count_and_mark", torch::kCUDA, &pb_count_and_mark);
 
-  m.def("pb_derive_pools(Tensor gating, Tensor! pool_ids, Tensor! pool_prob, "
-        "int top_k, int max_candidates, float t_fix, bool t_fix_use_topk_ref, "
-        "int scoring_func) -> ()");
+  m.def("pb_derive_pools(Tensor gating, Tensor subsample_noise, Tensor! "
+        "pool_ids, Tensor! pool_prob, int top_k, int max_candidates, int "
+        "m_choices, float t_fix, bool t_fix_use_topk_ref, int scoring_func) "
+        "-> ()");
   m.impl("pb_derive_pools", torch::kCUDA, &pb_derive_pools);
 
   m.def("pb_place(Tensor! topk_ids, Tensor! topk_weights, Tensor rank_load, "
         "Tensor mover_mask, Tensor rank_of_expert, Tensor pool_ids, Tensor "
-        "pool_prob, int max_candidates) -> ()");
+        "pool_prob, int pool_width) -> ()");
   m.impl("pb_place", torch::kCUDA, &pb_place);
 }}
 
@@ -271,55 +282,85 @@ def golden_count_and_mark(topk_ids, rank_of_expert, num_ranks, capacity_factor):
     return rank_load, cap
 
 
-def golden_derive_pools(gating, top_k, max_candidates, t_fix,
-                        t_fix_use_topk_ref, scoring_func):
-    """Bit-exact for pool_ids (integer selection over monotonic raw values);
-    pool_prob within tolerance (fast-math expf/sigmoid). Vectorized over rows."""
+def golden_derive_pools(gating, subsample_noise, top_k, max_candidates,
+                        m_choices, t_fix, t_fix_use_topk_ref, scoring_func):
+    """Golden for the C->M LASER pool reconstruction (post 'Enable LASER pool').
+
+    Stage 1 (C): extract top max_candidates experts by value (desc, index-asc),
+    apply the t_fix threshold past top_k -> surviving candidate list.
+    Stage 2 (M): if <= m_choices survive, output them in candidate order; else
+    pick m_choices by max explicit subsample-noise (strict >, lowest c on ties).
+    pool_ids bit-exact; pool_prob within tolerance. subsample_noise is the
+    full [R, num_experts] tensor (non-compact, non-generated) the harness feeds.
+    """
     device = gating.device
     num_rows, num_experts = gating.shape
-    g = gating.float()  # bf16/half -> exact f32 values, matching toFloat()
+    g = gating.float()
+    noise = subsample_noise.float()
     row_max = g.max(dim=1, keepdim=True).values
     if scoring_func == SCORING["softmax"]:
         row_sum = torch.exp(g - row_max).sum(dim=1, keepdim=True)
 
-    # Descending selection by raw value, ties -> lower expert index. Encode as
-    # key = value with an index tiebreak; torch.sort is stable so a descending
-    # sort on value with ascending index tiebreak reproduces the kernel scan.
-    order = torch.arange(num_experts, device=device)
-    # Sort by (-value, index): do it with a lexicographic composite via sort on
-    # value desc (stable keeps ascending index among equals).
+    # Stage 1: descending selection by value; stable sort keeps ascending index
+    # among value ties, matching the kernel's (value desc, index asc) order.
     sort_vals, sort_idx = torch.sort(g, dim=1, descending=True, stable=True)
-    picked_e = sort_idx[:, :max_candidates]  # [R, C], but must handle "fewer"
-    picked_v = sort_vals[:, :max_candidates]
-
-    pool_ids = torch.full((num_rows, max_candidates), -1, dtype=torch.int64,
-                          device=device)
-    pool_prob = torch.zeros((num_rows, max_candidates), dtype=torch.float32,
-                            device=device)
     cols = min(max_candidates, num_experts)
-    pool_ids[:, :cols] = picked_e[:, :cols]
+    cand_ids = torch.full((num_rows, max_candidates), -1, dtype=torch.int64,
+                          device=device)
+    cand_prob = torch.zeros((num_rows, max_candidates), dtype=torch.float32,
+                            device=device)
+    cand_ids[:, :cols] = sort_idx[:, :cols]
     if scoring_func == SCORING["sigmoid"]:
-        prob = torch.sigmoid(picked_v[:, :cols])
+        pv = torch.sigmoid(sort_vals[:, :cols])
     else:
-        prob = torch.exp(picked_v[:, :cols] - row_max) / row_sum
-    pool_prob[:, :cols] = prob.float()
+        pv = torch.exp(sort_vals[:, :cols] - row_max) / row_sum
+    cand_prob[:, :cols] = pv.float()
 
-    # t_fix threshold on the reference candidate.
     ref = (top_k - 1) if t_fix_use_topk_ref else 0
-    found = min(cols, num_experts)
-    ref_prob = pool_prob[:, ref] if ref < found else torch.zeros(num_rows,
+    found = cols
+    ref_prob = cand_prob[:, ref] if ref < found else torch.zeros(num_rows,
                                                                  device=device)
-    threshold = (t_fix * ref_prob).unsqueeze(1)  # [R,1]
+    threshold = (t_fix * ref_prob)  # [R]
     for c in range(top_k, max_candidates):
-        drop = (pool_ids[:, c] >= 0) & (pool_prob[:, c] < threshold[:, 0])
-        pool_ids[drop, c] = -1
-    return pool_ids, pool_prob
+        drop = (cand_ids[:, c] >= 0) & (cand_prob[:, c] < threshold)
+        cand_ids[drop, c] = -1
+
+    # Stage 2: C -> M, per row (sequential selection with a taken mask).
+    ci = cand_ids.cpu().tolist()
+    cp = cand_prob.cpu().tolist()
+    nz = noise.cpu()
+    pool_ids = torch.full((num_rows, m_choices), -1, dtype=torch.int64)
+    pool_prob = torch.zeros((num_rows, m_choices), dtype=torch.float32)
+    NEG = float("-inf")
+    for m in range(num_rows):
+        surviving = [c for c in range(max_candidates) if ci[m][c] >= 0]
+        if len(surviving) <= m_choices:
+            for out, c in enumerate(surviving):
+                pool_ids[m, out] = ci[m][c]
+                pool_prob[m, out] = cp[m][c]
+        else:
+            taken = set()
+            for s in range(m_choices):
+                best_noise, best_c = NEG, -1
+                for c in range(max_candidates):
+                    if ci[m][c] < 0 or c in taken:
+                        continue
+                    nv = float(nz[m, ci[m][c]].item())
+                    if nv > best_noise:  # strict -> lowest c wins ties
+                        best_noise, best_c = nv, c
+                if best_c >= 0 and best_noise > NEG * 0.5:
+                    taken.add(best_c)
+                    pool_ids[m, s] = ci[m][best_c]
+                    pool_prob[m, s] = cp[m][best_c]
+    return pool_ids.to(device), pool_prob.to(device)
 
 
 def golden_place(topk_ids, topk_weights, rank_load, mover_mask, rank_of_expert,
-                 pool_ids, pool_prob, max_candidates):
+                 pool_ids, pool_prob, pool_width):
     """Deterministic. Mutates copies sequentially per row exactly as the kernel
-    (dup check reads the in-progress row). Loops in Python for fidelity."""
+    (dup check reads the in-progress row). Loops in Python for fidelity. The
+    kernel picks the least-loaded eligible rank, breaking load ties by HIGHER
+    pool prob (strict >), keeping the first (lowest-c) on prob ties."""
     num_rows, top_k = topk_ids.shape
     num_experts = rank_of_expert.shape[0]
     ids = topk_ids.clone().cpu().to(torch.int64)
@@ -327,16 +368,16 @@ def golden_place(topk_ids, topk_weights, rank_load, mover_mask, rank_of_expert,
     roe = rank_of_expert.cpu().to(torch.int64)
     rl = rank_load.cpu().to(torch.int64)
     mm = mover_mask.cpu().to(torch.int64).reshape(num_rows, top_k)
-    pid = pool_ids.cpu().to(torch.int64).reshape(num_rows, max_candidates)
-    ppr = pool_prob.cpu().reshape(num_rows, max_candidates)
+    pid = pool_ids.cpu().to(torch.int64).reshape(num_rows, pool_width)
+    ppr = pool_prob.cpu().reshape(num_rows, pool_width)
     for m in range(num_rows):
         for k in range(top_k):
             if mm[m, k].item() == 0:
                 continue
             cur = int(ids[m, k].item())
             src = int(roe[cur].item()) if 0 <= cur < num_experts else -1
-            best_c, best_load, best_e = -1, 0, -1
-            for c in range(max_candidates):
+            best_c, best_load, best_e, best_prob = -1, 0, -1, 0.0
+            for c in range(pool_width):
                 e = int(pid[m, c].item())
                 if e < 0:
                     continue
@@ -347,8 +388,10 @@ def golden_place(topk_ids, topk_weights, rank_load, mover_mask, rank_of_expert,
                 if dup:
                     continue
                 load = int(rl[rr].item())
-                if best_c < 0 or load < best_load:
-                    best_c, best_load, best_e = c, load, e
+                prob = float(ppr[m, c].item())
+                if (best_c < 0 or load < best_load
+                        or (load == best_load and prob > best_prob)):
+                    best_c, best_load, best_e, best_prob = c, load, e, prob
             if best_e >= 0:
                 ids[m, k] = best_e
                 w[m, k] = ppr[m, best_c]
@@ -376,6 +419,11 @@ def make_inputs(shape, device="cuda", seed=0, skew_rank0=False):
         bias[:top_k] = 20.0
         gating = (gating.float() + bias).to(dtype)
     gating = gating.contiguous()
+    # Explicit full-width per-expert subsample noise (matches the kernel's
+    # non-generated, non-compact path). Distinct from gating so the C->M
+    # selection is well defined.
+    subsample_noise = torch.randn(num_rows, num_experts, device=device,
+                                  dtype=dtype).contiguous()
     # Plain top-k assignment from the gating (int32 ids), to exercise place.
     probs = torch.softmax(gating.float(), dim=-1)
     tw, ti = torch.topk(probs, top_k, dim=-1)
@@ -383,6 +431,7 @@ def make_inputs(shape, device="cuda", seed=0, skew_rank0=False):
     topk_weights = tw.float().contiguous()
     return {
         "gating": gating,
+        "subsample_noise": subsample_noise,
         "rank_of_expert": rank_of_expert,
         "topk_ids": topk_ids,
         "topk_weights": topk_weights,
@@ -405,21 +454,24 @@ def check_kernels(mod, shape, capacity_factor=1.25, t_fix=0.3,
     top_k = inp["top_k"]
     num_ranks = inp["num_ranks"]
     max_candidates = min(shape["max_candidates"], 16)
+    m_choices = min(shape["m_choices"], max_candidates)
     sf = SCORING[scoring]
     results = {}
 
-    # ---- derive_pools ----
-    pool_ids = torch.empty(num_rows * max_candidates, device=device,
+    # ---- derive_pools (C -> M) ----
+    pool_ids = torch.empty(num_rows * m_choices, device=device,
                            dtype=torch.int32)
-    pool_prob = torch.empty(num_rows * max_candidates, device=device,
+    pool_prob = torch.empty(num_rows * m_choices, device=device,
                             dtype=torch.float32)
-    mod.pb_derive_pools(inp["gating"], pool_ids, pool_prob, top_k,
-                        max_candidates, float(t_fix), t_fix_use_topk_ref, sf)
+    mod.pb_derive_pools(inp["gating"], inp["subsample_noise"], pool_ids,
+                        pool_prob, top_k, max_candidates, m_choices,
+                        float(t_fix), t_fix_use_topk_ref, sf)
     torch.cuda.synchronize()
-    g_ids, g_prob = golden_derive_pools(inp["gating"], top_k, max_candidates,
+    g_ids, g_prob = golden_derive_pools(inp["gating"], inp["subsample_noise"],
+                                        top_k, max_candidates, m_choices,
                                         float(t_fix), t_fix_use_topk_ref, sf)
-    k_ids = pool_ids.reshape(num_rows, max_candidates).to(torch.int64)
-    k_prob = pool_prob.reshape(num_rows, max_candidates)
+    k_ids = pool_ids.reshape(num_rows, m_choices).to(torch.int64)
+    k_prob = pool_prob.reshape(num_rows, m_choices)
     ids_match = torch.equal(k_ids, g_ids)
     # Compare prob only where the id survived (dropped slots keep stale prob in
     # the kernel but golden zeros dropped ids' prob only on drop; align on ids).
@@ -491,11 +543,11 @@ def check_kernels(mod, shape, capacity_factor=1.25, t_fix=0.3,
     ids_in = inp["topk_ids"].clone()
     w_in = inp["topk_weights"].clone()
     mod.pb_place(ids_in, w_in, rank_load, fixed_mover, inp["rank_of_expert"],
-                 pool_ids, pool_prob, max_candidates)
+                 pool_ids, pool_prob, m_choices)
     torch.cuda.synchronize()
     g_place_ids, g_place_w = golden_place(
         inp["topk_ids"], inp["topk_weights"], rank_load, fixed_mover,
-        inp["rank_of_expert"], pool_ids, pool_prob, max_candidates)
+        inp["rank_of_expert"], pool_ids, pool_prob, m_choices)
     place_ids_match = torch.equal(ids_in.cpu().to(torch.int64), g_place_ids)
     place_w_diff = (w_in.cpu() - g_place_w).abs().max().item()
     results["place"] = {
@@ -549,18 +601,20 @@ def bench_kernels(mod, shape, capacity_factor=1.25, t_fix=0.3,
     top_k = inp["top_k"]
     num_ranks = inp["num_ranks"]
     max_candidates = min(shape["max_candidates"], 16)
+    m_choices = min(shape["m_choices"], max_candidates)
     sf = SCORING[scoring]
 
-    pool_ids = torch.empty(num_rows * max_candidates, device=device,
+    pool_ids = torch.empty(num_rows * m_choices, device=device,
                            dtype=torch.int32)
-    pool_prob = torch.empty(num_rows * max_candidates, device=device,
+    pool_prob = torch.empty(num_rows * m_choices, device=device,
                             dtype=torch.float32)
     rank_load = torch.zeros(num_ranks, device=device, dtype=torch.int32)
     mover_mask = torch.empty(num_rows * top_k, device=device, dtype=torch.int32)
 
     def run_derive():
-        mod.pb_derive_pools(inp["gating"], pool_ids, pool_prob, top_k,
-                            max_candidates, float(t_fix), t_fix_use_topk_ref, sf)
+        mod.pb_derive_pools(inp["gating"], inp["subsample_noise"], pool_ids,
+                            pool_prob, top_k, max_candidates, m_choices,
+                            float(t_fix), t_fix_use_topk_ref, sf)
 
     def run_count():
         rank_load.zero_()
@@ -576,7 +630,7 @@ def bench_kernels(mod, shape, capacity_factor=1.25, t_fix=0.3,
 
     def run_place():
         mod.pb_place(ids_in, w_in, rank_load, mover_mask, inp["rank_of_expert"],
-                     pool_ids, pool_prob, max_candidates)
+                     pool_ids, pool_prob, m_choices)
 
     return {
         "derive_pools": time_kernel(run_derive, warmup, iters),
@@ -590,9 +644,12 @@ def bench_kernels(mod, shape, capacity_factor=1.25, t_fix=0.3,
 # --------------------------------------------------------------------------- #
 def shapes_for(name, num_tokens, dtype):
     presets = {
-        "deepseek": dict(num_experts=64, top_k=6, max_candidates=12, num_ranks=2),
-        "mixtral": dict(num_experts=8, top_k=2, max_candidates=6, num_ranks=2),
-        "qwen": dict(num_experts=128, top_k=8, max_candidates=16, num_ranks=2),
+        "deepseek": dict(num_experts=64, top_k=6, max_candidates=12,
+                         m_choices=9, num_ranks=2),
+        "mixtral": dict(num_experts=8, top_k=2, max_candidates=6, m_choices=4,
+                        num_ranks=2),
+        "qwen": dict(num_experts=128, top_k=8, max_candidates=16, m_choices=12,
+                     num_ranks=2),
     }
     s = dict(presets[name])
     s["num_tokens"] = num_tokens
@@ -634,7 +691,8 @@ def e2e_full_op(mod, num_experts=16, num_ranks=4, top_k=2, num_tokens=64,
             tw, ti, counts, gating, zeros_e, zeros_e, empty_i, empty_i,
             gating, gating, top_k, max_candidates, max_candidates,
             1.0, 0.0, 0.0, 0.0, False, False, 0, None, 0.0, 1.0, 1.0, False,
-            post_balance, capacity_factor, num_ranks, rank_of_expert, None)
+            post_balance, capacity_factor, num_ranks, rank_of_expert, None,
+            max_candidates, max_candidates)
         torch.cuda.synchronize()
         return tw, ti
 

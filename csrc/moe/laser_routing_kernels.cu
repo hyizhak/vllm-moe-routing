@@ -1920,8 +1920,11 @@ __global__ void laserPostBalanceDerivePools(
     }
 
     const long out_base = m * static_cast<long>(m_choices);
-    if (lane == 0) {
-        if (candidate_count <= m_choices) {
+    if (candidate_count <= m_choices) {
+        // Fast path: every surviving candidate fits, emit them in candidate
+        // order. Cheap and serial on lane 0 (the candidate arrays are on every
+        // lane, so lane 0's copy is authoritative).
+        if (lane == 0) {
             int out = 0;
             for (int c = 0; c < max_candidates && out < m_choices; ++c) {
                 if (cand_ids[c] < 0) {
@@ -1935,38 +1938,50 @@ __global__ void laserPostBalanceDerivePools(
                 pool_ids[out_base + out] = -1;
                 pool_prob[out_base + out] = 0.0f;
             }
-        } else {
-            uint32_t selected_mask = 0u;
-            for (int s = 0; s < m_choices; ++s) {
-                float best_noise = kNegInf;
-                int best_pos = -1;
-                for (int c = 0; c < max_candidates; ++c) {
-                    if (cand_ids[c] < 0 ||
-                        ((selected_mask >> c) & 1u) != 0u) {
-                        continue;
-                    }
-                    const int sub_idx =
-                        subsample_noise_is_compact ? c : cand_ids[c];
-                    const float noise =
-                        subsample_noise_is_generated
-                            ? laser_generated_subsample_noise(
-                                  generated_row_seed,
-                                  static_cast<int>(m),
-                                  c)
-                            : toFloat(sub_row_ptr[sub_idx]);
-                    if (noise > best_noise) {
-                        best_noise = noise;
-                        best_pos = c;
-                    }
+        }
+    } else {
+        // Warp-parallel subsample selection. Lane c owns candidate c (c <
+        // max_candidates <= 32); every lane already holds the full cand_ids /
+        // cand_probs from the extraction butterfly, so each lane reads only its
+        // own entry. Each of the m_choices rounds does one warp butterfly that
+        // picks the highest-noise unselected candidate, ties -> lowest index,
+        // exactly matching the old lane-0 serial scan. The noise loads are now
+        // one-per-lane instead of a serial max_candidates-long scan on lane 0.
+        const bool owns = lane < max_candidates && cand_ids[lane] >= 0;
+        const int sub_idx =
+            subsample_noise_is_compact ? lane : (owns ? cand_ids[lane] : 0);
+        const float my_noise =
+            owns ? (subsample_noise_is_generated
+                        ? laser_generated_subsample_noise(
+                              generated_row_seed, static_cast<int>(m), lane)
+                        : toFloat(sub_row_ptr[sub_idx]))
+                 : kNegInf;
+        uint32_t selected_mask = 0u;
+        for (int s = 0; s < m_choices; ++s) {
+            const bool avail = owns && ((selected_mask >> lane) & 1u) == 0u;
+            float noise = avail ? my_noise : kNegInf;
+            int cc = avail ? lane : -1;
+#pragma unroll
+            for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
+                const float on = VLLM_SHFL_XOR_SYNC(noise, off);
+                const int oc = VLLM_SHFL_XOR_SYNC(cc, off);
+                // Take the other lane iff it ranks strictly before ours by
+                // (noise desc, index asc); an invalid pick (oc<0) never wins.
+                if (oc >= 0 &&
+                    (cc < 0 || on > noise || (on == noise && oc < cc))) {
+                    noise = on;
+                    cc = oc;
                 }
-                if (best_pos >= 0 && best_noise > kNegInf * 0.5f) {
-                    selected_mask |= (1u << best_pos);
-                    pool_ids[out_base + s] = cand_ids[best_pos];
-                    pool_prob[out_base + s] = cand_probs[best_pos];
-                } else {
-                    pool_ids[out_base + s] = -1;
-                    pool_prob[out_base + s] = 0.0f;
+            }
+            if (cc >= 0 && noise > kNegInf * 0.5f) {
+                selected_mask |= (1u << cc);  // identical on every lane
+                if (lane == 0) {
+                    pool_ids[out_base + s] = cand_ids[cc];
+                    pool_prob[out_base + s] = cand_probs[cc];
                 }
+            } else if (lane == 0) {
+                pool_ids[out_base + s] = -1;
+                pool_prob[out_base + s] = 0.0f;
             }
         }
     }
