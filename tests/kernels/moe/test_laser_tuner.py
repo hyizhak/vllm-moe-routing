@@ -41,6 +41,22 @@ class _FakeLaserLayer:
         self.laser_ema_weight.fill_(value)
 
 
+class _FakePBLayer(_FakeLaserLayer):
+    """Layer that also accepts a post-balance capacity (strategy-arm target)."""
+
+    _laser_post_balance_capable = True
+
+    def __init__(self, continuous: bool = True) -> None:
+        super().__init__()
+        self._laser_comm_cost_continuous = continuous
+        self.capacities: list[float] = []
+        self.laser_post_balance_capacity = torch.zeros(1, dtype=torch.float32)
+
+    def _laser_set_post_balance_capacity(self, value: float) -> None:
+        self.capacities.append(float(value))
+        self.laser_post_balance_capacity.fill_(value)
+
+
 def _make_tuner(**overrides) -> tuple[LaserTuner, _FakeLaserLayer, _FakeClock]:
     config = LaserTunerConfig.from_dict(
         {
@@ -324,3 +340,91 @@ def test_tp_sync_failure_deactivates_tuner() -> None:
     # deterministic arm (index 0, since none was applied yet).
     assert not tuner.is_active
     assert result == 0
+
+
+def test_strategy_arms_parse_and_validate() -> None:
+    cfg = LaserTunerConfig.from_dict(
+        {
+            "strategy_arms": [
+                {"ema_lambda": 0.0},
+                {"ema_lambda": 1.0},
+                {"ema_lambda": 0.0, "post_balance_factor": 1.25},
+            ]
+        }
+    )
+    # Normalized to (ema_lambda, factor_or_None) tuples.
+    assert cfg.strategy_arms == ((0.0, None), (1.0, None), (0.0, 1.25))
+
+    for bad in (
+        [{"post_balance_factor": 0.5}],              # factor < 1.0
+        [{"ema_lambda": -1.0}],                      # lambda < 0
+        [{"unknown": 1}],                            # unknown key
+        [],                                          # empty
+        [{"ema_lambda": 0.0}, {"ema_lambda": 0.0}],  # duplicate
+        ["not-a-dict"],                              # wrong type
+    ):
+        try:
+            LaserTunerConfig.from_dict({"strategy_arms": bad})
+            raise AssertionError(f"expected rejection for {bad}")
+        except ValueError:
+            pass
+
+
+def test_strategy_arms_apply_sets_ema_and_capacity() -> None:
+    cfg = LaserTunerConfig.from_dict(
+        {
+            "strategy_arms": [
+                {"ema_lambda": 0.0},  # comm-only: post-balance OFF (+inf)
+                {"ema_lambda": 0.0, "post_balance_factor": 1.25},
+            ],
+            "sync_tp": False,
+        }
+    )
+    tuner = LaserTuner(cfg, clock=_FakeClock())
+    assert tuner.tunes_post_balance
+    layer = _FakePBLayer(continuous=True)
+    tuner.register_layer(layer)
+
+    tuner._apply(0)
+    assert layer.applied[-1] == 0.0
+    assert math.isinf(layer.capacities[-1])  # OFF arm -> +inf capacity
+
+    tuner._apply(1)
+    assert layer.applied[-1] == 0.0
+    assert layer.capacities[-1] == 1.25
+
+
+def test_legacy_arms_do_not_touch_post_balance() -> None:
+    tuner, layer, _clock = _make_tuner()  # legacy lambda arms [0.0, 1.0]
+    assert not tuner.tunes_post_balance
+    # Legacy layer has no _laser_set_post_balance_capacity; _apply must not
+    # call it (post_balance_capacity is None for legacy arms).
+    tuner._apply(1)
+    assert layer.applied[-1] == 1.0
+    assert not hasattr(layer, "capacities")
+
+
+def test_post_balance_capable_layer_registers_without_continuous() -> None:
+    cfg = LaserTunerConfig.from_dict(
+        {
+            "strategy_arms": [
+                {"ema_lambda": 0.0},
+                {"ema_lambda": 0.0, "post_balance_factor": 1.5},
+            ],
+            "sync_tp": False,
+        }
+    )
+    tuner = LaserTuner(cfg, clock=_FakeClock())
+
+    # Non-continuous but post-balance-capable: registers (post-balance arms
+    # still bite on this layer).
+    tuner.register_layer(_FakePBLayer(continuous=False))
+    assert len(tuner._layers) == 1
+
+    # Non-continuous and NOT post-balance-capable: inert, skipped.
+    class _Inert(_FakeLaserLayer):
+        _laser_comm_cost_continuous = False
+        _laser_post_balance_capable = False
+
+    tuner.register_layer(_Inert())
+    assert len(tuner._layers) == 1

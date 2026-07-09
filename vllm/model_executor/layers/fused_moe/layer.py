@@ -2179,7 +2179,10 @@ class LaserRoutingMixin:
     _laser_post_balance = False
     _laser_post_balance_factor = 1.25
     _laser_post_balance_num_ranks = 1
+    _laser_post_balance_capable = False
+    _laser_post_balance_tuned = False
     _laser_expert_ep_ranks_i32_ref = None
+    _laser_post_balance_capacity_ref = None
     _laser_comm_cost_continuous = False
     _laser_cost_quantum = 0.0625
     _laser_ema_weight = 0.0
@@ -2607,6 +2610,29 @@ class LaserRoutingMixin:
                 persistent=False,
             )
         self._laser_ema_weight_buf_ref = None
+        # Post-balance capacity factor in device memory, mirroring
+        # laser_ema_weight: captured CUDA graphs read the LIVE value at replay,
+        # so the online tuner can retarget it between steps without recapturing.
+        # Seeded with the config factor; when the tuner will drive it,
+        # _laser_rebuild_routing_plan resets it to +inf (post-balance off) so an
+        # un-applied/deactivated tuner is a no-op rather than a surprise rebalance.
+        pb_capacity_value = float(
+            getattr(self.laser_config, "post_balance_capacity_factor", 1.25)
+        )
+        if hasattr(self, "laser_post_balance_capacity"):
+            self.laser_post_balance_capacity.fill_(pb_capacity_value)
+        else:
+            self.register_buffer(
+                "laser_post_balance_capacity",
+                torch.full(
+                    (1,),
+                    pb_capacity_value,
+                    dtype=torch.float32,
+                    device=self.laser_locality_costs.device,
+                ),
+                persistent=False,
+            )
+        self._laser_post_balance_capacity_ref = None
 
         enable_locality = self._laser_locality_requested()
         use_all2all_kernels = self._laser_use_all2all_kernels()
@@ -3011,6 +3037,56 @@ class LaserRoutingMixin:
             else None
         )
 
+        # Post-balance placement selects movers via an atomic per-rank counter,
+        # so which tokens move is not identical across ranks. On a union-batch
+        # DP+EP backend (allgather_reducescatter / naive: every rank routes the
+        # same gathered batch and the results must match) that divergence would
+        # corrupt the combine, so post-balance is disabled there — matching the
+        # online tuner's union-batch deactivation. Rank-local backends (DeepEP)
+        # route their own tokens, so per-rank differences are fine.
+        union_batch = (
+            all2all_backend in ("allgather_reducescatter", "naive")
+            and self.dp_size > 1
+        )
+        if union_batch and self._laser_post_balance:
+            logger.warning_once(
+                "[%s] post-balancing disabled on %s DP+EP: its mover "
+                "selection is not rank-identical and would corrupt the "
+                "union-batch combine.",
+                self.__class__.__name__,
+                all2all_backend,
+            )
+        if union_batch:
+            self._laser_post_balance = False
+        # Post-balance tunability. Post-balance only runs on the single-launch
+        # comm-only CUDA fast path, and only with real EP.
+        self._laser_post_balance_capable = (
+            self._laser_fast_path_static_ok
+            and self._laser_cuda_op is not None
+            and int(getattr(self, "ep_size", 1)) > 1
+            and not union_batch
+        )
+        # When the online tuner has post-balance arms and this layer can run
+        # them, keep post-balance ALWAYS launched (a captured CUDA graph's
+        # structure is fixed, so an arm cannot add the kernels later) and let
+        # arms drive the device capacity buffer — "off" arms just push the
+        # capacity past the batch size. Seed the buffer at +inf so an
+        # un-applied or deactivated tuner is a no-op rather than a surprise
+        # rebalance.
+        pb_tuner = get_laser_tuner()
+        self._laser_post_balance_tuned = (
+            pb_tuner is not None
+            and pb_tuner.is_active
+            and pb_tuner.tunes_post_balance
+            and self._laser_post_balance_capable
+        )
+        if self._laser_post_balance_tuned:
+            self._laser_post_balance = True
+            self._laser_post_balance_factor = float("inf")
+            if hasattr(self, "laser_post_balance_capacity"):
+                self.laser_post_balance_capacity.fill_(float("inf"))
+            self._laser_post_balance_capacity_ref = None
+
     def _laser_use_token_locality(self) -> bool:
         return self._laser_token_locality_possible
 
@@ -3216,6 +3292,22 @@ class LaserRoutingMixin:
             raise ValueError(f"load_ema_weight must be >= 0, got {value}")
         self._laser_ema_weight = value
         buffer = getattr(self, "laser_ema_weight", None)
+        if buffer is not None:
+            buffer.fill_(value)
+
+    def _laser_set_post_balance_capacity(self, value: float) -> None:
+        """Runtime post-balance capacity-factor update (used by the online
+        tuner's strategy arms). Writes the device buffer that the post-balance
+        plan reads at execution time, including inside captured CUDA graphs.
+        Must be called outside graph capture/replay. +inf disables
+        post-balancing for the arm (cap is clamped past the batch size)."""
+        value = float(value)
+        if value < 0.0:
+            raise ValueError(
+                f"post_balance capacity must be >= 0, got {value}"
+            )
+        self._laser_post_balance_factor = value
+        buffer = getattr(self, "laser_post_balance_capacity", None)
         if buffer is not None:
             buffer.fill_(value)
 
@@ -3688,6 +3780,18 @@ class LaserRoutingMixin:
                         )
                         self._laser_expert_ep_ranks_i32_ref = pb_expert_ranks
 
+                # Device capacity scalar, handed over only while the tuner
+                # drives it; None leaves the op on the static factor arg.
+                pb_capacity = None
+                if self._laser_post_balance_tuned:
+                    pb_capacity = self._laser_post_balance_capacity_ref
+                    if pb_capacity is None or pb_capacity.device != device:
+                        pb_capacity = self._laser_runtime_buffer(
+                            "laser_post_balance_capacity",
+                            device,
+                        )
+                        self._laser_post_balance_capacity_ref = pb_capacity
+
                 # Positional call into the raw op (see torch_bindings.cpp);
                 # bypasses the kwargs wrapper on the per-layer hot path.
                 self._laser_cuda_op(
@@ -3718,6 +3822,7 @@ class LaserRoutingMixin:
                     self._laser_post_balance_factor,
                     self._laser_post_balance_num_ranks,
                     pb_expert_ranks,
+                    pb_capacity,
                 )
                 if renormalize:
                     row_sums = self._get_laser_exact_scratch(

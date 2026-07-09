@@ -75,6 +75,18 @@ _OUTLIER_MIN_SAMPLES = 8
 _UNION_BATCH_BACKENDS = frozenset({"allgather_reducescatter", "naive"})
 
 
+@dataclass(frozen=True)
+class _StrategyArm:
+    """One tunable arm. `ema_lambda` feeds each layer's laser_ema_weight;
+    `post_balance_capacity` feeds laser_post_balance_capacity. A None capacity
+    means "leave post-balancing untouched" (legacy lambda-only arm); +inf means
+    post-balancing is enabled-but-off for this arm; a finite value >= 1 is a
+    live capacity factor."""
+
+    ema_lambda: float
+    post_balance_capacity: float | None
+
+
 @dataclass
 class LaserTunerConfig:
     """Parsed from additional_config["laser_tuner"]. Presence of the
@@ -84,6 +96,14 @@ class LaserTunerConfig:
     # load_ema_weight values to tune over. Keep 0.0 (comm-only baseline)
     # in the set so the tuner can always fall back to it.
     arms: tuple[float, ...] = (0.0, 0.5, 1.0, 2.0, 4.0)
+    # Strategy arms: when set, OVERRIDES `arms` and tunes over combinations of
+    # (ema_lambda, post_balance_factor) rather than lambda alone, so the bandit
+    # can pick among comm-only / EMA / post-balance strategies per context.
+    # Each entry is {"ema_lambda": float >= 0 (default 0), "post_balance_factor":
+    # float >= 1 or omitted}: an omitted factor = post-balancing OFF for that
+    # arm, a value = post-balancing at that capacity. Stored normalized as
+    # (ema_lambda, factor_or_None) tuples.
+    strategy_arms: tuple[tuple[float, float | None], ...] | None = None
     # Steps per epoch: the arm is held fixed for this many engine steps.
     interval_steps: int = 64
     # Steps to leave the config's own load_ema_weight untouched before
@@ -136,6 +156,42 @@ class LaserTunerConfig:
             if len(set(arms)) != len(arms):
                 raise ValueError(f"laser_tuner.arms must be unique, got {arms}")
             kwargs["arms"] = arms
+        if kwargs.get("strategy_arms") is not None:
+            parsed: list[tuple[float, float | None]] = []
+            for entry in kwargs["strategy_arms"]:
+                if not isinstance(entry, dict):
+                    raise ValueError(
+                        "laser_tuner.strategy_arms entries must be dicts with "
+                        f"'ema_lambda'/'post_balance_factor', got {entry!r}"
+                    )
+                unknown_keys = set(entry) - {"ema_lambda", "post_balance_factor"}
+                if unknown_keys:
+                    raise ValueError(
+                        "laser_tuner.strategy_arms entry has unknown keys "
+                        f"{sorted(unknown_keys)}; valid: ema_lambda, "
+                        "post_balance_factor"
+                    )
+                lam = float(entry.get("ema_lambda", 0.0))
+                if lam < 0.0:
+                    raise ValueError(
+                        f"strategy_arms ema_lambda must be >= 0, got {lam}"
+                    )
+                factor = entry.get("post_balance_factor", None)
+                if factor is not None:
+                    factor = float(factor)
+                    if factor < 1.0:
+                        raise ValueError(
+                            "strategy_arms post_balance_factor must be >= 1.0, "
+                            f"got {factor}"
+                        )
+                parsed.append((lam, factor))
+            if not parsed:
+                raise ValueError("laser_tuner.strategy_arms must be non-empty")
+            if len(set(parsed)) != len(parsed):
+                raise ValueError(
+                    f"laser_tuner.strategy_arms must be unique, got {parsed}"
+                )
+            kwargs["strategy_arms"] = tuple(parsed)
         config = cls(**kwargs)
         if config.interval_steps < 1:
             raise ValueError("laser_tuner.interval_steps must be >= 1")
@@ -227,7 +283,32 @@ class LaserTuner:
             _CTX_DECODE: deque(maxlen=256),
             _CTX_PREFILL: deque(maxlen=256),
         }
-        self._round_robin = list(range(len(config.arms))) * int(
+        # Normalize legacy lambda arms and strategy arms into one arm list.
+        if config.strategy_arms is not None:
+            self._arms = [
+                _StrategyArm(
+                    ema_lambda=lam,
+                    post_balance_capacity=(
+                        factor if factor is not None else float("inf")
+                    ),
+                )
+                for (lam, factor) in config.strategy_arms
+            ]
+        else:
+            self._arms = [
+                _StrategyArm(ema_lambda=float(a), post_balance_capacity=None)
+                for a in config.arms
+            ]
+        self._num_arms = len(self._arms)
+        # True iff some arm turns post-balancing ON at a finite capacity; the
+        # layer only always-launches (and hands over the device capacity
+        # buffer) when this holds.
+        self._tunes_post_balance = any(
+            a.post_balance_capacity is not None
+            and math.isfinite(a.post_balance_capacity)
+            for a in self._arms
+        )
+        self._round_robin = list(range(self._num_arms)) * int(
             config.round_robin_rounds
         )
         self._step = 0
@@ -252,15 +333,24 @@ class LaserTuner:
     def is_active(self) -> bool:
         return self._active
 
+    @property
+    def tunes_post_balance(self) -> bool:
+        """Whether any arm turns post-balancing on at a finite capacity."""
+        return self._tunes_post_balance
+
     def register_layer(self, layer) -> None:
-        """Called by each LASER layer at init. Layers without the
-        continuous integrated cost are skipped (lambda is inert there).
-        A union-batch DP+EP backend (allgather_reducescatter or naive)
-        deactivates the tuner: those ranks must route the gathered union
-        batch identically, and DP ranks cannot be kept in sync."""
+        """Called by each LASER layer at init. A layer is tunable if its cost
+        is continuous (so lambda arms bite) OR the tuner tunes post-balancing
+        and the layer can run it (`_laser_post_balance_capable`); otherwise the
+        arms are inert there and it is skipped. A union-batch DP+EP backend
+        (allgather_reducescatter or naive) deactivates the tuner: those ranks
+        must route the gathered union batch identically, and DP ranks cannot be
+        kept in sync."""
         if not self._active:
             return
-        if not getattr(layer, "_laser_comm_cost_continuous", False):
+        continuous = bool(getattr(layer, "_laser_comm_cost_continuous", False))
+        pb_capable = bool(getattr(layer, "_laser_post_balance_capable", False))
+        if not (continuous or (self._tunes_post_balance and pb_capable)):
             return
         try:
             parallel = getattr(
@@ -421,7 +511,7 @@ class LaserTuner:
         )
         best_idx = 0
         best_score = -float("inf")
-        for arm_idx in range(len(self.config.arms)):
+        for arm_idx in range(self._num_arms):
             score = 0.0
             for ctx, weight in active.items():
                 draw = self._posterior(ctx, arm_idx).sample(self._rng)
@@ -472,13 +562,17 @@ class LaserTuner:
             return self._applied_arm if self._applied_arm is not None else 0
 
     def _apply(self, arm_idx: int) -> None:
-        value = self.config.arms[arm_idx]
+        arm = self._arms[arm_idx]
         alive = []
         for ref in self._layers:
             layer = ref()
             if layer is None:
                 continue
-            layer._laser_set_ema_weight(value)
+            layer._laser_set_ema_weight(arm.ema_lambda)
+            if arm.post_balance_capacity is not None:
+                layer._laser_set_post_balance_capacity(
+                    arm.post_balance_capacity
+                )
             alive.append(ref)
         self._layers = alive
         if not alive:
@@ -498,6 +592,14 @@ class LaserTuner:
     # Logging
     # ------------------------------------------------------------------
 
+    def _arm_label(self, arm_idx: int) -> str:
+        arm = self._arms[arm_idx]
+        if arm.post_balance_capacity is None:
+            return f"l{arm.ema_lambda:g}"
+        if not math.isfinite(arm.post_balance_capacity):
+            return f"l{arm.ema_lambda:g}/pb_off"
+        return f"l{arm.ema_lambda:g}/pb{arm.post_balance_capacity:g}"
+
     def _log_epoch(self) -> None:
         if not self.config.log_file:
             return
@@ -516,8 +618,8 @@ class LaserTuner:
             "step": self._step,
             "epoch": self._epoch,
             "arm": self._applied_arm,
-            "lambda": (
-                self.config.arms[self._applied_arm]
+            "strategy": (
+                self._arm_label(self._applied_arm)
                 if self._applied_arm is not None
                 else None
             ),
@@ -526,7 +628,7 @@ class LaserTuner:
                 for ctx, weight in self._ctx_weight.items()
             },
             "posteriors": {
-                f"{_CTX_NAMES[ctx]}/{self.config.arms[arm]}": {
+                f"{_CTX_NAMES[ctx]}/{self._arm_label(arm)}": {
                     "count": round(p.count, 3),
                     "mean_neg_s_per_token": p.mean,
                 }
@@ -578,7 +680,8 @@ def maybe_init_laser_tuner() -> LaserTuner | None:
     _TUNER = LaserTuner(config)
     logger.info(
         "LASER online tuner enabled: arms=%s interval=%d warmup=%d",
-        config.arms,
+        config.strategy_arms if config.strategy_arms is not None
+        else config.arms,
         config.interval_steps,
         config.warmup_steps,
     )
