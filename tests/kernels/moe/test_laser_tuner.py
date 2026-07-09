@@ -2,11 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Policy-level tests for the LASER online tuner (no GPU, no engine)."""
 
+import math
+import random
+from unittest import mock
+
 import torch
 
 from vllm.model_executor.layers.fused_moe.laser_tuner import (
     LaserTuner,
     LaserTunerConfig,
+    _ArmPosterior,
 )
 
 
@@ -45,6 +50,9 @@ def _make_tuner(**overrides) -> tuple[LaserTuner, _FakeLaserLayer, _FakeClock]:
             "round_robin_rounds": 1,
             "sync_tp": False,
             "seed": 0,
+            # Off by default so behaviour-focused tests are not perturbed by
+            # post-switch sample dropping; the burn-in tests set it back.
+            "burn_in_steps": 0,
             **overrides,
         }
     )
@@ -168,3 +176,151 @@ def test_config_rejects_unknown_keys_and_bad_arms() -> None:
         raise AssertionError("expected empty-arm rejection")
     except ValueError:
         pass
+    try:
+        LaserTunerConfig.from_dict({"arms": [0.5, 0.5, 1.0]})
+        raise AssertionError("expected duplicate-arm rejection")
+    except ValueError:
+        pass
+    try:
+        LaserTunerConfig.from_dict({"decode_query_len_threshold": 0})
+        raise AssertionError("expected decode_query_len_threshold rejection")
+    except ValueError:
+        pass
+    try:
+        LaserTunerConfig.from_dict({"burn_in_steps": -1})
+        raise AssertionError("expected negative burn_in_steps rejection")
+    except ValueError:
+        pass
+
+
+def test_naive_dp_registration_deactivates_tuner() -> None:
+    # The 'naive' backend is also a non-modular DP+EP union-batch path, so
+    # per-rank lambda would corrupt the combine (see allgather_reducescatter).
+    class _Parallel:
+        all2all_backend = "naive"
+
+    class _MoEConfig:
+        moe_parallel_config = _Parallel()
+
+    class _NaiveLayer(_FakeLaserLayer):
+        dp_size = 2
+        moe_config = _MoEConfig()
+
+    config = LaserTunerConfig.from_dict({"interval_steps": 8})
+    tuner = LaserTuner(config, clock=_FakeClock())
+    tuner.register_layer(_NaiveLayer())
+    assert not tuner.is_active
+
+
+def test_token_weighting_makes_mean_throughput_correct() -> None:
+    # A 1-token step at 10 s/token and a 100-token step at 1 s/token: the
+    # throughput-correct mean is total_time / total_tokens, NOT the
+    # equal-weight average of the two ratios (-5.5).
+    posterior = _ArmPosterior()
+    posterior.update(-10.0, weight=1.0)
+    posterior.update(-1.0, weight=100.0)
+    expected = -(10.0 * 1 + 1.0 * 100) / (1 + 100)
+    assert abs(posterior.mean - expected) < 1e-9
+    assert abs((-5.5) - posterior.mean) > 1.0  # far from equal-weight mean
+
+
+def test_decayed_posterior_stays_seen() -> None:
+    # A measured arm must not flip back to the optimistic "unseen" state
+    # just because its discounted count decayed below 1.0.
+    posterior = _ArmPosterior()
+    posterior.update(-1.0, weight=64.0)
+    for _ in range(50):
+        posterior.discount(0.5)
+    assert posterior.count < 1.0
+    assert posterior.seen
+    assert not math.isinf(posterior.sample(random.Random(0)))
+
+
+def test_decayed_context_does_not_pin_arm() -> None:
+    # A prefill burst seeds the prefill context, then a long decode-only
+    # run follows. The decayed prefill posteriors must NOT hijack the
+    # decision (old behaviour: they read as "unseen" -> inf -> pinned the
+    # lowest-index arm forever). The tuner should still converge to the
+    # decode-optimal arm.
+    tuner, layer, clock = _make_tuner(arms=[0.0, 1.0], discount=0.9)
+    _run_steps(tuner, layer, clock, 2 * 8, 4096, lambda lam: 0.2)  # prefill
+
+    def decode_time(lam: float) -> float:
+        return 64 * (0.5e-3 if lam == 1.0 else 1.0e-3)
+
+    _run_steps(tuner, layer, clock, 30 * 8, 64, decode_time)  # decode-only
+    assert layer.laser_ema_weight.item() == 1.0
+    assert layer.applied[-5:] == [1.0] * 5
+
+
+def test_outlier_filter_recovers_after_regime_shift() -> None:
+    # A persistent slowdown must not freeze the reward stream: the median
+    # window tracks it (always-append) and recording resumes.
+    tuner, layer, clock = _make_tuner()
+    _run_steps(tuner, layer, clock, 4 * 8, 64, lambda lam: 64 * 1e-3)
+    fast_count = sum(p.count for p in tuner._posteriors.values())
+    # 10x persistent slowdown (batch/regime shift), well above outlier_factor.
+    _run_steps(tuner, layer, clock, 8 * 8, 64, lambda lam: 64 * 10e-3)
+    slow_count = sum(p.count for p in tuner._posteriors.values())
+    assert slow_count > fast_count + 8
+
+
+def test_burn_in_drops_post_switch_samples() -> None:
+    # Every round-robin epoch switches the arm, so burn-in fires each epoch
+    # and fewer samples are recorded than with burn-in off.
+    steps = 6 * 8
+    t0, l0, c0 = _make_tuner(
+        arms=[0.0, 1.0], round_robin_rounds=3, burn_in_steps=0
+    )
+    _run_steps(t0, l0, c0, steps, 64, lambda lam: 0.01)
+    n0 = sum(p.count for p in t0._posteriors.values())
+    t3, l3, c3 = _make_tuner(
+        arms=[0.0, 1.0], round_robin_rounds=3, burn_in_steps=3
+    )
+    _run_steps(t3, l3, c3, steps, 64, lambda lam: 0.01)
+    n3 = sum(p.count for p in t3._posteriors.values())
+    assert n3 < n0
+
+
+def test_per_request_context_classification() -> None:
+    # Total tokens can exceed decode_token_threshold on a busy decode batch
+    # (or with speculative draft tokens); classification by tokens-per-req
+    # keeps it in the decode context.
+    tuner, layer, clock = _make_tuner(
+        arms=[1.0],
+        round_robin_rounds=1,
+        interval_steps=1,
+        decode_query_len_threshold=8,
+        decode_token_threshold=256,
+    )
+    for _ in range(4):  # 3 tokens/req -> decode, though 300 > 256
+        tuner.on_step(300, num_reqs=100)
+        clock.advance(0.01)
+    assert {ctx for (ctx, _arm) in tuner._posteriors} == {0}
+    for _ in range(4):  # 30 tokens/req -> prefill
+        tuner.on_step(300, num_reqs=10)
+        clock.advance(0.01)
+    assert {ctx for (ctx, _arm) in tuner._posteriors} == {0, 1}
+
+
+def test_zero_token_steps_do_not_advance_epoch() -> None:
+    tuner, layer, clock = _make_tuner(warmup_steps=0, interval_steps=4)
+    _run_steps(tuner, layer, clock, 20, 0, lambda lam: 0.05)
+    assert layer.applied == []  # no epoch boundary reached on empty steps
+    assert tuner._step == 0
+
+
+def test_tp_sync_failure_deactivates_tuner() -> None:
+    tuner, layer, clock = _make_tuner(sync_tp=True)
+    with (
+        mock.patch("torch.distributed.is_initialized", return_value=True),
+        mock.patch(
+            "vllm.distributed.parallel_state.get_tp_group",
+            side_effect=RuntimeError("boom"),
+        ),
+    ):
+        result = tuner._sync_decision(1)
+    # Deactivate rather than diverge lambda across TP ranks; fall back to a
+    # deterministic arm (index 0, since none was applied yet).
+    assert not tuner.is_active
+    assert result == 0

@@ -2679,7 +2679,10 @@ class GPUModelRunner(
         # device-side lambda buffers that captured graphs read at replay.
         laser_tuner = get_laser_tuner()
         if laser_tuner is not None:
-            laser_tuner.on_step(num_scheduled_tokens)
+            laser_tuner.on_step(
+                num_scheduled_tokens,
+                num_reqs=len(scheduler_output.num_scheduled_tokens),
+            )
         with record_function_or_nullcontext("gpu_model_runner: preprocess"):
             with self.synchronize_input_prep():
                 # Update persistent batch states.
