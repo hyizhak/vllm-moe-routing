@@ -12,7 +12,7 @@ CONFIG_FILE = "combos.yaml"
 
 def run_benchmark(common_args, result_dir, dataset, dataset_path,
                   input_len, output_len, concurrency, num_prompts, arrival_rate=0,
-                  warmup_prompts=0, request_duration=None):
+                  warmup_prompts=0, request_duration=None, imbalance=None):
     """Run benchmark for a single combination of parameters."""
     args = common_args.copy()
     args += ["--dataset-name", dataset]
@@ -20,8 +20,11 @@ def run_benchmark(common_args, result_dir, dataset, dataset_path,
     if dataset_path:
         args += ["--dataset-path", dataset_path]
 
-    if dataset == "random":
+    if dataset in ("random", "imbalanced-random"):
         args += ["--random-input-len", str(input_len), "--random-output-len", str(output_len)]
+        if dataset == "imbalanced-random":
+            # Token-distribution skew that drives MoE expert-load imbalance.
+            args += ["--imbalance", str(imbalance)]
     elif dataset == "sharegpt":
         input_len, output_len = 0, 0  # ShareGPT dataset defines its own lengths
     elif dataset == "hf":
@@ -45,6 +48,9 @@ def run_benchmark(common_args, result_dir, dataset, dataset_path,
 
     dataset_tag = dataset_path if dataset == "hf" else dataset
     dataset_tag = dataset_tag.replace("/", "_").replace("\\", "_").replace(" ", "_")
+    if dataset == "imbalanced-random":
+        # Keep runs at different imbalance levels in separate files.
+        dataset_tag = f"{dataset_tag}_imb{imbalance}"
     args += ["--metadata", f"dataset={dataset_tag}"]
 
     outfile = os.path.join(
@@ -177,19 +183,32 @@ def main():
     if save_detailed:
         common_args += ["--save-detailed"]
 
-    for dataset, dataset_path in datasets:
-        for input_len, output_len in io_pairs:
-            for concurrency, num_prompts in cp_pairs:
-                for arrival_rate in arrival_rates:
-                    run_benchmark(
-                        common_args, result_dir,
-                        dataset, dataset_path,
-                        input_len, output_len,
-                        concurrency, num_prompts,
-                        arrival_rate,
-                        warmup_prompts,
-                        request_duration,
-                    )
+    for entry in datasets:
+        # Dataset entries are [name, path] or, for imbalanced-random, an
+        # optional 3rd field [name, path, imbalance] where imbalance is a
+        # float in [0, 1] or a list of floats to sweep.
+        dataset, dataset_path = entry[0], entry[1]
+        imbalance_values = entry[2] if len(entry) > 2 else 0.9
+        if not isinstance(imbalance_values, (list, tuple)):
+            imbalance_values = [imbalance_values]
+        # Non-imbalanced datasets ignore imbalance; run them exactly once.
+        if dataset != "imbalanced-random":
+            imbalance_values = [None]
+
+        for imbalance in imbalance_values:
+            for input_len, output_len in io_pairs:
+                for concurrency, num_prompts in cp_pairs:
+                    for arrival_rate in arrival_rates:
+                        run_benchmark(
+                            common_args, result_dir,
+                            dataset, dataset_path,
+                            input_len, output_len,
+                            concurrency, num_prompts,
+                            arrival_rate,
+                            warmup_prompts,
+                            request_duration,
+                            imbalance,
+                        )
 
 
 if __name__ == "__main__":

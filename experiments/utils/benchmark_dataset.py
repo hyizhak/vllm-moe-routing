@@ -38,6 +38,11 @@ from vllm.multimodal import MultiModalDataDict
 from vllm.transformers_utils.tokenizer import AnyTokenizer, get_tokenizer
 
 from dataset_utils import format_gsm8k_prompt, format_gsm8k_8shot_prompt, format_humaneval_prompt
+from gen_imbalanced_dataset import (
+    ImbalanceConfig,
+    choose_hot_tokens,
+    sample_prompt_token_ids,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -362,6 +367,85 @@ class RandomDataset(BenchmarkDataset):
                     prompt=prompt,
                     prompt_len=total_input_len,
                     expected_output_len=int(output_lens[i]),
+                )
+            )
+        return requests
+
+
+# -----------------------------------------------------------------------------
+# Imbalanced Random Dataset Implementation (Synthetic, MoE load-skewed)
+# -----------------------------------------------------------------------------
+
+
+class ImbalancedRandomDataset(BenchmarkDataset):
+    """Synthetic dataset that induces imbalanced MoE expert load.
+
+    Like `RandomDataset`, but a fraction `imbalance` of every prompt's token
+    positions are set to a fixed hot token, so those positions all route to the
+    same top-k experts (hot experts / GPU load imbalance). The remaining
+    positions are uniform-random over the vocab, so their routing stays
+    balanced.
+
+    Knobs:
+      input_len      : target prompt length in tokens.
+      range_ratio    : per-request length jitter (same semantics as Random).
+      imbalance      : fraction x in [0,1] of tokens set to a hot token.
+                       0 = all random (balanced), 1 = all hot (max imbalance).
+      num_hot_tokens : size of the shared hot-token set (1 = single top-k).
+    """
+
+    DEFAULT_INPUT_LEN = 1024
+    DEFAULT_OUTPUT_LEN = 128
+    DEFAULT_RANGE_RATIO = 0.0
+    DEFAULT_IMBALANCE = 0.9
+    DEFAULT_NUM_HOT_TOKENS = 1
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+
+    def sample(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        num_requests: int,
+        input_len: int = DEFAULT_INPUT_LEN,
+        output_len: int = DEFAULT_OUTPUT_LEN,
+        range_ratio: float = DEFAULT_RANGE_RATIO,
+        imbalance: float = DEFAULT_IMBALANCE,
+        num_hot_tokens: int = DEFAULT_NUM_HOT_TOKENS,
+        **kwargs,
+    ) -> list[SampleRequest]:
+        assert range_ratio < 1.0, (
+            "range_ratio must be < 1.0 to ensure a valid sampling range"
+        )
+        rng = np.random.default_rng(self.random_seed)
+
+        vocab_size = tokenizer.vocab_size
+        num_special_tokens = tokenizer.num_special_tokens_to_add()
+
+        cfg = ImbalanceConfig(imbalance=imbalance, num_hot_tokens=num_hot_tokens)
+        hot_token_ids = choose_hot_tokens(vocab_size, cfg.num_hot_tokens, rng)
+
+        input_low = int(input_len * (1 - range_ratio))
+        input_high = int(input_len * (1 + range_ratio))
+        input_lens = rng.integers(input_low, input_high + 1, size=num_requests)
+
+        requests: list[SampleRequest] = []
+        for i in range(num_requests):
+            real_input_len = max(1, int(input_lens[i]) - num_special_tokens)
+            token_ids = sample_prompt_token_ids(
+                real_input_len, vocab_size, hot_token_ids, cfg.imbalance, rng
+            ).tolist()
+            prompt = tokenizer.decode(token_ids)
+            # Re-encode/truncate to keep the realized token count on target.
+            re_encoded = tokenizer.encode(prompt, add_special_tokens=False)[
+                :real_input_len
+            ]
+            prompt = tokenizer.decode(re_encoded)
+            requests.append(
+                SampleRequest(
+                    prompt=prompt,
+                    prompt_len=len(re_encoded),
+                    expected_output_len=int(output_len),
                 )
             )
         return requests

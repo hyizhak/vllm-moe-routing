@@ -66,6 +66,7 @@ from benchmark_dataset import (
     HuggingFaceDataset,
     GSM8KDataset,
     HumanEvalDataset,
+    ImbalancedRandomDataset,
     InstructCoderDataset,
     MTBenchDataset,
     NextEditPredictionDataset,
@@ -952,6 +953,17 @@ def main(args: argparse.Namespace):
                 output_len=args.random_output_len,
                 range_ratio=args.random_range_ratio,
             ),
+            "imbalanced-random": lambda: ImbalancedRandomDataset(
+                random_seed=args.seed, dataset_path=args.dataset_path
+            ).sample(
+                tokenizer=tokenizer,
+                num_requests=args.num_prompts,
+                input_len=args.random_input_len,
+                output_len=args.random_output_len,
+                range_ratio=args.random_range_ratio,
+                imbalance=args.imbalance,
+                num_hot_tokens=args.imbalance_num_hot_tokens,
+            ),
         }
 
         try:
@@ -1110,7 +1122,7 @@ if __name__ == "__main__":
         "--dataset-name",
         type=str,
         default="sharegpt",
-        choices=["sharegpt", "burstgpt", "sonnet", "random", "hf"],
+        choices=["sharegpt", "burstgpt", "sonnet", "random", "imbalanced-random", "hf"],
         help="Name of the dataset to benchmark on.",
     )
     parser.add_argument(
@@ -1357,6 +1369,26 @@ if __name__ == "__main__":
             "context length sampled from [input_len * (1 - range_ratio), "
             "input_len * (1 + range_ratio)]."
         ),
+    )
+
+    imbalance_group = parser.add_argument_group("imbalanced-random dataset options")
+    imbalance_group.add_argument(
+        "--imbalance",
+        type=float,
+        default=0.9,
+        help="Fraction x in [0, 1] of token positions set to a hot token for "
+        "the 'imbalanced-random' dataset. Those tokens all route to the same "
+        "top-k experts (hot experts / GPU load imbalance); the rest are "
+        "uniform-random (balanced). 0 = balanced, 1 = all hot. Reuses "
+        "--random-input-len / --random-output-len / --random-range-ratio for "
+        "length control.",
+    )
+    imbalance_group.add_argument(
+        "--imbalance-num-hot-tokens",
+        type=int,
+        default=1,
+        help="Size of the shared hot-token set. 1 => all hot tokens route to a "
+        "single top-k; >1 spreads the hot mass over a few expert groups.",
     )
 
     hf_group = parser.add_argument_group("hf dataset options")
