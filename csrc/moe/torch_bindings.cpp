@@ -22,7 +22,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
       "bool t_fix_use_topk_ref=False, bool post_balance=False, "
       "float post_balance_capacity_factor=1.25, "
       "int post_balance_num_ranks=0, "
-      "Tensor? post_balance_expert_ranks=None) -> ()");
+      "Tensor? post_balance_expert_ranks=None, "
+      "Tensor? post_balance_capacity=None) -> ()");
   m.impl("laser_routing", torch::kCUDA, &laser_routing);
 
   // Calculate the result of moe by summing up the partial results

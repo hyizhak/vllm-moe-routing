@@ -23,7 +23,8 @@ void laser_routing(torch::Tensor& topk_weights, torch::Tensor& topk_indices,
                    double token_tier_inter, bool t_fix_use_topk_ref,
                    bool post_balance, double post_balance_capacity_factor,
                    int64_t post_balance_num_ranks,
-                   const std::optional<torch::Tensor>& post_balance_expert_ranks);
+                   const std::optional<torch::Tensor>& post_balance_expert_ranks,
+                   const std::optional<torch::Tensor>& post_balance_capacity);
 
 void moe_sum(torch::Tensor& input, torch::Tensor& output);
 

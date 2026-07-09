@@ -1989,6 +1989,7 @@ def laser_routing(
     post_balance_capacity_factor: float = 1.25,
     post_balance_num_ranks: int = 0,
     post_balance_expert_ranks: torch.Tensor | None = None,
+    post_balance_capacity: torch.Tensor | None = None,
 ) -> None:
     if expert_locality_ranks is None:
         expert_locality_ranks = torch.empty(
@@ -2029,6 +2030,7 @@ def laser_routing(
         post_balance_capacity_factor,
         post_balance_num_ranks,
         post_balance_expert_ranks,
+        post_balance_capacity,
     )
 
 
