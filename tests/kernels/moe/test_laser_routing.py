@@ -5,6 +5,8 @@
 Run `pytest tests/kernels/moe/test_laser_routing.py`.
 """
 
+import math
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -268,3 +270,102 @@ def test_laser_routing_hierarchical_token_tiers(
     per_expert = run(expected_costs, False, None, (0.0, 1.0, 1.0))
     for a, b in zip(hier, per_expert):
         torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+
+def _laser_rank_loads(
+    topk_ids: torch.Tensor,
+    rank_of_expert: torch.Tensor,
+    num_ranks: int,
+) -> torch.Tensor:
+    ranks = rank_of_expert[topk_ids.reshape(-1).long()]
+    return torch.bincount(ranks.long(), minlength=num_ranks)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not torch.cuda.is_available(),
+    reason="This test requires a CUDA platform with an available GPU.",
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("capacity_factor", [1.0, 1.25, 2.0])
+def test_laser_post_balance_caps_heavy_ranks(dtype, capacity_factor):
+    """Post-balancing on the comm-only fast path must drive every EP rank's
+    token load down to capacity while preserving distinct top-k experts."""
+    current_platform.seed_everything(0)
+    device = "cuda"
+    num_tokens = 64
+    num_experts = 16
+    num_ranks = 4
+    experts_per_rank = num_experts // num_ranks
+    top_k = 2
+
+    # Contiguous placement: experts [0..3]->rank0, [4..7]->rank1, ...
+    rank_of_expert = (
+        torch.arange(num_experts, device=device, dtype=torch.int32)
+        // experts_per_rank
+    )
+
+    # Logits that force plain top-2 = {0, 1} (both on rank 0) for every token,
+    # with per-token noise so the shed-lowest-prob selection is well defined.
+    gating = torch.randn(num_tokens, num_experts, device=device, dtype=dtype)
+    gating[:, 0] += 20.0
+    gating[:, 1] += 18.0
+    gating = gating.contiguous()
+
+    zeros_e = torch.zeros(num_experts, device=device, dtype=torch.float32)
+
+    def route(post_balance: bool):
+        topk_weights = torch.empty(
+            (num_tokens, top_k), device=device, dtype=torch.float32
+        )
+        topk_ids = torch.empty(
+            (num_tokens, top_k), device=device, dtype=torch.int32
+        )
+        counts = torch.zeros(num_experts, device=device, dtype=torch.float32)
+        ops.laser_routing(
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            counts=counts,
+            gating_output=gating,
+            loads=zeros_e,
+            locality_costs=zeros_e,
+            select_noise=gating,
+            subsample_noise=gating,
+            top_k=top_k,
+            max_candidates=num_experts,
+            m_choices=num_experts,
+            epsilon_high=1.0,
+            t_fix=0.0,
+            load_scale_factor=0.0,  # -> comm-only fast path
+            locality_penalty_scale=0.0,
+            is_random_mode=False,
+            post_balance=post_balance,
+            post_balance_capacity_factor=capacity_factor,
+            post_balance_num_ranks=num_ranks,
+            post_balance_expert_ranks=rank_of_expert,
+        )
+        return topk_weights, topk_ids
+
+    _, baseline_ids = route(post_balance=False)
+    balanced_weights, balanced_ids = route(post_balance=True)
+
+    # Baseline: rank 0 is massively overloaded (every token routes to {0, 1}).
+    baseline_loads = _laser_rank_loads(baseline_ids, rank_of_expert, num_ranks)
+    assert baseline_loads[0].item() == num_tokens * top_k
+
+    total = num_tokens * top_k
+    cap = math.ceil(capacity_factor * total / num_ranks)
+    balanced_loads = _laser_rank_loads(balanced_ids, rank_of_expert, num_ranks)
+
+    # Every rank at or below capacity, nothing lost, still top-k experts.
+    assert int(balanced_loads.max().item()) <= cap
+    assert int(balanced_loads.sum().item()) == total
+    assert balanced_ids.min().item() >= 0
+    assert balanced_ids.max().item() < num_experts
+    for row in balanced_ids.tolist():
+        assert len(set(row)) == top_k
+    assert torch.isfinite(balanced_weights).all()
+    assert (balanced_weights >= 0).all()
+
+    # Deterministic: identical inputs must give identical redirects.
+    _, balanced_ids2 = route(post_balance=True)
+    torch.testing.assert_close(balanced_ids, balanced_ids2, atol=0, rtol=0)

@@ -19,7 +19,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
       "bool use_token_locality, int scoring_func, "
       "Tensor? rank_node_ids=None, float token_tier_local=0., "
       "float token_tier_intra=1., float token_tier_inter=1., "
-      "bool t_fix_use_topk_ref=False) -> ()");
+      "bool t_fix_use_topk_ref=False, bool post_balance=False, "
+      "float post_balance_capacity_factor=1.25, "
+      "int post_balance_num_ranks=0, "
+      "Tensor? post_balance_expert_ranks=None) -> ()");
   m.impl("laser_routing", torch::kCUDA, &laser_routing);
 
   // Calculate the result of moe by summing up the partial results

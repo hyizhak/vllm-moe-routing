@@ -2176,6 +2176,10 @@ class LaserRoutingMixin:
     _laser_penalty_numerator = 0.0
     _laser_dynamic_load_scale = 0.0
     _laser_load_use_ep_rank = False
+    _laser_post_balance = False
+    _laser_post_balance_factor = 1.25
+    _laser_post_balance_num_ranks = 1
+    _laser_expert_ep_ranks_i32_ref = None
     _laser_comm_cost_continuous = False
     _laser_cost_quantum = 0.0625
     _laser_ema_weight = 0.0
@@ -2538,6 +2542,19 @@ class LaserRoutingMixin:
                 persistent=False,
             )
         self._laser_expert_ep_ranks_ref = None
+        # int32 sibling of laser_expert_ep_ranks: the post-balance CUDA op
+        # reads owner ranks as int32 [num_experts] (the int64 buffer above is
+        # kept for scatter_add_/gather index math).
+        ep_owner_ranks_i32 = ep_owner_ranks.to(dtype=torch.int32)
+        if hasattr(self, "laser_expert_ep_ranks_i32"):
+            self.laser_expert_ep_ranks_i32.copy_(ep_owner_ranks_i32)
+        else:
+            self.register_buffer(
+                "laser_expert_ep_ranks_i32",
+                ep_owner_ranks_i32,
+                persistent=False,
+            )
+        self._laser_expert_ep_ranks_i32_ref = None
 
         # Continuous-mode state (lazily registered like the buffer above).
         # laser_comm_base_costs holds the raw (unquantized) comm costs;
@@ -2758,6 +2775,32 @@ class LaserRoutingMixin:
             load_granularity == "ep_rank"
             and int(getattr(self, "ep_size", 1)) > 1
         )
+        # Post-balancing: hard rank rebalance after assignment (see
+        # LaserConfig.post_balance). Only meaningful with real EP (ep_size >
+        # 1), and only wired into the single-launch comm-only CUDA fast path
+        # below — a chunked call sees a token subset and cannot compute
+        # global per-rank load. Rank granularity is the physical EP rank.
+        ep_size = int(getattr(self, "ep_size", 1))
+        post_balance_factor = float(
+            getattr(cfg, "post_balance_capacity_factor", 1.25)
+        )
+        if post_balance_factor < 1.0:
+            raise ValueError(
+                "post_balance_capacity_factor must be >= 1.0, got "
+                f"{post_balance_factor}"
+            )
+        self._laser_post_balance = (
+            bool(getattr(cfg, "post_balance", False)) and ep_size > 1
+        )
+        self._laser_post_balance_factor = post_balance_factor
+        self._laser_post_balance_num_ranks = ep_size
+        if bool(getattr(cfg, "post_balance", False)) and not comm_cost_only:
+            logger.warning_once(
+                "[%s] post_balance is set but comm_cost_only is not; "
+                "post-balancing only runs on the single-launch comm-only "
+                "CUDA fast path and will be inactive here.",
+                self.__class__.__name__,
+            )
         self._laser_comm_cost_continuous = self._laser_continuous_enabled()
         cost_quantum = float(getattr(cfg, "cost_quantum", 0.0625))
         if cost_quantum <= 0.0:
@@ -3582,6 +3625,21 @@ class LaserRoutingMixin:
                         )
                         self._laser_seed_counter_ref = subsample_noise_c
 
+                # Post-balancing reads owner EP ranks as int32 [num_experts];
+                # None disables the stage inside the op.
+                pb_expert_ranks = None
+                if self._laser_post_balance:
+                    pb_expert_ranks = self._laser_expert_ep_ranks_i32_ref
+                    if (
+                        pb_expert_ranks is None
+                        or pb_expert_ranks.device != device
+                    ):
+                        pb_expert_ranks = self._laser_runtime_buffer(
+                            "laser_expert_ep_ranks_i32",
+                            device,
+                        )
+                        self._laser_expert_ep_ranks_i32_ref = pb_expert_ranks
+
                 # Positional call into the raw op (see torch_bindings.cpp);
                 # bypasses the kwargs wrapper on the per-layer hot path.
                 self._laser_cuda_op(
@@ -3608,6 +3666,10 @@ class LaserRoutingMixin:
                     self._laser_token_rank_node_ids,
                     *self._laser_token_tiers,
                     self._laser_t_fix_use_topk,
+                    self._laser_post_balance,
+                    self._laser_post_balance_factor,
+                    self._laser_post_balance_num_ranks,
+                    pb_expert_ranks,
                 )
                 if renormalize:
                     row_sums = self._get_laser_exact_scratch(

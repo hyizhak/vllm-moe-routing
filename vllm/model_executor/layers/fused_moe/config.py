@@ -1046,6 +1046,21 @@ class LaserConfig:
             cost. Cost differences below this are considered equal and
             resolved by the gating score; differences above it always win
             regardless of score. Default 1/16.
+        post_balance (bool): Enable the post-balancing stage. After the
+            normal assignment (comm-only or any other LASER mode) is
+            finalized, a hard rebalance runs inside the same CUDA op: every
+            EP rank whose token load exceeds capacity =
+            ceil(post_balance_capacity_factor * mean_rank_load) sheds its
+            excess LOWEST-gating-prob tokens, water-filled into the
+            least-loaded ranks (each moved token re-pointed at its
+            best-scoring expert on the destination rank). It is a rank-local,
+            deterministic function of this call's assignment (no cross-rank
+            sync). Only takes effect on the single-launch comm-only CUDA fast
+            path and when ep_size > 1; a no-op otherwise.
+        post_balance_capacity_factor (float): Capacity multiple of the mean
+            per-rank load above which a rank is "too heavy" and sheds excess.
+            Must be >= 1.0 (a value below the mean cannot be satisfied by the
+            water-fill). Default 1.25.
     """
     epsilon_high: float = 0.7
     t_fix: float = 0.
@@ -1068,6 +1083,8 @@ class LaserConfig:
     load_ema_only: bool = False
     load_ema_weight: float = 0.0
     cost_quantum: float = 0.0625
+    post_balance: bool = False
+    post_balance_capacity_factor: float = 1.25
 
 
 COMM_COST_TIER_NAMES = ("local", "intra_node", "inter_node")
