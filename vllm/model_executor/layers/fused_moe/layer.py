@@ -2177,8 +2177,10 @@ class LaserRoutingMixin:
     _laser_dynamic_load_scale = 0.0
     _laser_load_use_ep_rank = False
     _laser_post_balance = False
-    _laser_post_balance_factor = 1.25
+    _laser_post_balance_factor = 1.1
     _laser_post_balance_num_ranks = 1
+    _laser_post_balance_max_candidates = 0
+    _laser_post_balance_m_choices = 0
     _laser_post_balance_capable = False
     _laser_post_balance_tuned = False
     _laser_expert_ep_ranks_i32_ref = None
@@ -2617,7 +2619,7 @@ class LaserRoutingMixin:
         # _laser_rebuild_routing_plan resets it to +inf (post-balance off) so an
         # un-applied/deactivated tuner is a no-op rather than a surprise rebalance.
         pb_capacity_value = float(
-            getattr(self.laser_config, "post_balance_capacity_factor", 1.25)
+            getattr(self.laser_config, "post_balance_capacity_factor", 1.1)
         )
         if hasattr(self, "laser_post_balance_capacity"):
             self.laser_post_balance_capacity.fill_(pb_capacity_value)
@@ -2774,9 +2776,10 @@ class LaserRoutingMixin:
                     "comm_cost_tiers/comm_cost_profile have no effect — "
                     "remove them (or drop load_ema_only)"
                 )
-        # post_balance_only == "plain top-k, then balance": a self-contained
-        # mode whose assignment must stay plain top-k, so it is incompatible
-        # with anything that reshapes the assignment (comm term / load-EMA).
+        # post_balance_only == "plain top-k assignment, then balance within
+        # the configured LASER candidate pool": a self-contained mode whose
+        # first-stage assignment must stay plain top-k, so it is incompatible
+        # with comm/load terms that reshape that assignment.
         post_balance_only = bool(getattr(cfg, "post_balance_only", False))
         if post_balance_only:
             if ema_load_only:
@@ -2786,7 +2789,7 @@ class LaserRoutingMixin:
                 )
             if getattr(cfg, "enable_locality", None) is True:
                 raise ValueError(
-                    "post_balance_only routes plain top-k with no comm term; "
+                    "post_balance_only assigns plain top-k with no comm term; "
                     "remove enable_locality: true (or drop post_balance_only)"
                 )
             if (
@@ -2794,7 +2797,7 @@ class LaserRoutingMixin:
                 or getattr(cfg, "comm_cost_profile", None)
             ):
                 raise ValueError(
-                    "post_balance_only routes plain top-k with no comm term; "
+                    "post_balance_only assigns plain top-k with no comm term; "
                     "comm_cost_tiers/comm_cost_profile have no effect — "
                     "remove them (or drop post_balance_only)"
                 )
@@ -2803,7 +2806,7 @@ class LaserRoutingMixin:
                 or float(getattr(cfg, "load_ema_weight", 0.0)) > 0.0
             ):
                 raise ValueError(
-                    "post_balance_only routes plain top-k with no load-EMA "
+                    "post_balance_only assigns plain top-k with no load-EMA "
                     "term; remove comm_cost_continuous/load_ema_weight (or "
                     "drop post_balance_only)"
                 )
@@ -2827,15 +2830,19 @@ class LaserRoutingMixin:
             )
         self._laser_t_fix_use_topk = t_fix_reference == "topk"
         self._laser_chunk_size = int(getattr(cfg, "chunk_size", 0))
-        self._laser_max_candidates = int(cfg.max_candidates)
-        self._laser_m_choices = int(cfg.m_choices)
+        configured_max_candidates = int(cfg.max_candidates)
+        self._laser_max_candidates = configured_max_candidates
+        configured_m_choices = int(cfg.m_choices)
+        self._laser_m_choices = configured_m_choices
+        self._laser_post_balance_max_candidates = configured_max_candidates
+        self._laser_post_balance_m_choices = configured_max_candidates
         if post_balance_only:
-            # Force a plain top-k assignment: with candidate pool and subset
-            # both clamped up to top_k in laser_routing (c_param == m_param ==
-            # top_k) and no comm/EMA term, the kernel selects the top_k
-            # experts by gating prob — standard routing — before rebalancing.
+            # Force a plain top-k assignment, while preserving the configured
+            # LASER candidate width for the post-balance move pool. The CUDA op
+            # takes these as separate parameters.
             self._laser_max_candidates = 1
             self._laser_m_choices = 1
+            self._laser_post_balance_m_choices = configured_m_choices
         load_granularity = getattr(cfg, "load_granularity", "ep_rank")
         if load_granularity not in ("expert", "ep_rank"):
             raise ValueError(
@@ -2853,7 +2860,7 @@ class LaserRoutingMixin:
         # global per-rank load. Rank granularity is the physical EP rank.
         ep_size = int(getattr(self, "ep_size", 1))
         post_balance_factor = float(
-            getattr(cfg, "post_balance_capacity_factor", 1.25)
+            getattr(cfg, "post_balance_capacity_factor", 1.1)
         )
         if post_balance_factor < 1.0:
             raise ValueError(
@@ -3595,8 +3602,15 @@ class LaserRoutingMixin:
 
         c_param = max(topk, min(self._laser_max_candidates, E))
         m_param = max(topk, min(self._laser_m_choices, c_param))
+        pb_c_param = max(topk, min(self._laser_post_balance_max_candidates, E))
+        pb_m_param = max(
+            topk, min(self._laser_post_balance_m_choices, pb_c_param)
+        )
 
         use_all_laser_candidates = comm_cost_only and m_param >= c_param
+        post_balance_needs_subsample = (
+            self._laser_post_balance and pb_m_param < pb_c_param
+        )
         if comm_cost_only:
             routing_chunk_size = M if M > 0 else 1
         else:
@@ -3743,9 +3757,19 @@ class LaserRoutingMixin:
 
                 # contiguous() returns the same tensor when already contiguous.
                 gating_output_c = gating_output.contiguous()
-                if use_all_laser_candidates:
+                # When post-balancing uses a different C/M pool than the
+                # top-k assignment, use the generated device-counter path. A
+                # compact noise tensor has only one row stride, so it cannot
+                # safely serve two different candidate widths in one op call.
+                force_generated_subsample = post_balance_needs_subsample and (
+                    pb_c_param != c_param or pb_m_param != m_param
+                )
+                if use_all_laser_candidates and not post_balance_needs_subsample:
                     subsample_noise_c = gating_output_c
-                elif self._laser_torch_subsample_noise:
+                elif (
+                    self._laser_torch_subsample_noise
+                    and not force_generated_subsample
+                ):
                     subsample_noise_c = self._get_laser_scratch(
                         "_laser_subsample_noise_cache",
                         (self._laser_scratch_rows(M, device), c_param),
@@ -3823,6 +3847,8 @@ class LaserRoutingMixin:
                     self._laser_post_balance_num_ranks,
                     pb_expert_ranks,
                     pb_capacity,
+                    pb_c_param,
+                    pb_m_param,
                 )
                 if renormalize:
                     row_sums = self._get_laser_exact_scratch(

@@ -1986,10 +1986,12 @@ def laser_routing(
     token_tier_inter: float = 1.0,
     t_fix_use_topk_ref: bool = False,
     post_balance: bool = False,
-    post_balance_capacity_factor: float = 1.25,
+    post_balance_capacity_factor: float = 1.1,
     post_balance_num_ranks: int = 0,
     post_balance_expert_ranks: torch.Tensor | None = None,
     post_balance_capacity: torch.Tensor | None = None,
+    post_balance_max_candidates: int = 0,
+    post_balance_m_choices: int = 0,
 ) -> None:
     if expert_locality_ranks is None:
         expert_locality_ranks = torch.empty(
@@ -2031,6 +2033,8 @@ def laser_routing(
         post_balance_num_ranks,
         post_balance_expert_ranks,
         post_balance_capacity,
+        post_balance_max_candidates,
+        post_balance_m_choices,
     )
 
 
