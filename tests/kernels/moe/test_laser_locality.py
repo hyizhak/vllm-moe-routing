@@ -61,6 +61,7 @@ class _DummyLaserRouter(LaserRoutingMixin, torch.nn.Module):
         load_scale_factor: float = 1.0,
         log_metrics: bool = False,
         dp_rank: int = 0,
+        laser_config_overrides: dict | None = None,
     ):
         torch.nn.Module.__init__(self)
         self.global_num_experts = num_experts
@@ -76,7 +77,7 @@ class _DummyLaserRouter(LaserRoutingMixin, torch.nn.Module):
             use_all2all_kernels,
             "allgather_reducescatter" if use_all2all_kernels else None,
         )
-        self.laser_config = LaserConfig(
+        laser_config_kwargs = dict(
             epsilon_high=epsilon_high,
             t_fix=0.0,
             max_candidates=num_experts,
@@ -88,6 +89,8 @@ class _DummyLaserRouter(LaserRoutingMixin, torch.nn.Module):
             enable_locality=enable_locality,
             locality_bias=locality_bias,
         )
+        laser_config_kwargs.update(laser_config_overrides or {})
+        self.laser_config = LaserConfig(**laser_config_kwargs)
         if expert_map is None:
             self.expert_map = None
         else:
@@ -1044,5 +1047,70 @@ def test_continuous_profile_derives_relative_costs(tmp_path) -> None:
     try:
         load_comm_cost_profile(str(bare_path), True)
         raise AssertionError("expected missing-metadata rejection")
+    except ValueError:
+        pass
+
+
+def test_post_balance_only_flag() -> None:
+    """post_balance_only is the one-flag spelling of "plain top-k, then
+    balance": it implies single-launch routing (comm_cost_only) and
+    post_balance, forces the candidate pool down to top_k (max_candidates ==
+    m_choices == 1, clamped up to top_k per call), and drops any comm/EMA
+    term that would reshape the assignment."""
+    router = _DummyLaserRouter(
+        num_experts=8,
+        expert_map=torch.tensor([0, 1, 2, 3, -1, -1, -1, -1]),
+        enable_locality=None,  # unset: the flag decides everything
+        use_all2all_kernels=True,
+        laser_config_overrides={"post_balance_only": True},
+    )
+    assert router._laser_comm_cost_only is True  # single launch
+    assert router._laser_post_balance is True
+    assert router._laser_post_balance_num_ranks == router.ep_size
+    assert router._laser_max_candidates == 1  # -> plain top_k pool
+    assert router._laser_m_choices == 1
+    assert not router.laser_locality_enabled  # no comm term
+    assert router._laser_comm_cost_continuous is False  # no EMA reordering
+    assert router._laser_ema_enabled is False
+    assert router.laser_expert_ep_ranks_i32.dtype == torch.int32
+    torch.testing.assert_close(router.laser_comm_base_costs, torch.zeros(8))
+
+
+def test_post_balance_only_rejects_conflicts() -> None:
+    """post_balance_only must reject settings that would reshape the
+    assignment away from plain top-k."""
+    base = dict(
+        num_experts=8,
+        expert_map=torch.tensor([0, 1, 2, 3, -1, -1, -1, -1]),
+        use_all2all_kernels=True,
+    )
+    for overrides in (
+        {"post_balance_only": True, "load_ema_weight": 1.0},
+        {"post_balance_only": True, "comm_cost_continuous": True},
+        {"post_balance_only": True, "load_ema_only": True},
+        {
+            "post_balance_only": True,
+            "comm_cost_tiers": {"local": 0.0, "inter_node": 1.0},
+        },
+    ):
+        try:
+            _DummyLaserRouter(
+                enable_locality=None,
+                laser_config_overrides=overrides,
+                **base,
+            )
+            raise AssertionError(f"expected rejection for {overrides}")
+        except ValueError:
+            pass
+
+    # An explicit enable_locality: true also conflicts (it asks for a comm
+    # term this mode does not have).
+    try:
+        _DummyLaserRouter(
+            enable_locality=True,
+            laser_config_overrides={"post_balance_only": True},
+            **base,
+        )
+        raise AssertionError("expected enable_locality conflict rejection")
     except ValueError:
         pass

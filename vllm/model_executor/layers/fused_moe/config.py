@@ -1061,6 +1061,16 @@ class LaserConfig:
             per-rank load above which a rank is "too heavy" and sheds excess.
             Must be >= 1.0 (a value below the mean cannot be satisfied by the
             water-fill). Default 1.25.
+        post_balance_only (bool): "Plain top-k, then balance" as a single
+            flag. Routes each batch in one comm-only launch with a plain
+            top-k assignment (candidate pool == top_k, no comm/locality term,
+            no load-EMA reordering) and then runs post-balancing on it.
+            Implies comm_cost_only and post_balance; forces the candidate
+            pool to top_k. Incompatible with enable_locality: true,
+            comm_cost_tiers/comm_cost_profile, comm_cost_continuous,
+            load_ema_weight > 0, and load_ema_only (all describe an
+            assignment this mode deliberately does not use). A no-op unless
+            ep_size > 1.
     """
     epsilon_high: float = 0.7
     t_fix: float = 0.
@@ -1085,6 +1095,7 @@ class LaserConfig:
     cost_quantum: float = 0.0625
     post_balance: bool = False
     post_balance_capacity_factor: float = 1.25
+    post_balance_only: bool = False
 
 
 COMM_COST_TIER_NAMES = ("local", "intra_node", "inter_node")

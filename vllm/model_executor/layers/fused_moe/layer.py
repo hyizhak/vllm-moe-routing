@@ -2406,12 +2406,14 @@ class LaserRoutingMixin:
         return False
 
     def _laser_locality_requested(self) -> bool:
-        """load_ema_only has no comm term. Otherwise None (default)
-        resolves to comm_cost_only (its legacy implication); an explicit
-        true/false always wins, so enable_locality: false under
+        """load_ema_only and post_balance_only have no comm term. Otherwise
+        None (default) resolves to comm_cost_only (its legacy implication);
+        an explicit true/false always wins, so enable_locality: false under
         comm_cost_only yields a pure-EMA cost with no comm term."""
         cfg = self.laser_config
         if self._laser_ema_load_only():
+            return False
+        if bool(getattr(cfg, "post_balance_only", False)):
             return False
         explicit = getattr(cfg, "enable_locality", None)
         if explicit is None:
@@ -2746,9 +2748,45 @@ class LaserRoutingMixin:
                     "comm_cost_tiers/comm_cost_profile have no effect — "
                     "remove them (or drop load_ema_only)"
                 )
-        # load_ema_only implies single-launch batch-preserving routing.
+        # post_balance_only == "plain top-k, then balance": a self-contained
+        # mode whose assignment must stay plain top-k, so it is incompatible
+        # with anything that reshapes the assignment (comm term / load-EMA).
+        post_balance_only = bool(getattr(cfg, "post_balance_only", False))
+        if post_balance_only:
+            if ema_load_only:
+                raise ValueError(
+                    "post_balance_only and load_ema_only are mutually "
+                    "exclusive routing modes; pick one"
+                )
+            if getattr(cfg, "enable_locality", None) is True:
+                raise ValueError(
+                    "post_balance_only routes plain top-k with no comm term; "
+                    "remove enable_locality: true (or drop post_balance_only)"
+                )
+            if (
+                getattr(cfg, "comm_cost_tiers", None) is not None
+                or getattr(cfg, "comm_cost_profile", None)
+            ):
+                raise ValueError(
+                    "post_balance_only routes plain top-k with no comm term; "
+                    "comm_cost_tiers/comm_cost_profile have no effect — "
+                    "remove them (or drop post_balance_only)"
+                )
+            if (
+                bool(getattr(cfg, "comm_cost_continuous", False))
+                or float(getattr(cfg, "load_ema_weight", 0.0)) > 0.0
+            ):
+                raise ValueError(
+                    "post_balance_only routes plain top-k with no load-EMA "
+                    "term; remove comm_cost_continuous/load_ema_weight (or "
+                    "drop post_balance_only)"
+                )
+        # load_ema_only / post_balance_only imply single-launch
+        # batch-preserving routing.
         comm_cost_only = (
-            bool(getattr(cfg, "comm_cost_only", False)) or ema_load_only
+            bool(getattr(cfg, "comm_cost_only", False))
+            or ema_load_only
+            or post_balance_only
         )
         self._laser_comm_cost_only = comm_cost_only
         self._laser_is_random_mode = cfg.mode == LaserMode.RANDOM
@@ -2765,6 +2803,13 @@ class LaserRoutingMixin:
         self._laser_chunk_size = int(getattr(cfg, "chunk_size", 0))
         self._laser_max_candidates = int(cfg.max_candidates)
         self._laser_m_choices = int(cfg.m_choices)
+        if post_balance_only:
+            # Force a plain top-k assignment: with candidate pool and subset
+            # both clamped up to top_k in laser_routing (c_param == m_param ==
+            # top_k) and no comm/EMA term, the kernel selects the top_k
+            # experts by gating prob — standard routing — before rebalancing.
+            self._laser_max_candidates = 1
+            self._laser_m_choices = 1
         load_granularity = getattr(cfg, "load_granularity", "ep_rank")
         if load_granularity not in ("expert", "ep_rank"):
             raise ValueError(
@@ -2790,10 +2835,13 @@ class LaserRoutingMixin:
                 f"{post_balance_factor}"
             )
         self._laser_post_balance = (
-            bool(getattr(cfg, "post_balance", False)) and ep_size > 1
+            (bool(getattr(cfg, "post_balance", False)) or post_balance_only)
+            and ep_size > 1
         )
         self._laser_post_balance_factor = post_balance_factor
         self._laser_post_balance_num_ranks = ep_size
+        # post_balance_only forces comm_cost_only, so this warns only when a
+        # bare post_balance is set on a non-comm-only (chunked) config.
         if bool(getattr(cfg, "post_balance", False)) and not comm_cost_only:
             logger.warning_once(
                 "[%s] post_balance is set but comm_cost_only is not; "
