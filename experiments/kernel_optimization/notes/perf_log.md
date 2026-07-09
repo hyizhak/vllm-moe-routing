@@ -1474,3 +1474,83 @@ Fresh log started on 2026-05-28.
 - Outputs: `notes/h200_round29.json`, `notes/h200_round29_confirm.json`
 - Notes: Cumulative kept-source speedup vs the installed serving-style baseline is now ~1.505x (1.480x through Round 22, times 1/0.983). Round 13's rollback is superseded by this round: the same clause removal that was noise on the old source/harness is a reproducible win on the Round 22 scan structure with the interleaved A/B methodology.
 - Next hypothesis: From the same profile, the seed-reservation entry is ~9% of stall samples (param `imc_miss` at line 293 plus `barrier` at the shared-memory broadcast, line 310). Replace the per-CTA atomic + `__syncthreads` + shared broadcast with a per-warp `atomicAdd` (lane 0 reserves `ROWS_PER_WARP` counter slots) and a `VLLM_SHFL_SYNC` lane-0 broadcast: no CTA barrier and no shared staging at kernel entry, 4x atomics on the same L2 cell (pipelined, off each warp's critical path). Unlike rolled-back Round 21 (which deferred the barrier and paid a divergence-inflated sync later), this removes the CTA-wide sync entirely; warp-level reservation preserves the counter-advance-per-launch contract (sum of per-warp reservations = num_rows) and per-row seed distinctness, changing only the generated-noise seed-to-row mapping, which is validity-checked rather than stream-compared.
+
+## Post-Balancing Kernel Optimization (new target, 2026-07-09, RTX PRO 6000 Blackwell)
+
+- Date: 2026-07-09
+- Hardware: `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition` (cc 12.0), CUDA 13.0, torch build in `.venv`. Two GPUs present; harness uses device 0.
+- Target: the three second-stage post-balancing kernels added in commits `0ab74f3df`..`b33d6d01e` and NOT previously covered by any perf round: `laserPostBalanceCountAndMark`, `laserPostBalanceDerivePools`, `laserPostBalancePlace` in `csrc/moe/laser_routing_kernels.cu` (lines ~1692/1744/1834). `run.py` does not exercise these (its JIT binding schema predates post_balance), so a new harness was built.
+- Harness: `experiments/kernel_optimization/bench_post_balance.py`. JIT-builds a module that `#include`s the kernel `.cu` and registers thin wrapper ops around each of the three kernels (`pb_count_and_mark`, `pb_derive_pools`, `pb_place`) plus the full 30-arg `laser_routing`. Each kernel is driven with controlled inputs for (a) bit-exact/tolerance correctness vs a Python golden and (b) isolated latency. Supports interleaved same-process A/B via `--ab <ref_kernel.cu>` (the alternate source is `#include`d into a second module).
+- Correctness contract:
+  - `derive_pools`: `pool_ids` bit-exact vs golden (integer selection over monotonic raw values); `pool_prob` within `3e-3` (fast-math `expf`/sigmoid).
+  - `count_and_mark`: `rank_load` bit-exact; per-rank mover count `== max(0, load-cap)` (the *which*-slots-move choice is nondeterministic by design, so it is not compared); `cap` formula bit-exact.
+  - `place`: `topk_ids` bit-exact and `topk_weights` within `3e-3` given fixed inputs (deterministic kernel).
+- Baseline correctness: PASS for all three kernels across deepseek/mixtral/qwen x {bfloat16, float32}, including a skewed-assignment case that forces real movers (deepseek/mixtral/qwen skewed total_movers = 4608/1536/6144). `derive_pools` pool_prob max diff `1.5e-7` (softmax).
+- Baseline latency (bfloat16, 4096 tokens, capacity_factor 1.25, t_fix 0.3, softmax; warmup 50, iters 400):
+  - deepseek (E=64, top_k=6, max_candidates=12): `derive_pools=297.98us` (88.7%), `count_and_mark=24.17us`, `place=13.80us`, total `335.95us`.
+  - mixtral (E=8, top_k=2, max_candidates=6): `derive_pools=22.01us`, `count_and_mark=23.12us`, `place=14.89us`, total `60.02us`.
+  - qwen (E=128, top_k=8, max_candidates=16): `derive_pools=928.94us` (96.2%), `count_and_mark=24.46us`, `place=12.42us`, total `965.82us`.
+  - Outputs: `notes/pb_baseline_{deepseek,mixtral,qwen}_4096.json`.
+- Resource usage (`cuobjdump --dump-resource-usage`): `laserPostBalanceDerivePools` bf16/half `REG:31 STACK:64 LOCAL:0`, fp32 `REG:40 STACK:64`. `STACK:64` = the `picked[kMaxCandidatesSupported=16]` int array forced to local memory by its runtime-indexed dedup scan.
+- Bottleneck classification (ncu blocked: `ERR_NVGPUCTRPERM`, `RmProfilingAdminOnly:1`, no root — same constraint as the H200 sessions; used cuobjdump + A/B timing + controlled scaling instead):
+  - `derive_pools` dominates (89-96%). Its latency is **independent of token count** (deepseek 296.6us at both 1024 and 4096 tokens), i.e. the kernel runs in a single wave with a tiny grid (`ceil(num_rows/256)` blocks = 4-16 blocks on ~188 SMs) and is **latency-bound on the per-thread serial selection-sort**, not on token throughput.
+  - Latency scales ~E*K^2 across models (mixtral/deepseek/qwen E*K^2 = 288/9216/32768; times 22/298/929us), confirming the dominant cost is the `for c: for e: for j<found` selection-sort with the O(found) linear membership dedup (`picked[j]`), which also forces `picked[]` into local memory (STACK:64).
+- Optimization plan: attack `derive_pools`. Round 1 removes the O(found) dedup + `picked[]` local array via a predecessor-based selection (O(E*K), O(1) state); later rounds consider warp-per-token to fix the fundamental under-occupancy.
+
+### PB Round 1: predecessor-based candidate selection in derivePools
+- Date: 2026-07-09
+- Changed file: `csrc/moe/laser_routing_kernels.cu`
+- Commit before change: `b33d6d01e`
+- Optimisation hypothesis: `laserPostBalanceDerivePools` selects the top `max_candidates` experts with a `for c: for e:` selection sort whose per-element `for j<found` membership dedup over a `picked[kMaxCandidatesSupported]` local array makes it O(num_experts * max_candidates^2) and forces `picked[]` into local memory (STACK:64). Experts are totally ordered by "value desc, index asc" (index uniqueness makes it strict), so each pass can just take the largest expert strictly *after* the previous pick in that order, needing no membership set: O(num_experts * max_candidates), O(1) state, no local array. Bit-identical.
+- Bottleneck targeted: O(found) local-memory dedup scan + `picked[]` local array in the serial per-thread selection sort (89-96% of the post-balance stage; latency-bound, single wave).
+- Exact change: Removed `int picked[kMaxCandidatesSupported]` and the inner `for j<found` scan. Track `prev_val`/`prev_e` (the previous pick) and skip any expert not strictly after it in the total order (`v < prev_val || (v==prev_val && e>prev_e)`); `prev_e<0` sentinel makes the first pass consider all. Argmax expression and prob/threshold code unchanged.
+- Correctness result: PASS (bit-exact). `pool_ids_match=true`, `pool_prob_ok` (max diff 1.5e-7 softmax), plus count_and_mark/place unchanged, across deepseek/qwen/mixtral bf16 + deepseek fp32, including skewed (mover>0) cases. Both NEW and REF modules pass vs the Python golden in the A/B.
+- Baseline runtime (derive_pools, bf16 4096 tok, interleaved same-process A/B vs the `b33d6d01e` source): deepseek `298.1us`, qwen `933.6us`.
+- New runtime: deepseek `121.1us` (`new/ref=0.4062`), qwen `288.7us` (`new/ref=0.3093`).
+- Speedup vs baseline: deepseek `-59.4%` (2.46x), qwen `-69.1%` (3.23x). count_and_mark `0.99`, place `1.01` (unchanged/noise, as expected — only derivePools touched).
+- Resource changes: `laserPostBalanceDerivePools` STACK `64 -> 0` (all of bf16/half/fp32); REG unchanged (31/31/40); LOCAL 0. The `picked[]` local array is eliminated.
+- Decision: keep.
+- Outputs: `notes/pb_round1_deepseek_ab.json`, `notes/pb_round1_qwen_ab.json`.
+- Next hypothesis: derivePools is still 76-88% of the stage and remains one-thread-per-token in a single wave on a ~188-SM GPU (4-16 blocks, severe under-occupancy). Restructure to one warp per token: strided experts across 32 lanes, warp-reduced row_max/row_sum, and a warp-butterfly argmax per selection pass. ~32x more resident warps + shorter per-token critical path, at the cost of warp-sum reordering in pool_prob (within tolerance; pool_ids stays bit-exact).
+
+### PB Round 2: one warp per token in derivePools
+- Date: 2026-07-09
+- Changed file: `csrc/moe/laser_routing_kernels.cu` (kernel + its launch in `launch_laser_post_balance`); harness `bench_post_balance.py` launch updated to match the new threading contract.
+- Commit before change: PB Round 1 (working tree).
+- Optimisation hypothesis: after Round 1, derivePools is still one-thread-per-token in a single wave (ceil(num_rows/256) blocks = 4-16 blocks on a ~188-SM GPU), latency-bound and severely under-occupied. Assign one WARP per token: strided experts across 32 lanes, warp-reduced row_max/row_sum, and a warp-butterfly argmax per selection pass. This issues 32x the resident warps (fixing occupancy) and shortens each token's serial critical path from ~E*K to ~(E/32)*K + K*log2(32).
+- Bottleneck targeted: under-occupancy + per-thread serial critical path of the selection loop.
+- Exact change: derivePools now indexes experts as `e = lane; e < num_experts; e += 32`; row_max/row_sum use `VLLM_SHFL_XOR_SYNC` tree reductions; each selection pass does a lane-local predecessor-constrained argmax then a 5-step butterfly all-reduce under the total order (value desc, index asc, invalid=bottom), so every lane holds the same pick and lane 0 writes pool_ids/pool_prob and does the threshold pass. Launch changed to `dblk=ceil(num_rows/(TPB/32))` blocks (32x). The other two kernels are untouched.
+- Correctness result: PASS. `pool_ids` bit-exact vs golden in every case; `pool_prob` max diff <= 1.8e-7 (warp-sum reordering, same class as H200 Round 27's 8.94e-8), across deepseek/mixtral x {bf16, fp32} incl. skewed. count_and_mark/place unchanged.
+- Baseline runtime (derive_pools, bf16 4096 tok, interleaved A/B vs `b33d6d01e`): deepseek `298.9us`, mixtral `21.1us`.
+- Previous best (Round 1): deepseek derive_pools `121.1us`.
+- New runtime: deepseek `19.18us` (`new/ref=0.0642`), mixtral `14.35us` (`new/ref=0.6786`).
+- Speedup vs baseline: deepseek `15.6x` (-93.6%), mixtral `1.47x` (-32%). Vs Round 1 (deepseek): `6.3x`. count_and_mark `1.01`, place `1.00` (unchanged/noise).
+- Resource changes: derivePools REG `31 -> 36` (bf16/half; fp32 stays 40), STACK 0, LOCAL 0 (no spill from the shuffle temporaries).
+- Decision: keep.
+- Outputs: `notes/pb_round2_deepseek_ab.json`, `notes/pb_round2_mixtral_ab.json`.
+- Bottleneck shift: post-balance stage for deepseek is now derive 19us + count_and_mark 24us + place 14us ~= 57us (5.9x vs the 336us baseline). `count_and_mark` (24us) is now the largest kernel — 24576 atomicAdds contending on only `num_ranks`(=2) global counters. Next round: warp-aggregated atomics to cut that contention.
+
+### PB Round 3: warp-aggregated atomics in countAndMark
+- Date: 2026-07-09
+- Changed file: `csrc/moe/laser_routing_kernels.cu` (countAndMark only).
+- Commit before change: PB Round 2 (working tree).
+- Optimisation hypothesis: countAndMark issues one `atomicAdd` per assignment slot onto only `num_ranks` global counters (deepseek: 24576 atomics onto 2 cells). Warp-aggregating them (one atomicAdd per same-rank peer group per warp, each lane deriving a unique contiguous arrival position from the group base + intra-group offset) should cut that contention while exactly preserving rank_load and the per-rank mover count.
+- Bottleneck targeted: global-atomic contention on the num_ranks counters.
+- Exact change: replaced the per-slot `atomicAdd(&rank_load[r],1)` with `__match_any_sync(__activemask(), r)` peer grouping; the group leader does `atomicAdd(&rank_load[r], __popc(peers))`, then `pos = shfl(base, leader) + __popc(peers & lanemask_lt)`. mover decision `pos >= cap` unchanged.
+- Correctness result: PASS. rank_load bit-exact and per-rank mover count == max(0,load-cap) across deepseek/mixtral x {bf16,fp32}, incl. skewed (total_movers 4608/1536). derivePools/place unchanged.
+- Runtime (count_and_mark, bf16 4096 tok, interleaved A/B vs baseline; two independent runs): deepseek `new/ref = 0.9054` and `0.8669` (mean ~-11%); mixtral `0.9993` and `1.0210` (neutral). derive_pools and place unchanged in both.
+- Decision: keep (deepseek reproduced >3% in two A/Bs, zero regression, correctness preserved; mixtral neutral/harmless).
+- Corrected bottleneck note: the modest, model-dependent gain shows countAndMark is NOT primarily atomic-bound. Its latency is ~independent of the slot count (deepseek 96 blocks and mixtral 32 blocks both ~21us), i.e. it is single-wave and **occupancy/dependent-load-latency-bound** (n threads / ~188 SMs is a few warps/SM). Warp aggregation only removes the atomic round-trips from the tail. Further single-kernel gains here are limited; the remaining lever is stage-level (run the independent countAndMark and derivePools concurrently on separate streams, or fuse), which is a scheduling change (output-identical) but higher-risk under CUDA-graph capture and is deferred.
+- Outputs: `notes/pb_round3_deepseek_ab.json`, `notes/pb_round3_mixtral_ab.json`.
+
+### PB Optimization Summary (2026-07-09)
+- Kept rounds (all bit-exact on pool_ids/rank_load, pool_prob/weights within tolerance, mover-count invariant preserved; validated per-kernel vs Python goldens AND end-to-end through the production `launch_laser_post_balance` path via the full `laser_routing` op, across deepseek/mixtral x {bf16,fp32} incl. skewed mover cases):
+  - PB Round 1: predecessor-based selection in derivePools (removes O(found) dedup + `picked[]` local array). STACK 64->0.
+  - PB Round 2: one warp per token in derivePools (fixes single-wave under-occupancy). derive_pools deepseek 15.6x vs baseline.
+  - PB Round 3: warp-aggregated atomics in countAndMark. deepseek count_and_mark ~-11% (2 A/Bs), mixtral neutral.
+- Final full-stage latency (standalone `--bench`, bf16, 4096 tokens, capacity_factor 1.25, t_fix 0.3, softmax; warmup 60, iters 400):
+  - deepseek (E=64, top_k=6, max_candidates=12): derive_pools `18.79us`, count_and_mark `17.90us`, place `12.00us`, TOTAL `48.69us` — vs baseline TOTAL `335.95us` = **6.9x stage speedup**; derive_pools alone `297.98 -> 18.79us` = **15.8x**.
+  - mixtral (E=8, top_k=2, max_candidates=6): derive_pools `13.07us`, count_and_mark `17.90us`, place `12.72us`, TOTAL `43.69us` — vs baseline TOTAL `60.02us` = **1.37x stage speedup**.
+  - Outputs: `notes/pb_final_{deepseek,mixtral}_4096.json`.
+- Remaining bottleneck (not pursued; low single-kernel headroom): count_and_mark and place are each ~12-18us and **occupancy-limited** — a small workload (num_rows[*top_k] threads) on a ~188-SM GPU runs in a single wave with only a few warps/SM, so their latency is ~independent of token count and dominated by launch + dependent-load latency, not throughput. The only material further lever is stage-level: run the independent countAndMark and derivePools concurrently on separate streams (they share no data; place waits for both), which is output-identical but adds CUDA-graph-capture complexity on the serving path. Deferred.
+- Harness/repro: `experiments/kernel_optimization/bench_post_balance.py` (`--check` per-kernel bit-exact vs golden, `--bench` per-kernel latency, `--ab <ref.cu>` interleaved same-process A/B, `--e2e` full-op production-path invariants). Plot: `notes/plots/post_balance_derive_pools_rounds_2026-07-09.svg`. ncu remained blocked (`ERR_NVGPUCTRPERM`, `RmProfilingAdminOnly:1`, no root); classification used cuobjdump resource usage + A/B timing + cross-shape scaling.

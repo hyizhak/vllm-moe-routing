@@ -1730,7 +1730,25 @@ __global__ void laserPostBalanceCountAndMark(
     } else if (r >= num_ranks) {
         r = num_ranks - 1;
     }
-    const int pos = atomicAdd(&rank_load[r], 1);
+    // Warp-aggregated atomics: lanes routing to the same rank do ONE atomicAdd
+    // for the whole peer group (the leader reserves `count` slots) instead of
+    // one atomicAdd each. With few ranks most of a warp collapses to a couple
+    // of atomics, cutting the contention on the num_ranks global counters.
+    // Each lane still gets a unique, contiguous arrival position within its
+    // rank (base + intra-group offset), so rank_load and the per-rank mover
+    // count (= max(0, load-cap)) are exactly preserved; only WHICH slots land
+    // beyond cap changes, which is already non-deterministic by design.
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned active = __activemask();
+    const unsigned peers = __match_any_sync(active, r);
+    const int leader = __ffs(static_cast<int>(peers)) - 1;
+    const int offset = __popc(peers & ((1u << lane) - 1u));
+    int base = 0;
+    if (static_cast<int>(lane) == leader) {
+        base = atomicAdd(&rank_load[r], __popc(peers));
+    }
+    base = __shfl_sync(active, base, leader);
+    const int pos = base + offset;
     mover_mask[i] = (pos >= cap) ? 1 : 0;
 }
 
@@ -1752,70 +1770,113 @@ __global__ void laserPostBalanceDerivePools(
     const float t_fix,
     const bool t_fix_use_topk_ref,
     const int scoring_func) {
-    const long m = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (m >= num_rows) {
+    // One WARP per token (launched as such): lane L owns the strided experts
+    // L, L+32, L+64, ... . The per-thread work (row_max, row_sum, and each
+    // selection pass) is split across the 32 lanes and combined with warp
+    // shuffles, and the launch issues 32x as many resident warps as the old
+    // one-thread-per-token layout, which was severely under-occupied (a single
+    // wave of ceil(num_rows/256) blocks on a >100-SM GPU).
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const int warps_per_block = blockDim.x >> 5;
+    const long m =
+        static_cast<long>(blockIdx.x) * warps_per_block + (threadIdx.x >> 5);
+    if (m >= num_rows) {  // whole warp shares m, so it exits together
         return;
     }
     const InputType* grow = gating + m * static_cast<long>(num_experts);
     float row_max = -FLT_MAX;
-    for (int e = 0; e < num_experts; ++e) {
+    for (int e = lane; e < num_experts; e += WARP_SIZE) {
         const float v = toFloat(grow[e]);
         row_max = v > row_max ? v : row_max;
     }
+#pragma unroll
+    for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
+        const float o = VLLM_SHFL_XOR_SYNC(row_max, off);
+        row_max = o > row_max ? o : row_max;
+    }
     float row_sum = 0.0f;
     if (scoring_func == kLaserScoringSoftmax) {
-        for (int e = 0; e < num_experts; ++e) {
+        for (int e = lane; e < num_experts; e += WARP_SIZE) {
             row_sum += expf(toFloat(grow[e]) - row_max);
+        }
+#pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
+            row_sum += VLLM_SHFL_XOR_SYNC(row_sum, off);
         }
     }
     // Extract up to max_candidates experts by descending gating value. softmax
     // and sigmoid are both monotonic in the logit, so ranking by the raw value
     // matches ranking by prob; prob is materialized only for kept candidates.
-    int picked[kMaxCandidatesSupported];
+    //
+    // The experts are ordered by the strict total order "value descending,
+    // expert-index ascending". Selecting the top max_candidates in that order
+    // needs no membership set: each pass takes the largest expert strictly
+    // *after* the previous pick in that order (index uniqueness makes it
+    // strict). Each lane finds its strided-local best; a warp butterfly then
+    // merges the lane bests into the global pick, so every lane holds the same
+    // prev_val/prev_e for the next pass and lane 0 writes the result.
     int found = 0;
+    float prev_val = 0.0f;
+    int prev_e = -1;  // -1 sentinel: the first pass has no predecessor.
     const long out_base = m * static_cast<long>(max_candidates);
     for (int c = 0; c < max_candidates; ++c) {
         float best = -FLT_MAX;
         int best_e = -1;
-        for (int e = 0; e < num_experts; ++e) {
-            bool taken = false;
-            for (int j = 0; j < found; ++j) {
-                if (picked[j] == e) {
-                    taken = true;
-                    break;
-                }
-            }
-            if (taken) {
+        for (int e = lane; e < num_experts; e += WARP_SIZE) {
+            const float v = toFloat(grow[e]);
+            // Skip anything at-or-before the previous pick in the total order.
+            if (prev_e >= 0 &&
+                !(v < prev_val || (v == prev_val && e > prev_e))) {
                 continue;
             }
-            const float v = toFloat(grow[e]);
             if (v > best || (v == best && (best_e < 0 || e < best_e))) {
                 best = v;
                 best_e = e;
             }
         }
+#pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
+            const float ov = VLLM_SHFL_XOR_SYNC(best, off);
+            const int oe = VLLM_SHFL_XOR_SYNC(best_e, off);
+            // Take the other lane's pick iff it ranks strictly before ours in
+            // the total order (a valid pick always beats an invalid one).
+            if (oe >= 0 &&
+                (best_e < 0 || ov > best || (ov == best && oe < best_e))) {
+                best = ov;
+                best_e = oe;
+            }
+        }
         if (best_e < 0) {  // fewer than max_candidates experts exist
-            pool_ids[out_base + c] = -1;
-            pool_prob[out_base + c] = 0.0f;
+            if (lane == 0) {
+                pool_ids[out_base + c] = -1;
+                pool_prob[out_base + c] = 0.0f;
+            }
             continue;
         }
-        picked[found] = best_e;
         ++found;
-        const float prob = (scoring_func == kLaserScoringSigmoid)
-                               ? laser_sigmoid_accurate(best)
-                               : expf(best - row_max) / row_sum;
-        pool_ids[out_base + c] = best_e;
-        pool_prob[out_base + c] = prob;
+        prev_val = best;
+        prev_e = best_e;
+        if (lane == 0) {
+            const float prob = (scoring_func == kLaserScoringSigmoid)
+                                   ? laser_sigmoid_accurate(best)
+                                   : expf(best - row_max) / row_sum;
+            pool_ids[out_base + c] = best_e;
+            pool_prob[out_base + c] = prob;
+        }
     }
     // t_fix threshold anchored on the reference candidate (s(1) or s(k));
     // candidates past the baseline top_k that fall below it leave the pool.
-    const int ref = t_fix_use_topk_ref ? (top_k - 1) : 0;
-    const float ref_prob = (ref < found) ? pool_prob[out_base + ref] : 0.0f;
-    const float threshold = t_fix * ref_prob;
-    for (int c = top_k; c < max_candidates; ++c) {
-        if (pool_ids[out_base + c] >= 0 &&
-            pool_prob[out_base + c] < threshold) {
-            pool_ids[out_base + c] = -1;
+    // Lane 0 owns all pool writes, so it does the threshold pass over the
+    // values it just stored (same-lane program order; no extra sync needed).
+    if (lane == 0) {
+        const int ref = t_fix_use_topk_ref ? (top_k - 1) : 0;
+        const float ref_prob = (ref < found) ? pool_prob[out_base + ref] : 0.0f;
+        const float threshold = t_fix * ref_prob;
+        for (int c = top_k; c < max_candidates; ++c) {
+            if (pool_ids[out_base + c] >= 0 &&
+                pool_prob[out_base + c] < threshold) {
+                pool_ids[out_base + c] = -1;
+            }
         }
     }
 }
@@ -2116,8 +2177,11 @@ void launch_laser_post_balance(
     torch::Tensor pool_prob =
         at::empty({static_cast<int64_t>(num_rows) * max_candidates}, f32_opts);
     const int rblk = (num_rows + TPB - 1) / TPB;
+    // derivePools runs one WARP per token, so it needs 32x the blocks.
+    constexpr int WARPS_PER_TPB = TPB / 32;
+    const int dblk = (num_rows + WARPS_PER_TPB - 1) / WARPS_PER_TPB;
     vllm::moe::laserPostBalanceDerivePools<InputType>
-        <<<rblk, TPB, 0, stream>>>(
+        <<<dblk, TPB, 0, stream>>>(
             reinterpret_cast<const InputType*>(gating_output.data_ptr()),
             pool_ids.data_ptr<int>(),
             pool_prob.data_ptr<float>(),
