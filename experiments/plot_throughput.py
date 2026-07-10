@@ -70,8 +70,8 @@ METRIC_SPECS = {
         "suffix": "slo_attainment",
     },
     "latency": {
-        "columns": ["e2el"],
-        "ylabel": "Mean E2E latency (ms)",
+        "columns": ["median_e2el"],
+        "ylabel": "Median E2E latency (ms)",
         "title": "E2E Latency",
         "suffix": "latency",
     },
@@ -158,7 +158,7 @@ TRADEOFF_SPECS = {
     "throughput_vs_latency": {
         "x_metric": "latency",
         "y_metric": "throughput",
-        "xlabel": "Mean E2E latency (ms)",
+        "xlabel": "Median E2E latency (ms)",
         "ylabel": "Tokens / second",
         "suffix": "throughput_vs_latency",
     },
@@ -218,6 +218,7 @@ def build_paths(
     p: str,
     results_root: str,
     mode: str,
+    baseline_kind: str = "auto",
     max_candidates: int | None = None,
     m_list: list[int] | None = None,
 ):
@@ -227,16 +228,22 @@ def build_paths(
         raise ValueError(f"Unknown LASER mode '{mode}'")
 
     p_candidates = parallelism_candidates(p)
-    baseline_sources = dedupe_sources(
-        [
-            build_source(results_root, f"{model}-topk-{p_candidate}")
-            for p_candidate in p_candidates
-        ]
-        + [
-            build_source(results_root, f"{model}-{p_candidate}")
-            for p_candidate in p_candidates
-        ]
-    )
+    topk_sources = [
+        build_source(results_root, f"{model}-topk-{p_candidate}")
+        for p_candidate in p_candidates
+    ]
+    vanilla_sources = [
+        build_source(results_root, f"{model}-{p_candidate}")
+        for p_candidate in p_candidates
+    ]
+    if baseline_kind == "topk":
+        baseline_sources = dedupe_sources(topk_sources)
+    elif baseline_kind == "vanilla":
+        baseline_sources = dedupe_sources(vanilla_sources)
+    elif baseline_kind == "auto":
+        baseline_sources = dedupe_sources(topk_sources + vanilla_sources)
+    else:
+        raise ValueError(f"Unknown baseline kind '{baseline_kind}'")
 
     c = max_candidates if max_candidates is not None else MODEL_LASER_CM[model]["c"]
     m_list = m_list if m_list is not None else MODEL_LASER_CM[model]["m_list"]
@@ -570,6 +577,15 @@ def main():
     parser.add_argument("--results-root", default="results")
     parser.add_argument("--outdir", default="plots")
     parser.add_argument(
+        "--baseline-kind",
+        choices=["auto", "vanilla", "topk"],
+        default="auto",
+        help=(
+            "Baseline result family to plot. 'auto' preserves the old "
+            "topk-then-vanilla search order."
+        ),
+    )
+    parser.add_argument(
         "--max-candidates",
         type=int,
         default=None,
@@ -619,8 +635,14 @@ def main():
         args.p,
         args.results_root,
         args.mode,
+        baseline_kind=args.baseline_kind,
         max_candidates=args.max_candidates,
         m_list=m_values,
+    )
+    baseline_label = (
+        "Vanilla baseline"
+        if args.baseline_kind == "vanilla"
+        else "Top-k baseline"
     )
 
     # ------------------------------------------------------------

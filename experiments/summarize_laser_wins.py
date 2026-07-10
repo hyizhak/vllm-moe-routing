@@ -72,6 +72,7 @@ BASE_COLUMNS = [
     "request_duration",
     "warmup_prompts",
     "stat",
+    "baseline_variant",
     "baseline_repeats",
     "laser_repeats",
 ]
@@ -120,25 +121,33 @@ def discover_default_dirs(
     model: str,
     model_tag: str,
     parallelism_label: str,
+    baseline_kind: str,
     mode: str,
     max_candidates: int | None,
     m_values: list[int] | None,
 ) -> tuple[Path, list[tuple[str, int | None, Path]]]:
     p_candidates = parallelism_candidates(parallelism_label)
-    baseline_dir = first_existing_dir(
-        [
-            result_root / f"{model_tag}-{p}-results"
-            for p in p_candidates
-        ]
-        + [
-            result_root / f"{model_tag}-topk-{p}-results"
-            for p in p_candidates
-        ]
-    )
+    vanilla_baseline_dirs = [
+        result_root / f"{model_tag}-{p}-results"
+        for p in p_candidates
+    ]
+    topk_baseline_dirs = [
+        result_root / f"{model_tag}-topk-{p}-results"
+        for p in p_candidates
+    ]
+    if baseline_kind == "vanilla":
+        baseline_candidates = vanilla_baseline_dirs
+    elif baseline_kind == "topk":
+        baseline_candidates = topk_baseline_dirs
+    else:
+        raise ValueError(f"Unsupported baseline kind: {baseline_kind}")
+
+    baseline_dir = first_existing_dir(baseline_candidates)
     if baseline_dir is None:
-        tried = ", ".join(str(result_root / f"{model_tag}-{p}-results")
-                          for p in p_candidates)
-        raise FileNotFoundError(f"No baseline result directory found. Tried: {tried}")
+        tried = ", ".join(str(path) for path in baseline_candidates)
+        raise FileNotFoundError(
+            f"No {baseline_kind} baseline result directory found. Tried: {tried}"
+        )
 
     if max_candidates is None:
         max_candidates = THROUGHPUT_MODEL_LASER_CM.get(
@@ -287,6 +296,7 @@ def format_float(value: Any) -> str:
 def summarize_serving(
     *,
     model: str,
+    baseline_variant: str,
     baseline_records: list[dict[str, Any]],
     laser_runs: list[tuple[str, int | None, list[dict[str, Any]]]],
     stat: str,
@@ -313,6 +323,7 @@ def summarize_serving(
                 "m_choices": m_value,
                 **key_values,
                 "stat": stat,
+                "baseline_variant": baseline_variant,
                 "baseline_repeats": len(base_rows),
                 "laser_repeats": len(laser_rows),
             }
@@ -563,6 +574,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--result-root", type=Path, default=DEFAULT_RESULT_ROOT)
     parser.add_argument("--parallelism-label", default="dpep2-deepep-ll")
     parser.add_argument(
+        "--baseline-kind",
+        choices=("vanilla", "topk"),
+        default="vanilla",
+        help=(
+            "Default baseline directory family to compare against. "
+            "Use topk for {model}-topk-{parallelism}-results."
+        ),
+    )
+    parser.add_argument(
         "--mode",
         choices=tuple(LASER_MODE_CONFIG),
         default="comm-only",
@@ -619,16 +639,19 @@ def main() -> None:
                 if part.isdigit():
                     m_match = int(part)
             laser_dirs.append((label, m_match, path))
+        baseline_variant = "custom"
     else:
         baseline_dir, laser_dirs = discover_default_dirs(
             result_root=args.result_root,
             model=args.model,
             model_tag=model_tag,
             parallelism_label=args.parallelism_label,
+            baseline_kind=args.baseline_kind,
             mode=args.mode,
             max_candidates=args.max_candidates,
             m_values=m_values,
         )
+        baseline_variant = args.baseline_kind
 
     baseline_records = filter_records(
         load_records_from_tree(
@@ -654,6 +677,7 @@ def main() -> None:
 
     serving_rows = summarize_serving(
         model=args.model,
+        baseline_variant=baseline_variant,
         baseline_records=baseline_records,
         laser_runs=laser_runs,
         stat=args.stat,
@@ -661,9 +685,15 @@ def main() -> None:
     if not serving_rows:
         raise SystemExit("No matched baseline/LASER serving rows found.")
 
-    prefix = args.output_prefix or (
-        f"{model_tag}_{args.parallelism_label}_{args.mode}_{args.stat}"
-    )
+    if args.output_prefix:
+        prefix = args.output_prefix
+    elif baseline_variant == "vanilla":
+        prefix = f"{model_tag}_{args.parallelism_label}_{args.mode}_{args.stat}"
+    else:
+        prefix = (
+            f"{model_tag}_{args.parallelism_label}_{args.mode}_"
+            f"vs_{baseline_variant}_{args.stat}"
+        )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     serving_csv = args.output_dir / f"{prefix}_serving_wins.csv"
     write_csv(serving_csv, serving_rows, serving_fieldnames(serving_rows))

@@ -222,10 +222,25 @@ LASER_MODE_CONFIG = {
         "label_prefix": "EMA Load",
         "filename_tag": "_ema_load",
     },
+    # Comm-only assignment followed by the hard EP-rank post-balancing stage
+    # (LaserConfig.post_balance).
+    "post-balance": {
+        "folder_prefix": "laser-comm-pb",
+        "label_prefix": "LASER+PB",
+        "filename_tag": "_comm_pb",
+    },
+    # Plain top-k assignment, then post-balancing (LaserConfig.post_balance_only).
     "post-balance-only": {
-        "folder_prefix": "laser-post-balance-only",
-        "label_prefix": "Post-Balance",
-        "filename_tag": "_post_balance_only",
+        "folder_prefix": "laser-pb-only",
+        "label_prefix": "TopK+PB",
+        "filename_tag": "_pb_only",
+    },
+    # Comm-only base with the online tuner (additional_config["laser_tuner"])
+    # picking post-balance on/off per decode/prefill context.
+    "tuner": {
+        "folder_prefix": "laser-tuner",
+        "label_prefix": "LASER-Tuner",
+        "filename_tag": "_tuner",
     },
 }
 
@@ -265,8 +280,6 @@ def build_generation_laser_config(
     enable_comm: bool = False,
     comm_cost_only: bool = False,
     locality_bias: float = 5.0,
-    ema_load: bool = False,
-    load_decay: float | None = None,
 ) -> dict[str, Any]:
     stage_params = deepcopy(model_cfg["laser_stage_params"])
     common_params = model_cfg["laser_common_params"]
@@ -285,16 +298,12 @@ def build_generation_laser_config(
         "chunk_size": common_params["chunk_size"],
     }
 
-    if ema_load:
-        config["load_ema_only"] = True
-    elif enable_comm or comm_cost_only:
+    if enable_comm or comm_cost_only:
         config.update({
             "enable_locality": True,
             "locality_bias": locality_bias,
             "comm_cost_only": comm_cost_only,
         })
-    if load_decay is not None:
-        config["load_decay"] = load_decay
 
     return config
 
@@ -308,6 +317,8 @@ def build_server_laser_config(
     locality_bias: float = 5.0,
     chunk_size: int | None = None,
     load_decay: float | None = None,
+    post_balance: bool = False,
+    post_balance_only: bool = False,
     post_balance_capacity_factor: float | None = None,
 ) -> dict[str, Any]:
     laser_config: dict[str, Any] = {
@@ -321,6 +332,19 @@ def build_server_laser_config(
     if chunk_size is not None:
         laser_config["chunk_size"] = chunk_size
 
+    # "Plain top-k, then rebalance" is a self-contained flag: it implies
+    # comm_cost_only + post_balance and forces the candidate pool to top_k,
+    # so it must NOT carry a comm term (enable_locality) — the server rejects
+    # that combination. Emit only post_balance_only (+ capacity) and let the
+    # LaserConfig derive the rest.
+    if post_balance_only:
+        laser_config["post_balance_only"] = True
+        if post_balance_capacity_factor is not None:
+            laser_config["post_balance_capacity_factor"] = (
+                post_balance_capacity_factor
+            )
+        return laser_config
+
     if mode in {"comm", "comm-only"}:
         laser_config["enable_locality"] = True
         laser_config["locality_bias"] = locality_bias
@@ -328,16 +352,47 @@ def build_server_laser_config(
         laser_config["comm_cost_only"] = True
     if mode == "ema-load":
         laser_config["load_ema_only"] = True
-    if mode == "post-balance-only":
-        laser_config["post_balance_only"] = True
+    if load_decay is not None:
+        laser_config["load_decay"] = load_decay
+
+    # Post-balancing only runs on the single-launch comm-only CUDA fast path
+    # (comm_cost_only), so callers pair post_balance with mode="comm-only".
+    if post_balance:
+        laser_config["post_balance"] = True
         if post_balance_capacity_factor is not None:
             laser_config["post_balance_capacity_factor"] = (
                 post_balance_capacity_factor
             )
-    if load_decay is not None:
-        laser_config["load_decay"] = load_decay
 
     return laser_config
+
+
+def build_laser_tuner_config(
+    post_balance_factor: float = 1.1,
+    ema_lambda: float = 0.0,
+    interval_steps: int = 64,
+    warmup_steps: int = 128,
+    strategy_arms: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build the additional_config["laser_tuner"] block for the online tuner.
+
+    Sits alongside additional_config["laser_configs"] and is parsed by
+    LaserTunerConfig.from_dict. By default the tuner arbitrates between the
+    two post-balancing strategies on a comm-only base — post-balance OFF vs.
+    post-balance ON at post_balance_factor — per decode/prefill context.
+    Pass strategy_arms to override the arm set explicitly (a list of
+    {"ema_lambda": float, "post_balance_factor"?: float} dicts).
+    """
+    if strategy_arms is None:
+        strategy_arms = [
+            {"ema_lambda": ema_lambda},
+            {"ema_lambda": ema_lambda, "post_balance_factor": post_balance_factor},
+        ]
+    return {
+        "strategy_arms": strategy_arms,
+        "interval_steps": interval_steps,
+        "warmup_steps": warmup_steps,
+    }
 
 
 def resolve_benchmark_dataset(dataset: str, dataset_path: str | None = None) -> list[str]:
@@ -475,13 +530,8 @@ def infer_step_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def parse_benchmark_filename(fname: str) -> dict[str, Any] | None:
-    # Dataset tags may contain decimal parameters (for example
-    # ``imbalanced-random_imb0.95``), so do not use ``[^.]+`` here.
-    pattern = (
-        r"bench_io(\d+)x(\d+)_mc(\d+)_np(\d+)_ar"
-        r"(\d+(?:\.\d+)?)_(.+)\.json"
-    )
-    match = re.fullmatch(pattern, fname)
+    pattern = r"bench_io(\d+)x(\d+)_mc(\d+)_np(\d+)_ar(\d+(?:\.\d+)?)_([^.]+)\.json"
+    match = re.match(pattern, fname)
     if not match:
         return None
     input_len, output_len, conc, nprompts, ar, dataset = match.groups()

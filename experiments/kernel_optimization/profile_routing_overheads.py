@@ -52,7 +52,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-candidates", type=int, default=12)
     parser.add_argument("--m-choices", type=int, nargs="+", default=[7, 8, 9])
     parser.add_argument("--epsilon-high", type=float, default=1.0)
-    parser.add_argument("--t-fix", type=float, default=0.4)
+    parser.add_argument("--t-fix", type=float, default=0.3)
     parser.add_argument("--locality-penalty-scale", type=float, default=0.25)
     parser.add_argument("--locality-remote-fraction", type=float, default=0.5)
     parser.add_argument("--dtype", choices=("float32", "float16", "bfloat16"),

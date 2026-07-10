@@ -6,7 +6,7 @@ Reproduces the methodology used by the "H200 Round" entries in
 `experiments/kernel_optimization/notes/perf_log.md`:
 
 - DeepSeek-style comm-only target: 4096 tokens, 64 experts, top_k=6,
-  max_candidates=12, m_choices=7, epsilon_high=1.0, t_fix=0.4, bf16 gating,
+  max_candidates=12, m_choices=7, epsilon_high=1.0, t_fix=0.3, bf16 gating,
   static locality costs, locality_penalty_scale = 5.0 * 1e6 / 384, and
   generated device-counter subsample noise (int64[1] counter tensor).
 - Timing: generated-counter direct op (eager loop) and CUDA graph replay,
@@ -58,7 +58,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-candidates", type=int, default=12)
     p.add_argument("--m-choices", type=int, default=7)
     p.add_argument("--epsilon-high", type=float, default=1.0)
-    p.add_argument("--t-fix", type=float, default=0.4)
+    p.add_argument("--t-fix", type=float, default=0.3)
     p.add_argument("--locality-penalty-scale", type=float,
                    default=5.0 * 1e6 / 384.0)
     p.add_argument("--seed", type=int, default=0)
