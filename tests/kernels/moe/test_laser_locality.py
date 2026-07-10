@@ -61,13 +61,14 @@ class _DummyLaserRouter(LaserRoutingMixin, torch.nn.Module):
         load_scale_factor: float = 1.0,
         log_metrics: bool = False,
         dp_rank: int = 0,
+        parallel_size: int = 2,
         all2all_backend: str | None = None,
         laser_config_overrides: dict | None = None,
     ):
         torch.nn.Module.__init__(self)
         self.global_num_experts = num_experts
         self.tp_size = 1
-        self.dp_size = 2 if use_all2all_kernels else 1
+        self.dp_size = parallel_size if use_all2all_kernels else 1
         self.dp_rank = dp_rank
         self.pcp_size = 1
         self.ep_size = self.dp_size if use_all2all_kernels else 1
@@ -290,6 +291,28 @@ def test_remote_expert_wins_when_probability_advantage_exceeds_locality() -> Non
     _, topk_ids = _route(router, torch.tensor([[0.0, 0.0, 0.0, 1.2]]))
 
     assert topk_ids.item() == 3
+
+
+def test_first_stage_reuses_remote_rank_to_minimize_fanout() -> None:
+    logits = torch.tensor([[8.0, 7.0, 6.0, 0.0, 5.5, -1.0, -20.0, -20.0]])
+
+    def route(minimize_fanout: bool) -> torch.Tensor:
+        router = _DummyLaserRouter(
+            num_experts=8,
+            expert_map=torch.tensor([0, 1, -1, -1, -1, -1, -1, -1]),
+            enable_locality=True,
+            use_all2all_kernels=True,
+            epsilon_high=1.0,
+            locality_bias=10.0,
+            load_scale_factor=1.0,
+            parallel_size=4,
+            all2all_backend="deepep_low_latency",
+            laser_config_overrides={"minimize_fanout": minimize_fanout},
+        )
+        return _route(router, logits, topk=4)[1]
+
+    torch.testing.assert_close(route(False), torch.tensor([[0, 1, 2, 4]]))
+    torch.testing.assert_close(route(True), torch.tensor([[0, 1, 2, 3]]))
 
 
 def test_locality_disabled_outside_all2all_ep() -> None:
@@ -722,6 +745,7 @@ def test_quantized_cost_dominates_and_score_breaks_bucket_ties() -> None:
             expert_map=torch.tensor([0, -1, -1, -1]),
             enable_locality=True,
             use_all2all_kernels=True,
+            laser_config_overrides={"minimize_fanout": False},
         ),
         comm_cost_tiers={"local": 0.0, "intra_node": 0.25},
     )
@@ -1096,6 +1120,7 @@ def test_post_balance_only_flag() -> None:
     assert router._laser_comm_cost_only is True  # single launch
     assert router._laser_post_balance is True
     assert router._laser_post_balance_only is True
+    assert router._laser_minimize_fanout is False
     assert router._laser_post_balance_num_ranks == router.ep_size
     assert router._laser_max_candidates == 1  # -> plain top_k pool
     assert router._laser_m_choices == 1
@@ -1104,6 +1129,52 @@ def test_post_balance_only_flag() -> None:
     assert router._laser_ema_enabled is False
     assert router.laser_expert_ep_ranks_i32.dtype == torch.int32
     torch.testing.assert_close(router.laser_comm_base_costs, torch.zeros(8))
+
+
+def test_fanout_defaults_cover_comm_comm_only_and_post_balance() -> None:
+    base = dict(
+        num_experts=8,
+        expert_map=torch.tensor([0, 1, 2, 3, -1, -1, -1, -1]),
+        use_all2all_kernels=True,
+        all2all_backend="deepep_high_throughput",
+    )
+    legacy_comm = _DummyLaserRouter(enable_locality=True, **base)
+    comm_only = _DummyLaserRouter(
+        enable_locality=None,
+        laser_config_overrides={"comm_cost_only": True},
+        **base,
+    )
+    post_balance = _DummyLaserRouter(
+        enable_locality=None,
+        laser_config_overrides={
+            "comm_cost_only": True,
+            "post_balance": True,
+        },
+        **base,
+    )
+
+    assert legacy_comm._laser_minimize_fanout is True
+    assert comm_only._laser_minimize_fanout is True
+    assert post_balance._laser_minimize_fanout is True
+
+
+def test_post_balance_only_can_not_enable_fanout() -> None:
+    router = _DummyLaserRouter(
+        num_experts=8,
+        expert_map=torch.tensor([0, 1, 2, 3, -1, -1, -1, -1]),
+        enable_locality=None,
+        use_all2all_kernels=True,
+        all2all_backend="deepep_high_throughput",
+        laser_config_overrides={
+            "post_balance_only": True,
+            "minimize_fanout": True,
+        },
+    )
+
+    assert router._laser_post_balance_only is True
+    assert router._laser_minimize_fanout is False
+    assert router._laser_max_candidates == 1
+    assert router._laser_m_choices == 1
 
 
 def test_post_balance_logging_uses_redirected_cuda_result() -> None:
@@ -1120,7 +1191,10 @@ def test_post_balance_logging_uses_redirected_cuda_result() -> None:
 
     def fake_cuda_op(*args):
         out_weights, out_ids, gating = args[0], args[1], args[3]
-        post_balance_flags.append(bool(args[-7]))
+        post_balance_flags.append(bool(args[25]))
+        assert args[35].numel() == router.ep_size + 1
+        assert args[36].numel() >= gating.size(0) * router.global_num_experts
+        assert args[37].numel() >= gating.size(0) * router.global_num_experts
         values, ids = torch.topk(gating, out_ids.size(1), dim=-1)
         out_weights.copy_(torch.softmax(gating, dim=-1).gather(1, ids))
         out_ids.copy_(ids.to(dtype=out_ids.dtype))

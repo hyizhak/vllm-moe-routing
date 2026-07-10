@@ -972,6 +972,16 @@ class LaserConfig:
             balancing with no comm term (and no chunking).
         locality_bias (float): Remote-expert penalty in units of one expected
             routed-token load step when locality is enabled.
+        minimize_fanout (bool): When locality is active, make final top-k
+            selection incremental. The first expert uses the normal
+            communication score; each later slot charges one additional
+            locality-cost unit if it opens a new remote destination rank.
+            Local experts and experts on a remote rank already selected for
+            that token pay no fan-out charge. This reduces all-to-all peer
+            fan-out without expanding the accuracy-bounded candidate pool.
+            Enabled by default for communication-aware routing, including
+            comm_cost_only and normal post_balance. It never applies to
+            post_balance_only, whose first stage remains plain top-k.
         comm_cost_only (bool): Drop the dynamic within-batch load term and
             route the whole batch in a single kernel launch (no chunking;
             CUDA-graph-friendly fast path). Despite the name this is the
@@ -1087,6 +1097,7 @@ class LaserConfig:
     noise_multiplier: float = 0.0
     enable_locality: Optional[bool] = None
     locality_bias: float = 5.0
+    minimize_fanout: bool = True
     comm_cost_only: bool = False
     t_fix_reference: str = "top1"
     load_granularity: str = "ep_rank"

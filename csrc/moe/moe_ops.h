@@ -26,7 +26,14 @@ void laser_routing(torch::Tensor& topk_weights, torch::Tensor& topk_indices,
                    const std::optional<torch::Tensor>& post_balance_expert_ranks,
                    const std::optional<torch::Tensor>& post_balance_capacity,
                    int64_t post_balance_max_candidates,
-                   int64_t post_balance_m_choices);
+                   int64_t post_balance_m_choices, bool minimize_fanout,
+                   int64_t fanout_source_rank, int64_t fanout_num_ranks,
+                   const std::optional<torch::Tensor>&
+                       post_balance_rank_load_workspace,
+                   const std::optional<torch::Tensor>&
+                       post_balance_pool_ids_workspace,
+                   const std::optional<torch::Tensor>&
+                       post_balance_pool_prob_workspace);
 
 void moe_sum(torch::Tensor& input, torch::Tensor& output);
 

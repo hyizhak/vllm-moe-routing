@@ -285,13 +285,73 @@ def _laser_rank_loads(
     not current_platform.is_cuda() or not torch.cuda.is_available(),
     reason="This test requires a CUDA platform with an available GPU.",
 )
+@pytest.mark.parametrize("num_experts", [8, 10])
+def test_laser_minimizes_incremental_remote_rank_fanout(num_experts):
+    """After the first expert, reuse an open remote rank when possible."""
+    device = "cuda"
+    top_k = 4
+    expert_ranks = (
+        torch.arange(num_experts, device=device, dtype=torch.int32) // 2
+    )
+    locality_costs = (expert_ranks != 0).to(dtype=torch.float32)
+    logits = torch.full(
+        (1, num_experts), -20.0, device=device, dtype=torch.float32
+    )
+    # Experts 0/1 are local. Without fan-out minimization the two best remote
+    # experts are 2 (rank 1) and 4 (rank 2). Once expert 2 opens rank 1, the
+    # incremental cost should make expert 3 beat expert 4 for slot four.
+    logits[0, :6] = torch.tensor(
+        [8.0, 7.0, 6.0, 0.0, 5.5, -1.0], device=device
+    )
+
+    def run(minimize_fanout):
+        weights = torch.empty((1, top_k), device=device, dtype=torch.float32)
+        ids = torch.empty((1, top_k), device=device, dtype=torch.int32)
+        zeros = torch.zeros(num_experts, device=device, dtype=torch.float32)
+        ops.laser_routing(
+            topk_weights=weights,
+            topk_ids=ids,
+            counts=zeros,
+            gating_output=logits,
+            loads=zeros,
+            locality_costs=locality_costs,
+            select_noise=logits,
+            subsample_noise=logits,
+            top_k=top_k,
+            max_candidates=num_experts,
+            m_choices=num_experts,
+            epsilon_high=1.0,
+            t_fix=0.0,
+            load_scale_factor=0.0,
+            locality_penalty_scale=10.0,
+            is_random_mode=False,
+            expert_locality_ranks=expert_ranks,
+            minimize_fanout=minimize_fanout,
+            fanout_source_rank=0,
+            fanout_num_ranks=(num_experts + 1) // 2,
+        )
+        return ids
+
+    torch.testing.assert_close(
+        run(False), torch.tensor([[0, 1, 2, 4]], device=device, dtype=torch.int32)
+    )
+    torch.testing.assert_close(
+        run(True), torch.tensor([[0, 1, 2, 3]], device=device, dtype=torch.int32)
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not torch.cuda.is_available(),
+    reason="This test requires a CUDA platform with an available GPU.",
+)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("capacity_factor", [1.0, 1.25, 2.0])
 def test_laser_post_balance_caps_heavy_ranks(dtype, capacity_factor):
-    """Post-balancing sheds a too-heavy rank's excess (lowest-count-priority)
-    into less-loaded ranks within each token's candidate pool, reducing
-    imbalance while preserving distinct top-k experts. Placement reads loads
-    once and is approximate, so only the hot rank is guaranteed <= cap."""
+    """Post-balancing sheds a too-heavy rank's weakest slots into less-loaded
+    ranks within each token's candidate pool, while preserving distinct top-k
+    experts. With a full candidate pool, live destination reservations make
+    every rank respect the cap; constrained pools may still leave a source
+    above cap when no eligible destination remains."""
     current_platform.seed_everything(0)
     device = "cuda"
     num_tokens = 64
@@ -323,6 +383,29 @@ def test_laser_post_balance_caps_heavy_ranks(dtype, capacity_factor):
             (num_tokens, top_k), device=device, dtype=torch.int32
         )
         counts = torch.zeros(num_experts, device=device, dtype=torch.float32)
+        rank_load_workspace = (
+            torch.empty(num_ranks + 1, device=device, dtype=torch.int32)
+            if post_balance
+            else None
+        )
+        pool_ids_workspace = (
+            torch.empty(
+                num_tokens * num_experts,
+                device=device,
+                dtype=torch.int32,
+            )
+            if post_balance
+            else None
+        )
+        pool_prob_workspace = (
+            torch.empty(
+                num_tokens * num_experts,
+                device=device,
+                dtype=torch.float32,
+            )
+            if post_balance
+            else None
+        )
         ops.laser_routing(
             topk_weights=topk_weights,
             topk_ids=topk_ids,
@@ -344,6 +427,9 @@ def test_laser_post_balance_caps_heavy_ranks(dtype, capacity_factor):
             post_balance_capacity_factor=capacity_factor,
             post_balance_num_ranks=num_ranks,
             post_balance_expert_ranks=rank_of_expert,
+            post_balance_rank_load_workspace=rank_load_workspace,
+            post_balance_pool_ids_workspace=pool_ids_workspace,
+            post_balance_pool_prob_workspace=pool_prob_workspace,
         )
         return topk_weights, topk_ids
 
@@ -363,9 +449,10 @@ def test_laser_post_balance_caps_heavy_ranks(dtype, capacity_factor):
     # destination), and with the full candidate pool every mover can place.
     assert int(balanced_loads[0].item()) <= cap
     assert int(balanced_loads[0].item()) < int(baseline_loads[0].item())
-    # Overall imbalance drops. (This method reads loads once and does not
-    # update them during placement, so destinations are only approximately
-    # balanced and may exceed cap — hence no global max <= cap assertion.)
+    # The full candidate pool makes the target feasible. Live atomic
+    # reservations prevent every destination from crossing the cap.
+    assert int(balanced_loads.max().item()) <= cap
+    # Overall imbalance drops.
     assert int(balanced_loads.max().item()) < int(baseline_loads.max().item())
     # Nothing lost; every token still has top_k DISTINCT experts; weights sane.
     assert int(balanced_loads.sum().item()) == total
@@ -378,3 +465,83 @@ def test_laser_post_balance_caps_heavy_ranks(dtype, capacity_factor):
     # NOTE: which specific tokens move is not deterministic (mover selection
     # rides an atomic per-rank arrival counter), so no run-to-run id equality
     # is asserted; the shed COUNT (hot rank -> cap) is what is stable.
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not torch.cuda.is_available(),
+    reason="This test requires a CUDA platform with an available GPU.",
+)
+def test_laser_post_balance_constrained_pool_never_overfills_destinations():
+    """An EP8 pool that exposes too few ranks cannot satisfy the global cap.
+
+    The overloaded source may remain above cap, but ranks that receive moved
+    assignments must never cross it. This exercises failed destination claims
+    and their rollback under heavy contention.
+    """
+    device = "cuda"
+    num_tokens = 256
+    num_experts = num_ranks = 8
+    top_k = 2
+    capacity_factor = 1.1
+    rank_of_expert = torch.arange(
+        num_experts, device=device, dtype=torch.int32
+    )
+
+    gating = torch.full(
+        (num_tokens, num_experts), -20.0, device=device, dtype=torch.float32
+    )
+    # Plain top-k puts every slot on ranks 0/1. The post-balance C=6/M=5
+    # pool is deterministically subsampled by gating score to ranks 0..4, so
+    # ranks 5..7 are unreachable and full balance is infeasible.
+    for expert in range(num_experts):
+        gating[:, expert] = 10.0 - expert
+
+    topk_weights = torch.empty(
+        (num_tokens, top_k), device=device, dtype=torch.float32
+    )
+    topk_ids = torch.empty(
+        (num_tokens, top_k), device=device, dtype=torch.int32
+    )
+    zeros_e = torch.zeros(num_experts, device=device, dtype=torch.float32)
+    rank_load_workspace = torch.empty(
+        num_ranks + 1, device=device, dtype=torch.int32
+    )
+    pool_ids_workspace = torch.empty(
+        num_tokens * 5, device=device, dtype=torch.int32
+    )
+    pool_prob_workspace = torch.empty(
+        num_tokens * 5, device=device, dtype=torch.float32
+    )
+    ops.laser_routing(
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        counts=zeros_e,
+        gating_output=gating,
+        loads=zeros_e,
+        locality_costs=zeros_e,
+        select_noise=gating,
+        subsample_noise=gating,
+        top_k=top_k,
+        max_candidates=top_k,
+        m_choices=top_k,
+        epsilon_high=1.0,
+        t_fix=0.0,
+        load_scale_factor=0.0,
+        locality_penalty_scale=0.0,
+        is_random_mode=False,
+        post_balance=True,
+        post_balance_capacity_factor=capacity_factor,
+        post_balance_num_ranks=num_ranks,
+        post_balance_expert_ranks=rank_of_expert,
+        post_balance_max_candidates=6,
+        post_balance_m_choices=5,
+        post_balance_rank_load_workspace=rank_load_workspace,
+        post_balance_pool_ids_workspace=pool_ids_workspace,
+        post_balance_pool_prob_workspace=pool_prob_workspace,
+    )
+
+    loads = _laser_rank_loads(topk_ids, rank_of_expert, num_ranks)
+    cap = math.ceil(capacity_factor * num_tokens * top_k / num_ranks)
+    assert int(loads[2:].max().item()) <= cap
+    assert int(loads[:2].max().item()) > cap
+    assert int(loads.sum().item()) == num_tokens * top_k

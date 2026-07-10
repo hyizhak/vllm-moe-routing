@@ -2187,6 +2187,7 @@ class LaserRoutingMixin:
     _laser_expert_ep_ranks_i32_ref = None
     _laser_post_balance_capacity_ref = None
     _laser_comm_cost_continuous = False
+    _laser_minimize_fanout = False
     _laser_cost_quantum = 0.0625
     _laser_ema_weight = 0.0
     _laser_ema_decay = 0.9
@@ -2218,6 +2219,9 @@ class LaserRoutingMixin:
     _laser_out_pair = None
     # False only while working_loads is known to be all zeros.
     _laser_working_loads_dirty = True
+    _laser_post_balance_rank_load_cache = None
+    _laser_post_balance_pool_ids_cache = None
+    _laser_post_balance_pool_prob_cache = None
     # Hierarchical comm-cost state; None means binary local/remote costs.
     _laser_comm_tiers = None
     _laser_rank_node_ids_cache = None
@@ -2392,6 +2396,9 @@ class LaserRoutingMixin:
         self._laser_topk_weights_cache: torch.Tensor | None = None
         self._laser_topk_ids_cache: torch.Tensor | None = None
         self._laser_token_owner_ranks_cache: torch.Tensor | None = None
+        self._laser_post_balance_rank_load_cache: torch.Tensor | None = None
+        self._laser_post_balance_pool_ids_cache: torch.Tensor | None = None
+        self._laser_post_balance_pool_prob_cache: torch.Tensor | None = None
         self._laser_token_owner_ranks_signature: tuple[
             int,
             torch.device,
@@ -2910,6 +2917,15 @@ class LaserRoutingMixin:
                 self.__class__.__name__,
             )
         self._laser_comm_cost_continuous = self._laser_continuous_enabled()
+        # Fan-out is an incremental communication cost in first-stage routing.
+        # It is intentionally inactive in post_balance_only, whose contract is
+        # plain top-k before the independent balancing stage.
+        self._laser_minimize_fanout = (
+            bool(getattr(cfg, "minimize_fanout", True))
+            and bool(self.laser_locality_enabled)
+            and not post_balance_only
+            and ep_size > 1
+        )
         cost_quantum = float(getattr(cfg, "cost_quantum", 0.0625))
         if cost_quantum <= 0.0:
             raise ValueError(f"cost_quantum must be > 0, got {cost_quantum}")
@@ -3004,6 +3020,16 @@ class LaserRoutingMixin:
             # continuous mode uses static per-expert costs instead.
             and not self._laser_comm_cost_continuous
         )
+        fanout_rank_count = (
+            int(self.dp_size)
+            if self._laser_token_locality_possible
+            else ep_size
+        )
+        if self._laser_minimize_fanout and fanout_rank_count > 128:
+            raise ValueError(
+                "minimize_fanout supports at most 128 locality ranks, got "
+                f"{fanout_rank_count}"
+            )
         if (
             self._laser_comm_cost_continuous
             and bool(self.laser_locality_enabled)
@@ -3155,6 +3181,16 @@ class LaserRoutingMixin:
             return min(ep_rank // ranks_per_dp, dp_size - 1)
 
         return int(getattr(self, "dp_rank", 0))
+
+    def _laser_current_expert_locality_rank(self) -> int:
+        """Current rank in laser_expert_locality_ranks' coordinate system."""
+        ep_size = max(int(getattr(self, "ep_size", 1)), 1)
+        dp_size = max(int(getattr(self, "dp_size", 1)), 1)
+        ep_rank = int(getattr(self, "ep_rank", 0))
+        if dp_size > 1 and ep_size % dp_size == 0:
+            ranks_per_dp = max(ep_size // dp_size, 1)
+            return min(ep_rank // ranks_per_dp, dp_size - 1)
+        return min(ep_rank, ep_size - 1)
 
     def _laser_token_owner_ranks(
         self,
@@ -3825,6 +3861,36 @@ class LaserRoutingMixin:
                 / max(expected_load_per_expert, 1.0)
             )
         token_locality_possible = self._laser_token_locality_possible
+        minimize_fanout = self._laser_minimize_fanout and topk > 1
+        fanout_source_rank = self._laser_current_expert_locality_rank()
+        if self.dp_size > 1 and self.ep_size % self.dp_size == 0:
+            fanout_num_ranks = int(self.dp_size)
+        else:
+            fanout_num_ranks = int(self.ep_size)
+        pb_rank_load_workspace = None
+        pb_pool_ids_workspace = None
+        pb_pool_prob_workspace = None
+        if self._laser_post_balance and self._laser_cuda_op is not None:
+            pb_scratch_rows = self._laser_scratch_rows(M, device)
+            pb_rank_load_workspace = self._get_laser_scratch(
+                "_laser_post_balance_rank_load_cache",
+                (self._laser_post_balance_num_ranks + 1,),
+                dtype=torch.int32,
+                device=device,
+            )
+            pb_pool_elements = pb_scratch_rows * pb_m_param
+            pb_pool_ids_workspace = self._get_laser_scratch(
+                "_laser_post_balance_pool_ids_cache",
+                (pb_pool_elements,),
+                dtype=torch.int32,
+                device=device,
+            )
+            pb_pool_prob_workspace = self._get_laser_scratch(
+                "_laser_post_balance_pool_prob_cache",
+                (pb_pool_elements,),
+                dtype=torch.float32,
+                device=device,
+            )
         use_comm_only_cuda_fast_path = (
             self._laser_fast_path_static_ok
             and self._laser_cuda_op is not None
@@ -3942,6 +4008,12 @@ class LaserRoutingMixin:
                     pb_capacity,
                     pb_c_param,
                     pb_m_param,
+                    minimize_fanout,
+                    fanout_source_rank,
+                    fanout_num_ranks,
+                    pb_rank_load_workspace,
+                    pb_pool_ids_workspace,
+                    pb_pool_prob_workspace,
                 )
                 if renormalize:
                     row_sums = self._get_laser_exact_scratch(
@@ -4221,6 +4293,12 @@ class LaserRoutingMixin:
                         pb_capacity,
                         pb_c_param,
                         pb_m_param,
+                        minimize_fanout,
+                        fanout_source_rank,
+                        fanout_num_ranks,
+                        pb_rank_load_workspace,
+                        pb_pool_ids_workspace,
+                        pb_pool_prob_workspace,
                     )
                     if can_sync_laser_debug:
                         torch.cuda.synchronize(gating_output.device)
@@ -4286,6 +4364,7 @@ class LaserRoutingMixin:
         if (
             use_fallback
             and self.triton_kernel is not None
+            and not minimize_fanout
             and not use_all_laser_candidates
             and topk_ids.dtype == torch.int32
         ):
@@ -4561,8 +4640,56 @@ class LaserRoutingMixin:
                 # Mask non-candidates
                 sort_keys = sort_keys.masked_fill(~is_candidate, float('inf'))
                 
-                # Select Final
-                _, chunk_topk_ids = torch.topk(sort_keys, topk, dim=-1, largest=False)
+                # Select final experts. Fan-out mode is incremental: after the
+                # first expert, opening a new remote rank costs one additional
+                # locality unit, while local and already-open ranks cost zero.
+                if minimize_fanout:
+                    if use_token_locality:
+                        chunk_source_ranks = chunk_token_owner_ranks
+                    else:
+                        chunk_source_ranks = torch.full(
+                            (end_idx - start_idx,),
+                            fanout_source_rank,
+                            device=sort_keys.device,
+                            dtype=expert_locality_ranks.dtype,
+                        )
+                    selected_id_columns = []
+                    for slot in range(topk):
+                        step_sort_keys = sort_keys
+                        if slot > 0:
+                            selected_ids = torch.stack(
+                                selected_id_columns, dim=1
+                            )
+                            selected_ranks = expert_locality_ranks[
+                                selected_ids
+                            ]
+                            reuses_rank = (
+                                expert_locality_ranks.view(1, -1, 1)
+                                == selected_ranks.unsqueeze(1)
+                            ).any(dim=2)
+                            is_local = (
+                                expert_locality_ranks.unsqueeze(0)
+                                == chunk_source_ranks.unsqueeze(1)
+                            )
+                            opens_remote_peer = ~is_local & ~reuses_rank
+                            step_sort_keys = sort_keys + (
+                                opens_remote_peer.to(dtype=sort_keys.dtype)
+                                * locality_penalty_scale
+                            )
+                        selected_id = step_sort_keys.argmin(dim=1)
+                        selected_id_columns.append(selected_id)
+                        sort_keys.scatter_(
+                            1,
+                            selected_id.unsqueeze(1),
+                            float("inf"),
+                        )
+                    chunk_topk_ids = torch.stack(
+                        selected_id_columns, dim=1
+                    )
+                else:
+                    _, chunk_topk_ids = torch.topk(
+                        sort_keys, topk, dim=-1, largest=False
+                    )
                 chunk_topk_weights = torch.gather(chunk_probs, 1, chunk_topk_ids)
                 
                 # Merge Results (Fallback to baseline if LASER not needed)
