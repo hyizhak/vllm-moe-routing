@@ -401,8 +401,11 @@ class ImbalancedRandomDataset(BenchmarkDataset):
     DEFAULT_INPUT_LEN = 1024
     DEFAULT_OUTPUT_LEN = 128
     DEFAULT_RANGE_RATIO = 0.0
-    DEFAULT_IMBALANCE = 0.9
+    # Calibrated for neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8 with EP=2.
+    # Other models must override this after running calibrate_router_skew.py.
+    DEFAULT_IMBALANCE = 1.0
     DEFAULT_NUM_HOT_TOKENS = 1
+    DEFAULT_CALIBRATED_HOT_TOKEN_ID = 16756
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -431,6 +434,8 @@ class ImbalancedRandomDataset(BenchmarkDataset):
         num_special_tokens = tokenizer.num_special_tokens_to_add()
 
         cfg = ImbalanceConfig(imbalance=imbalance, num_hot_tokens=num_hot_tokens)
+        if hot_token_ids is None:
+            hot_token_ids = [self.DEFAULT_CALIBRATED_HOT_TOKEN_ID]
         if hot_token_ids:
             selected_hot_ids = np.asarray(hot_token_ids, dtype=np.int64)
             invalid_ids = selected_hot_ids[

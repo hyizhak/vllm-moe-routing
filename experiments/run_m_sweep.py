@@ -223,8 +223,8 @@ def resolve_dataset(args: argparse.Namespace) -> list:
     if entry and entry[0] == "imbalanced-random":
         # run_sweep.py reads an optional 3rd field as the imbalance fraction:
         # the share of tokens routed to a fixed hot expert set (drives MoE
-        # expert-load skew). Default 0.95 when not overridden via --imbalance.
-        imbalance = args.imbalance if args.imbalance is not None else 0.95
+        # expert-load skew). Default 1.0 when not overridden via --imbalance.
+        imbalance = args.imbalance if args.imbalance is not None else 1.0
         entry = [entry[0], entry[1] if len(entry) > 1 else "", imbalance]
     return entry
 
@@ -586,7 +586,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--imbalance",
         type=float,
-        default=None,
+        default=1.0,
         help=(
             "Imbalance fraction in [0, 1] for --dataset imbalanced-random: "
             "share of tokens routed to a fixed hot expert set. Ignored for "
@@ -596,13 +596,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--imbalance-hot-token-id",
         type=int,
-        default=None,
+        default=16756,
         help="Model-calibrated token id used by the imbalanced serving workload.",
     )
     parser.add_argument(
         "--imbalance-skew-phase",
         choices=["prefill", "decode", "both"],
-        default="prefill",
+        default="both",
         help="Apply imbalanced-random skew during prefill, decode, or both.",
     )
     parser.add_argument(
