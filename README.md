@@ -220,8 +220,11 @@ block next to `laser_configs` inside `additional_config`:
 ```
 
 How it works: every engine step, the model runner hook times the step (host clock) and records
-the negated per-token time as reward, bucketed into decode/prefill contexts
-(`decode_token_threshold`, default 256) with idle-gap outliers dropped (`outlier_factor`). Each
+the negated per-token time as reward — normalized by a running median for the same (context,
+batch-size-bucket) regime, so samples are load-independent relative slowdowns (-1.0 = par)
+rather than raw latencies that confound arm quality with concurrency drift. Rewards are
+bucketed into decode/prefill contexts (`decode_query_len_threshold` per request,
+`decode_token_threshold` as fallback) with idle-gap outliers dropped (`outlier_factor`). Each
 `interval_steps` epoch, the tuner picks the next arm — round-robin over all arms first
 (`round_robin_rounds`, default 2 passes), then discounted Gaussian Thompson sampling
 (`discount`, default 0.98) — and writes it into every LASER layer's lambda buffer.
@@ -231,12 +234,18 @@ Scope and safety:
 - Requires `comm_cost_continuous`; the arms only reorder candidates **within** the stage-1
   accuracy-preserving pool (score is never traded), so no online accuracy signal is needed.
 - Under **TP > 1**, epoch decisions are broadcast from the first TP rank (`sync_tp`, default
-  true) so replicated routing stays rank-consistent.
+  true) so replicated routing stays rank-consistent. Setting `sync_tp: false` at TP > 1
+  deactivates the tuner instead of silently diverging top-k across ranks.
 - Under **allgather_reducescatter DP+EP** the tuner deactivates itself: those ranks must route
   the union batch identically and DP ranks cannot be kept in lockstep. DeepEP-style paths route
-  rank-locally pre-dispatch, where per-rank lambda is safe.
-- During `warmup_steps` the config's own `load_ema_weight` runs untouched and no rewards are
-  recorded.
+  rank-locally pre-dispatch, where per-rank lambda is safe for correctness — though rewards
+  remain coupled through the MoE all-to-all, so ranks converge to a joint compromise rather
+  than per-rank optima.
+- If the tuner deactivates at runtime (e.g. a failed TP broadcast), registered layers are
+  restored to the config baseline (config `load_ema_weight`; post-balance capacity +inf where
+  the tuner was driving it) — no arm stays frozen in the device buffers.
+- During `warmup_steps` the config's own `load_ema_weight` runs untouched; baseline windows
+  build but no rewards are recorded.
 
 **Example (continuous integrated system cost, DP+EP with DeepEP)**  
 All routing knobs added for the batch-preserving integrated cost, with their defaults spelled

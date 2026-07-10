@@ -10,14 +10,23 @@ at replay, so arm switches take effect on the very next step without
 re-capturing anything.
 
 Reward is the negated per-token step time (host wall clock between
-consecutive `on_step` calls), bucketed into decode/prefill contexts and
-filtered for idle-gap outliers. Samples are token-weighted so an arm's
-posterior mean is the throughput-correct aggregate rather than an
-equal-weight mean-of-ratios, and the first steps after an arm switch are
-discarded (burn-in) because the frozen load EMA still reflects the
-previous arm. The policy is round-robin over the arms first (forced
-exploration), then discounted Gaussian Thompson sampling — the discount
-keeps the posterior tracking non-stationary workloads.
+consecutive `on_step` calls) divided by a running median of per-token
+times from the same (context, batch-size-bucket) regime, so each sample
+is a dimensionless relative slowdown (-1.0 = par with the regime's
+recent typical step). Normalizing removes the concurrency confound: raw
+per-token time varies close to an order of magnitude with batch size
+and load drifts on the same timescale as the posterior memory, so an
+arm measured mostly in low-concurrency windows would otherwise look
+artificially bad, and the batch-size spread would inflate posterior
+variance. Rewards are bucketed into decode/prefill contexts, and
+idle-gap outliers are filtered against the same per-regime median.
+Samples are token-weighted so an arm's posterior mean is the
+throughput-correct aggregate rather than an equal-weight
+mean-of-ratios, and the first steps after an arm switch are discarded
+(burn-in) because the frozen load EMA still reflects the previous arm.
+The policy is round-robin over the arms first (forced exploration),
+then discounted Gaussian Thompson sampling — the discount keeps the
+posterior tracking non-stationary workloads.
 
 Scope/correctness notes:
 - Arms only touch `load_ema_weight`, which reorders candidates within
@@ -25,11 +34,26 @@ Scope/correctness notes:
   (see LaserConfig.comm_cost_continuous). No accuracy guardrail needed.
 - With TP > 1, replicated routing must stay rank-consistent, so epoch
   decisions are broadcast from the first TP rank over the TP cpu group
-  (all TP workers execute the same steps in lockstep).
+  (all TP workers execute the same steps in lockstep). Disabling
+  sync_tp at TP > 1 would silently diverge top-k across ranks, so the
+  tuner deactivates instead of honoring it.
 - With allgather_reducescatter DP+EP, all EP ranks route the SAME union
   batch and must agree exactly; DP ranks step independently, so the
   tuner cannot keep them consistent and deactivates itself. DeepEP-style
-  paths route rank-locally pre-dispatch, where per-rank lambda is safe.
+  paths route rank-locally pre-dispatch, where per-rank lambda is safe
+  for correctness — but rewards are still coupled through the MoE
+  all-to-all (a step is as fast as the slowest rank), so each rank's
+  posterior partially reflects the arms other ranks chose, and per-rank
+  tuning converges to a joint compromise rather than each rank's own
+  optimum. Epoch counters drift across DP ranks (idle steps do not
+  advance them), so decisions cannot be aligned with a step-count
+  collective; identical seeds at least keep the forced-exploration
+  phase loosely in phase.
+- Safety checks fail CLOSED: if registration cannot verify the backend
+  topology, the tuner deactivates rather than tuning blind. Runtime
+  deactivation restores every registered layer to its config-derived
+  baseline (config lambda; post-balance capacity +inf where the tuner
+  was driving it), so no arm stays frozen in the device buffers.
 """
 
 from __future__ import annotations
@@ -62,10 +86,18 @@ _UNSEEN_SCORE = float("inf")
 # abandoned context from pinning the choice forever.
 _CTX_WEIGHT_FLOOR = 0.05
 
-# Minimum samples in a context's reference window before the idle-gap
-# outlier filter engages. Kept small so the window (and its median) builds
-# quickly; the always-append policy in _record_reward keeps it tracking.
-_OUTLIER_MIN_SAMPLES = 8
+# Minimum samples in a (context, batch-size-bucket) window before its
+# median is a usable baseline: rewards for that regime are only recorded
+# once the reference exists. Kept small so the window builds quickly; the
+# always-append policy in _record_reward keeps it tracking afterwards,
+# and windows also fill during warmup so steady regimes are ready before
+# the first arm is applied.
+_BASELINE_MIN_SAMPLES = 8
+
+# Per-(context, bucket) reference window length. Long enough for a stable
+# median, short enough that a persistent regime shift flips it within a
+# couple of epochs.
+_BASELINE_WINDOW = 128
 
 # Non-modular DP+EP backends that route a gathered UNION batch, so every
 # rank's top-k must be identical. Per-rank lambda tuning would make ranks
@@ -107,7 +139,8 @@ class LaserTunerConfig:
     # Steps per epoch: the arm is held fixed for this many engine steps.
     interval_steps: int = 64
     # Steps to leave the config's own load_ema_weight untouched before
-    # tuning starts (server/cache warmup; no rewards recorded).
+    # tuning starts (server/cache warmup; baseline windows build but no
+    # rewards are recorded).
     warmup_steps: int = 128
     # Forced-exploration passes over all arms before Thompson sampling.
     round_robin_rounds: int = 2
@@ -127,7 +160,8 @@ class LaserTunerConfig:
     # by the previous arm and take a few steps to reflect the new lambda,
     # so those steps would misattribute the transition to the new arm.
     burn_in_steps: int = 8
-    # Skip reward samples > factor x running median (idle gaps, GC, ...).
+    # Skip reward samples > factor x the regime's running median (idle
+    # gaps, GC pauses, ...).
     outlier_factor: float = 5.0
     # Broadcast epoch decisions from the first TP rank (required for
     # rank-consistent routing under TP > 1; harmless at TP == 1).
@@ -157,6 +191,13 @@ class LaserTunerConfig:
                 raise ValueError(f"laser_tuner.arms must be unique, got {arms}")
             kwargs["arms"] = arms
         if kwargs.get("strategy_arms") is not None:
+            if "arms" in kwargs:
+                raise ValueError(
+                    "laser_tuner.arms and laser_tuner.strategy_arms are "
+                    "mutually exclusive: strategy_arms already fixes each "
+                    "arm's ema_lambda, so a separate arms list would be "
+                    "silently ignored"
+                )
             parsed: list[tuple[float, float | None]] = []
             for entry in kwargs["strategy_arms"]:
                 if not isinstance(entry, dict):
@@ -255,6 +296,12 @@ class _ArmPosterior:
         self.wsum *= gamma
         self.m2 *= gamma
 
+    def std_err(self) -> float:
+        if self.count <= 0.0 or self.wsum <= 0.0:
+            return 0.0
+        variance = self.m2 / self.wsum
+        return math.sqrt(variance / self.count) if variance > 0.0 else 0.0
+
     def sample(self, rng: random.Random) -> float:
         # Only a never-observed arm is optimistically "unseen". A measured
         # arm whose discounted count has decayed stays finite; its widening
@@ -263,8 +310,7 @@ class _ArmPosterior:
             return _UNSEEN_SCORE
         if self.count <= 0.0 or self.wsum <= 0.0:
             return self.mean
-        variance = self.m2 / self.wsum
-        std_err = math.sqrt(variance / self.count) if variance > 0.0 else 0.0
+        std_err = self.std_err()
         return rng.gauss(self.mean, std_err) if std_err > 0.0 else self.mean
 
 
@@ -279,10 +325,10 @@ class LaserTuner:
         self._rng = random.Random(config.seed)
         self._posteriors: dict[tuple[int, int], _ArmPosterior] = {}
         self._ctx_weight = {_CTX_DECODE: 0.0, _CTX_PREFILL: 0.0}
-        self._recent_per_token = {
-            _CTX_DECODE: deque(maxlen=256),
-            _CTX_PREFILL: deque(maxlen=256),
-        }
+        # Per-(context, batch-size-bucket) windows of recent per-token
+        # times. Their medians are the normalization baseline and the
+        # outlier reference for that regime (see _record_reward).
+        self._baseline_windows: dict[tuple[int, int], deque] = {}
         # Normalize legacy lambda arms and strategy arms into one arm list.
         if config.strategy_arms is not None:
             self._arms = [
@@ -308,6 +354,10 @@ class LaserTuner:
             and math.isfinite(a.post_balance_capacity)
             for a in self._arms
         )
+        # True iff some arm sets a positive lambda; lambda-0-only arm sets
+        # (e.g. pb-off vs pb-on arbitration) never read the EMA term, so
+        # layers can skip the per-step EMA update + cost assembly.
+        self._tunes_lambda = any(a.ema_lambda > 0.0 for a in self._arms)
         self._round_robin = list(range(self._num_arms)) * int(
             config.round_robin_rounds
         )
@@ -338,14 +388,24 @@ class LaserTuner:
         """Whether any arm turns post-balancing on at a finite capacity."""
         return self._tunes_post_balance
 
+    @property
+    def tunes_lambda(self) -> bool:
+        """Whether any arm sets a positive load-EMA lambda. When False the
+        arms never read the EMA term, so layers need not keep the per-step
+        EMA update + integrated cost assembly in the captured step."""
+        return self._tunes_lambda
+
     def register_layer(self, layer) -> None:
         """Called by each LASER layer at init. A layer is tunable if its cost
         is continuous (so lambda arms bite) OR the tuner tunes post-balancing
         and the layer can run it (`_laser_post_balance_capable`); otherwise the
-        arms are inert there and it is skipped. A union-batch DP+EP backend
-        (allgather_reducescatter or naive) deactivates the tuner: those ranks
-        must route the gathered union batch identically, and DP ranks cannot be
-        kept in sync."""
+        arms are inert there and it is skipped.
+
+        Safety checks fail CLOSED: a union-batch DP+EP backend
+        (allgather_reducescatter or naive), PCP, sync_tp disabled under
+        TP > 1, or a failure to introspect the topology at all each
+        deactivate the tuner — rank-divergent arms silently corrupt
+        replicated/union routing, which is strictly worse than not tuning."""
         if not self._active:
             return
         continuous = bool(getattr(layer, "_laser_comm_cost_continuous", False))
@@ -359,29 +419,77 @@ class LaserTuner:
                 None,
             )
             backend = getattr(parallel, "all2all_backend", None)
-            pcp_union_batch = int(getattr(layer, "pcp_size", 1)) > 1
-            if (
-                pcp_union_batch
-                or (
-                    backend in _UNION_BATCH_BACKENDS
-                    and int(getattr(layer, "dp_size", 1)) > 1
-                )
-            ):
-                self._deactivate(
-                    f"{('PCP' if pcp_union_batch else backend)} union routing "
-                    "uses a gathered batch whose "
-                    "top-k must be identical on every rank; per-rank lambda "
-                    "tuning would corrupt the combine"
-                )
-                return
-        except Exception:
-            pass
+            tp_size = int(getattr(parallel, "tp_size", 1) or 1)
+            dp_size = int(getattr(layer, "dp_size", 1) or 1)
+            pcp_union_batch = int(getattr(layer, "pcp_size", 1) or 1) > 1
+        except Exception as exc:
+            self._deactivate(
+                "could not verify routing-safety preconditions while "
+                f"registering {type(layer).__name__} ({exc!r})"
+            )
+            return
+        if pcp_union_batch or (
+            backend in _UNION_BATCH_BACKENDS and dp_size > 1
+        ):
+            self._deactivate(
+                f"{('PCP' if pcp_union_batch else backend)} union routing "
+                "uses a gathered batch whose "
+                "top-k must be identical on every rank; per-rank lambda "
+                "tuning would corrupt the combine"
+            )
+            return
+        if tp_size > 1 and not self.config.sync_tp:
+            self._deactivate(
+                f"sync_tp is disabled but tp_size={tp_size}: TP-replicated "
+                "routing needs rank-consistent arms, and per-rank tuning "
+                "would silently diverge top-k across TP ranks"
+            )
+            return
+        if dp_size > 1:
+            # Rank-local routing keeps per-rank arms CORRECT here, but step
+            # time is coupled through the MoE all-to-all, so each rank's
+            # rewards partially reflect the other ranks' arms (see module
+            # docstring).
+            logger.info_once(
+                "LASER tuner: tuning per-rank under DP+EP; rewards are "
+                "coupled across ranks through the MoE all-to-all, so ranks "
+                "converge to a joint compromise rather than per-rank optima."
+            )
         self._layers.append(weakref.ref(layer))
 
     def _deactivate(self, reason: str) -> None:
-        if self._active:
-            logger.warning("LASER tuner deactivated: %s.", reason)
+        if not self._active:
+            return
         self._active = False
+        logger.warning("LASER tuner deactivated: %s.", reason)
+        self._restore_layer_baselines()
+
+    def _restore_layer_baselines(self) -> None:
+        """Return every registered layer to its config-derived state so a
+        deactivated tuner leaves no arm frozen in the device buffers:
+        lambda back to the config's resolved load_ema_weight, and the
+        post-balance capacity back to +inf on layers where the tuner was
+        driving it (their pb stage is always-launched inside captured
+        graphs and cannot be removed, but +inf makes it redirect nothing).
+        Best effort: deactivation runs from failure paths and must not
+        raise."""
+        for ref in self._layers:
+            layer = ref()
+            if layer is None:
+                continue
+            try:
+                resolve = getattr(layer, "_laser_resolved_ema_weight", None)
+                if resolve is not None:
+                    layer._laser_set_ema_weight(float(resolve()))
+                if getattr(layer, "_laser_post_balance_tuned", False):
+                    layer._laser_set_post_balance_capacity(float("inf"))
+            except Exception:
+                logger.warning(
+                    "LASER tuner: failed to restore a layer's baseline "
+                    "during deactivation.",
+                    exc_info=True,
+                )
+        self._layers = []
 
     # ------------------------------------------------------------------
     # Per-step hook (called by the model runner, outside CUDA graphs)
@@ -415,11 +523,29 @@ class LaserTuner:
             self._epoch_boundary()
 
     def _record_reward(self, now: float) -> None:
-        if (
-            self._applied_arm is None
-            or self._last_time is None
-            or self._prev_tokens <= 0
-        ):
+        if self._last_time is None or self._prev_tokens <= 0:
+            return
+        tokens = self._prev_tokens
+        per_token = (now - self._last_time) / tokens
+        ctx = self._classify_context(tokens, self._prev_reqs)
+        key = (ctx, tokens.bit_length())
+        window = self._baseline_windows.get(key)
+        if window is None:
+            window = deque(maxlen=_BASELINE_WINDOW)
+            self._baseline_windows[key] = window
+        # Baseline (and outlier reference) is the PRE-append median, then
+        # ALWAYS append: the window must track genuine regime shifts, or a
+        # persistent > outlier_factor jump would reject every subsequent
+        # sample forever and freeze the reward stream for this regime.
+        baseline = (
+            statistics.median(window)
+            if len(window) >= _BASELINE_MIN_SAMPLES
+            else None
+        )
+        window.append(per_token)
+        if self._applied_arm is None:
+            # Warmup: build baselines only; the config's own strategy is
+            # running and there is no arm to attribute the sample to.
             return
         if self._burn_in_remaining > 0:
             # Post-switch transient: the frozen load EMA / dispatch pattern
@@ -427,24 +553,20 @@ class LaserTuner:
             # representative of the new arm's steady state. Discard it.
             self._burn_in_remaining -= 1
             return
-        tokens = self._prev_tokens
-        per_token = (now - self._last_time) / tokens
-        ctx = self._classify_context(tokens, self._prev_reqs)
-        recent = self._recent_per_token[ctx]
-        # Decide outlier status against the PRE-append median, then ALWAYS
-        # append: the reference window must track genuine regime shifts, or
-        # a persistent > outlier_factor jump would reject every subsequent
-        # sample forever and freeze the reward stream for this context.
-        is_outlier = (
-            len(recent) >= _OUTLIER_MIN_SAMPLES
-            and per_token > self.config.outlier_factor * statistics.median(recent)
-        )
-        recent.append(per_token)
-        if is_outlier:
+        if baseline is None or baseline <= 0.0:
+            # This (context, size) regime has no reliable reference yet.
             return
-        # Weight by token count so the posterior mean is throughput-correct
-        # (see _ArmPosterior); reward is negated per-token time.
-        self._posterior(ctx, self._applied_arm).update(-per_token, float(tokens))
+        if per_token > self.config.outlier_factor * baseline:
+            # Idle gap / GC pause, not the arm's steady state.
+            return
+        # Reward is the negated per-token time RELATIVE to the regime's
+        # baseline (-1.0 = par), so samples taken at different batch sizes
+        # are comparable and load drift cannot masquerade as arm quality.
+        # Weight by token count so the posterior mean is the
+        # throughput-correct aggregate (see _ArmPosterior).
+        self._posterior(ctx, self._applied_arm).update(
+            -per_token / baseline, float(tokens)
+        )
         self._ctx_weight[ctx] += 1.0
 
     def _classify_context(self, tokens: int, reqs: int) -> int:
@@ -505,13 +627,13 @@ class LaserTuner:
         if active_total <= 0.0:
             return self._applied_arm if self._applied_arm is not None else 0
         # Optimistic but FINITE reward for an arm never observed in a given
-        # context: the best mean seen IN THAT CONTEXT, or 0.0 (the
-        # unreachable zero-latency bound) if that context has no samples yet.
-        # Per-context because decode and prefill per-token rewards live on
-        # very different scales — a single global max would let an unseen
-        # decode arm inherit prefill's much-less-negative optimum (or vice
-        # versa) and be explored out of turn. Weighted by the context's share
-        # below, so an unseen arm is explored when the context matters — not
+        # context: the best mean seen IN THAT CONTEXT, or 0.0 (unreachable —
+        # normalized rewards are strictly negative) if that context has no
+        # samples yet. Per-context because contexts can settle at different
+        # relative-slowdown levels — a global max would let an unseen arm in
+        # one context inherit the other's less-negative optimum and be
+        # explored out of turn. Weighted by the context's share below, so an
+        # unseen arm is explored when the context matters — not
         # force-selected by a marginal one, and not turned into an inf that
         # dominates every other arm.
         optimistic = {
@@ -646,7 +768,11 @@ class LaserTuner:
             "posteriors": {
                 f"{_CTX_NAMES[ctx]}/{self._arm_label(arm)}": {
                     "count": round(p.count, 3),
-                    "mean_neg_s_per_token": p.mean,
+                    "wsum": round(p.wsum, 1),
+                    # Negated per-token time relative to the regime
+                    # baseline; -1.0 = par (see _record_reward).
+                    "mean_reward": p.mean,
+                    "std_err": p.std_err(),
                 }
                 for (ctx, arm), p in sorted(self._posteriors.items())
             },

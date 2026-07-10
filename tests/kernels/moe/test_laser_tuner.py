@@ -301,7 +301,9 @@ def test_burn_in_drops_post_switch_samples() -> None:
 def test_per_request_context_classification() -> None:
     # Total tokens can exceed decode_token_threshold on a busy decode batch
     # (or with speculative draft tokens); classification by tokens-per-req
-    # keeps it in the decode context.
+    # keeps it in the decode context. Baseline windows are keyed by the
+    # classified context, so they expose the classification immediately
+    # (posteriors only appear once a window has enough samples).
     tuner, layer, clock = _make_tuner(
         arms=[1.0],
         round_robin_rounds=1,
@@ -312,11 +314,11 @@ def test_per_request_context_classification() -> None:
     for _ in range(4):  # 3 tokens/req -> decode, though 300 > 256
         tuner.on_step(300, num_reqs=100)
         clock.advance(0.01)
-    assert {ctx for (ctx, _arm) in tuner._posteriors} == {0}
+    assert {ctx for (ctx, _bucket) in tuner._baseline_windows} == {0}
     for _ in range(4):  # 30 tokens/req -> prefill
         tuner.on_step(300, num_reqs=10)
         clock.advance(0.01)
-    assert {ctx for (ctx, _arm) in tuner._posteriors} == {0, 1}
+    assert {ctx for (ctx, _bucket) in tuner._baseline_windows} == {0, 1}
 
 
 def test_zero_token_steps_do_not_advance_epoch() -> None:
@@ -402,6 +404,145 @@ def test_legacy_arms_do_not_touch_post_balance() -> None:
     tuner._apply(1)
     assert layer.applied[-1] == 1.0
     assert not hasattr(layer, "capacities")
+
+
+def test_registration_introspection_failure_fails_closed() -> None:
+    # The union-batch/TP checks exist to prevent rank-divergent routing; if
+    # they cannot run, the tuner must deactivate, not tune blind.
+    class _ExplodingLayer(_FakeLaserLayer):
+        @property
+        def moe_config(self):
+            raise RuntimeError("boom")
+
+    config = LaserTunerConfig.from_dict({"interval_steps": 8})
+    tuner = LaserTuner(config, clock=_FakeClock())
+    tuner.register_layer(_ExplodingLayer())
+    assert not tuner.is_active
+
+
+def test_sync_tp_disabled_under_tp_deactivates() -> None:
+    # Per-rank arms under TP-replicated routing silently diverge top-k, so
+    # sync_tp: false at tp_size > 1 must deactivate rather than be honored.
+    class _Parallel:
+        all2all_backend = "deepep_high_throughput"
+        tp_size = 2
+
+    class _MoEConfig:
+        moe_parallel_config = _Parallel()
+
+    class _TPLayer(_FakeLaserLayer):
+        moe_config = _MoEConfig()
+
+    off = LaserTuner(
+        LaserTunerConfig.from_dict({"sync_tp": False}), clock=_FakeClock()
+    )
+    off.register_layer(_TPLayer())
+    assert not off.is_active
+
+    # The same topology with the broadcast enabled registers fine.
+    on = LaserTuner(
+        LaserTunerConfig.from_dict({"sync_tp": True}), clock=_FakeClock()
+    )
+    on.register_layer(_TPLayer())
+    assert on.is_active
+    assert len(on._layers) == 1
+
+
+def test_deactivation_restores_config_lambda() -> None:
+    # A runtime deactivation (e.g. TP broadcast failure) must not leave the
+    # last-applied arm frozen in the device buffers.
+    class _RestorableLayer(_FakeLaserLayer):
+        def _laser_resolved_ema_weight(self) -> float:
+            return 0.25
+
+    config = LaserTunerConfig.from_dict({"arms": [0.0, 1.0], "sync_tp": False})
+    tuner = LaserTuner(config, clock=_FakeClock())
+    layer = _RestorableLayer()
+    tuner.register_layer(layer)
+    tuner._apply(1)
+    assert layer.laser_ema_weight.item() == 1.0
+    tuner._deactivate("test")
+    assert layer.laser_ema_weight.item() == 0.25
+
+
+def test_deactivation_restores_post_balance_off() -> None:
+    cfg = LaserTunerConfig.from_dict(
+        {
+            "strategy_arms": [
+                {"ema_lambda": 0.0},
+                {"ema_lambda": 0.0, "post_balance_factor": 1.25},
+            ],
+            "sync_tp": False,
+        }
+    )
+    tuner = LaserTuner(cfg, clock=_FakeClock())
+    layer = _FakePBLayer(continuous=True)
+    layer._laser_post_balance_tuned = True  # layer-side always-launch mode
+    tuner.register_layer(layer)
+    tuner._apply(1)
+    assert layer.capacities[-1] == 1.25
+    tuner._deactivate("test")
+    # The pb stage stays inside the captured graph; +inf makes it a no-op.
+    assert math.isinf(layer.capacities[-1])
+
+
+def test_arms_and_strategy_arms_are_mutually_exclusive() -> None:
+    try:
+        LaserTunerConfig.from_dict(
+            {
+                "arms": [0.0, 1.0],
+                "strategy_arms": [{"ema_lambda": 0.0}],
+            }
+        )
+        raise AssertionError("expected arms/strategy_arms rejection")
+    except ValueError:
+        pass
+
+
+def test_tunes_lambda_reflects_arm_set() -> None:
+    lam_tuner, _layer, _clock = _make_tuner(arms=[0.0, 1.0])
+    assert lam_tuner.tunes_lambda
+    cfg = LaserTunerConfig.from_dict(
+        {
+            "strategy_arms": [
+                {"ema_lambda": 0.0},
+                {"ema_lambda": 0.0, "post_balance_factor": 1.25},
+            ]
+        }
+    )
+    pb_only = LaserTuner(cfg, clock=_FakeClock())
+    # Lambda-0-only arms never read the EMA term, so layers may skip the
+    # per-step EMA update + cost assembly (_laser_ema_enabled gate).
+    assert not pb_only.tunes_lambda
+    assert pb_only.tunes_post_balance
+
+
+def test_rewards_are_normalized_per_size_bucket() -> None:
+    # Two decode regimes whose raw per-token times differ 10x, each steady:
+    # normalized rewards must sit at ~-1.0 for BOTH, so the posterior is not
+    # skewed by WHICH batch size an arm happened to be measured under.
+    tuner, layer, clock = _make_tuner(arms=[0.0], round_robin_rounds=1)
+    for _ in range(40):
+        tuner.on_step(16)  # small decode batch: 10x the per-token time
+        clock.advance(16 * 10e-6)
+        tuner.on_step(256)  # large decode batch
+        clock.advance(256 * 1e-6)
+    assert (0, (16).bit_length()) in tuner._baseline_windows
+    assert (0, (256).bit_length()) in tuner._baseline_windows
+    recorded = [p for p in tuner._posteriors.values() if p.seen]
+    assert recorded
+    for posterior in recorded:
+        assert abs(posterior.mean + 1.0) < 0.05
+
+
+def test_warmup_builds_baselines_before_first_arm() -> None:
+    # Baseline windows fill during warmup (the config's own strategy is
+    # running), so tuning starts with references already in place.
+    tuner, layer, clock = _make_tuner(warmup_steps=16)
+    _run_steps(tuner, layer, clock, 15, 64, lambda lam: 0.05)
+    assert layer.applied == []  # still inside warmup: nothing applied
+    window = tuner._baseline_windows[(0, (64).bit_length())]
+    assert len(window) >= 8
 
 
 def test_post_balance_capable_layer_registers_without_continuous() -> None:

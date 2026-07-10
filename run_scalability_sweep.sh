@@ -29,10 +29,10 @@
 set -Eeuo pipefail
 
 # ------------------------------------------------------------------ paths ----
-PROJECT_DIR="${PROJECT_DIR:-/scratch/yizhan/vllm-moe-routing}"
-SCR="${SCR:-/scratch/yizhan}"
+PROJECT_DIR="${PROJECT_DIR:-/tmp/workspace/vllm-moe-routing}"
+SCR="${SCR:-/tmp/workspace}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-RESULT_ROOT="${RESULT_ROOT:-$PROJECT_DIR/experiments/new-results/scalability-${STAMP}}"
+RESULT_ROOT="${RESULT_ROOT:-$PROJECT_DIR/experiments/aws_results/scalability-${STAMP}}"
 LOG_DIR="${LOG_DIR:-$SCR/experiment-logs/scalability/${STAMP}}"
 
 mkdir -p "$LOG_DIR" "$SCR/tmp" "$RESULT_ROOT"
@@ -46,11 +46,11 @@ DATASETS="${DATASETS:-gsm8k humaneval}"
 MODES="${MODES:-comm-only post-balance}"
 
 # Per-GPU saturation QPS, derived from the measured 4-GPU knee.
-MIXTRAL_SAT_PER_GPU="${MIXTRAL_SAT_PER_GPU:-24}"    # 96 / 4
-DEEPSEEK_SAT_PER_GPU="${DEEPSEEK_SAT_PER_GPU:-20}"  # 80 / 4
+MIXTRAL_SAT_PER_GPU="${MIXTRAL_SAT_PER_GPU:-4}"    # 96 / 4
+DEEPSEEK_SAT_PER_GPU="${DEEPSEEK_SAT_PER_GPU:-4}"  # 80 / 4
 
 # Bracket multipliers around the scaled saturation point (locate the knee).
-MULTIPLIERS="${MULTIPLIERS:-0.7 0.85 1.0 1.15 1.3}"
+MULTIPLIERS="${MULTIPLIERS:-0.5 1.0 2.0}"
 
 # Single m per model = largest of candidate_m_values (mixtral [3,4,5]->5,
 # deepseek [7,8,9]->9) to keep the sweep short. Set to a space list for several.
@@ -79,7 +79,7 @@ EPSILON_HIGH="${EPSILON_HIGH:-1.0}"
 T_FIX="${T_FIX:-0.3}"                          # matches the new run_m_sweep default
 LOCALITY_BIAS="${LOCALITY_BIAS:-5.0}"
 POST_BALANCE_CAPACITY_FACTOR="${POST_BALANCE_CAPACITY_FACTOR:-1.1}"
-REQUEST_DURATION="${REQUEST_DURATION:-}"      # empty -> template default (120s)
+REQUEST_DURATION="${REQUEST_DURATION:-60}"      # empty -> template default (120s)
 WARMUP_PROMPTS="${WARMUP_PROMPTS:-}"          # empty -> template default (256)
 INCLUDE_VANILLA="${INCLUDE_VANILLA:-1}"
 SUMMARIZE_WINS="${SUMMARIZE_WINS:-1}"
@@ -91,13 +91,17 @@ truthy() { case "${1,,}" in 1|true|yes|y|on) return 0;; *) return 1;; esac; }
 # --------------------------------------------------------- runtime env -------
 export TMPDIR="${TMPDIR:-$SCR/tmp}"
 export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-$SCR/torchinductor-cache}"
-export UV_CACHE_DIR="${UV_CACHE_DIR:-$SCR/.uv-cache}"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-/tmp/uv_cache}"
 mkdir -p "$TMPDIR" "$TORCHINDUCTOR_CACHE_DIR" "$UV_CACHE_DIR"
 # deepep_low_latency DP chunking (kept from the SLURM template; NVSHMEM_QP_DEPTH
 # must stay >= (chunk+1)*2 while chunk=512).
 export VLLM_MOE_DP_CHUNK_SIZE="${VLLM_MOE_DP_CHUNK_SIZE:-512}"
 export NVSHMEM_QP_DEPTH="${NVSHMEM_QP_DEPTH:-2048}"
 export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
+# Single node: skip the aws-ofi-nccl (EFA) net plugin. Its libnccl-net.so
+# trips DeepEP's duplicate-NCCL-runtime check at import, and its RDMA init
+# fails on this box anyway (no EFA), so NCCL falls back regardless.
+export NCCL_NET_PLUGIN="${NCCL_NET_PLUGIN:-none}"
 export VLLM_LOGGING_LEVEL="${VLLM_LOGGING_LEVEL:-ERROR}"
 export VLLM_LOGGING_COLOR="${VLLM_LOGGING_COLOR:-0}"
 
@@ -174,8 +178,8 @@ done
 nl() { local c=0; for x in $1; do c=$((c+1)); done; echo $c; }
 launches=$(( $(nl "$GPUS") * $(nl "$MODELS") * $(nl "$DATASETS") * ${#SUPPORTED_MODES[@]} * 2 * REPEATS ))
 echo
-echo "~${launches} server launches (1 laser + 1 vanilla each). At ~5 arrival points x 120s + startup,"
-echo "budget roughly 15-25 min per launch. Trim MULTIPLIERS / DATASETS / MODES to fit your window."
+echo "~${launches} server launches (1 laser + 1 vanilla each). At ~3 arrival points x 60s + startup,"
+echo "budget roughly 4-8 min per launch. Trim MULTIPLIERS / DATASETS / MODES to fit your window."
 echo
 
 # ------------------------------------------------------------- main loop -----

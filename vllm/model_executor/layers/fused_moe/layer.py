@@ -2927,17 +2927,21 @@ class LaserRoutingMixin:
                 f"load_decay must be in [0, 1), got {ema_decay}"
             )
         self._laser_ema_decay = ema_decay
-        # An active tuner may raise lambda from 0 at any epoch, so the
-        # assembly + EMA-update ops must be part of the (captured) step
-        # whenever it could tune this layer — not only when the static
-        # config weight is positive.
+        # An active tuner with a positive-lambda arm may raise lambda from
+        # 0 at any epoch, so the assembly + EMA-update ops must be part of
+        # the (captured) step whenever such an arm could tune this layer —
+        # not only when the static config weight is positive. Lambda-0-only
+        # arm sets (e.g. pb-off vs pb-on arbitration) never read the EMA
+        # term, so they skip this per-step work entirely.
         tuner = get_laser_tuner()
-        tuner_may_tune = tuner is not None and tuner.is_active
+        tuner_tunes_lambda = (
+            tuner is not None and tuner.is_active and tuner.tunes_lambda
+        )
         # ema_weight > 0 implies continuous mode (see
         # _laser_continuous_enabled), so the EMA term is never silently
         # ignored.
         self._laser_ema_enabled = self._laser_comm_cost_continuous and (
-            ema_weight > 0.0 or tuner_may_tune
+            ema_weight > 0.0 or tuner_tunes_lambda
         )
         # Lexicographic-safety invariant (ordinal mode only): locality
         # costs are small ordinal tiers (e.g. 0/1/2), never raw measured
