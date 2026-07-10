@@ -359,12 +359,17 @@ class LaserTuner:
                 None,
             )
             backend = getattr(parallel, "all2all_backend", None)
+            pcp_union_batch = int(getattr(layer, "pcp_size", 1)) > 1
             if (
-                backend in _UNION_BATCH_BACKENDS
-                and int(getattr(layer, "dp_size", 1)) > 1
+                pcp_union_batch
+                or (
+                    backend in _UNION_BATCH_BACKENDS
+                    and int(getattr(layer, "dp_size", 1)) > 1
+                )
             ):
                 self._deactivate(
-                    f"{backend} DP+EP routes a gathered union batch whose "
+                    f"{('PCP' if pcp_union_batch else backend)} union routing "
+                    "uses a gathered batch whose "
                     "top-k must be identical on every rank; per-rank lambda "
                     "tuning would corrupt the combine"
                 )

@@ -61,6 +61,7 @@ class _DummyLaserRouter(LaserRoutingMixin, torch.nn.Module):
         load_scale_factor: float = 1.0,
         log_metrics: bool = False,
         dp_rank: int = 0,
+        all2all_backend: str | None = None,
         laser_config_overrides: dict | None = None,
     ):
         torch.nn.Module.__init__(self)
@@ -75,7 +76,9 @@ class _DummyLaserRouter(LaserRoutingMixin, torch.nn.Module):
         self.expert_placement_strategy = "linear"
         self.moe_config = _MoEConfig(
             use_all2all_kernels,
-            "allgather_reducescatter" if use_all2all_kernels else None,
+            (all2all_backend or "allgather_reducescatter")
+            if use_all2all_kernels
+            else None,
         )
         laser_config_kwargs = dict(
             epsilon_high=epsilon_high,
@@ -137,6 +140,31 @@ class _DummyLaserRouter(LaserRoutingMixin, torch.nn.Module):
         self.register_buffer(
             "laser_gpu_node_assignment_fractions",
             torch.zeros(max(int(self.ep_size), 1), dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_pre_balance_gpu_node_assignment_counts",
+            torch.zeros(max(int(self.ep_size), 1), dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_pre_balance_gpu_node_assignment_fractions",
+            torch.zeros(max(int(self.ep_size), 1), dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_post_balance_redirected_assignments",
+            torch.tensor(0.0, dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_num_prefill_tokens",
+            torch.tensor(-1, dtype=torch.int64),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_num_decode_tokens",
+            torch.tensor(-1, dtype=torch.int64),
             persistent=False,
         )
         self.laser_locality_enabled = False
@@ -1062,10 +1090,12 @@ def test_post_balance_only_flag() -> None:
         expert_map=torch.tensor([0, 1, 2, 3, -1, -1, -1, -1]),
         enable_locality=None,  # unset: the flag decides everything
         use_all2all_kernels=True,
+        all2all_backend="deepep_high_throughput",
         laser_config_overrides={"post_balance_only": True},
     )
     assert router._laser_comm_cost_only is True  # single launch
     assert router._laser_post_balance is True
+    assert router._laser_post_balance_only is True
     assert router._laser_post_balance_num_ranks == router.ep_size
     assert router._laser_max_candidates == 1  # -> plain top_k pool
     assert router._laser_m_choices == 1
@@ -1074,6 +1104,43 @@ def test_post_balance_only_flag() -> None:
     assert router._laser_ema_enabled is False
     assert router.laser_expert_ep_ranks_i32.dtype == torch.int32
     torch.testing.assert_close(router.laser_comm_base_costs, torch.zeros(8))
+
+
+def test_post_balance_logging_uses_redirected_cuda_result() -> None:
+    router = _DummyLaserRouter(
+        num_experts=8,
+        expert_map=torch.tensor([0, 1, 2, 3, -1, -1, -1, -1]),
+        enable_locality=None,
+        use_all2all_kernels=True,
+        all2all_backend="deepep_high_throughput",
+        log_metrics=True,
+        laser_config_overrides={"post_balance_only": True},
+    )
+    post_balance_flags: list[bool] = []
+
+    def fake_cuda_op(*args):
+        out_weights, out_ids, gating = args[0], args[1], args[3]
+        post_balance_flags.append(bool(args[-7]))
+        values, ids = torch.topk(gating, out_ids.size(1), dim=-1)
+        out_weights.copy_(torch.softmax(gating, dim=-1).gather(1, ids))
+        out_ids.copy_(ids.to(dtype=out_ids.dtype))
+        out_ids[out_ids.size(0) // 2 :, 0] = 4
+        out_weights[out_weights.size(0) // 2 :, 0] = values[:, 0].mean()
+
+    router._laser_cuda_op = fake_cuda_op
+    logits = torch.tensor([[8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]] * 4)
+    _route(router, logits)
+
+    assert post_balance_flags == [True]
+    torch.testing.assert_close(
+        router.laser_pre_balance_gpu_node_assignment_counts,
+        torch.tensor([4.0, 0.0]),
+    )
+    torch.testing.assert_close(
+        router.laser_gpu_node_assignment_counts,
+        torch.tensor([2.0, 2.0]),
+    )
+    assert router.laser_post_balance_redirected_assignments.item() == 2.0
 
 
 def test_post_balance_only_rejects_conflicts() -> None:

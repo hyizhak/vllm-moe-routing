@@ -6,26 +6,24 @@ benchmarks (vLLM).
 Motivation
 ----------
 LLEP / laser experiments need inputs that make a pretrained MoE model route
-tokens *unevenly* across experts (hot experts -> GPU load imbalance). At the
-serving API you cannot set expert assignment directly -- the router decides it
-from token content. The lever you have is the **token ids** of the prompt.
+tokens *unevenly* across experts. Token ids are only an indirect lever: the
+router consumes contextual hidden states, so repeated ids do not by themselves
+guarantee repeated expert assignments. Use ``calibrate_router_skew.py`` and the
+exact-token serving dataset when measured GPU-rank imbalance is required.
 
 Imbalance model (token-level)
 -----------------------------
 `--imbalance x` means: exactly x% of the token positions are a fixed "hot"
 token, and the remaining (1 - x)% are drawn uniformly at random from the vocab.
 
-  * The hot token is identical everywhere, so every hot position routes to the
-    *same* top-k experts -> those experts get x% of all tokens -> hot experts.
-  * The random tokens spread over the vocab -> their routing stays balanced.
+  * The hot token is identical everywhere, producing controlled token skew.
+  * The random tokens spread over the vocabulary.
 
-So x directly controls the fraction of load piled onto one expert group. This
-is the input-side analogue of LLEP's `create_imbalanced_routing`, where a
-`hot_expert_ratio` fraction of tokens is sent to a small hot expert set.
+Thus x controls token-frequency skew, not expert-load skew. Router calibration
+must measure the resulting per-layer expert-rank distribution.
 
 `--num-hot-tokens > 1` spreads the hot mass over a few shared tokens instead of
-one (i.e. a few hot expert groups); the default of 1 makes all hot tokens route
-to a single shared top-k.
+one. Their expert assignments remain model- and context-dependent.
 
 Two independent knobs
 ---------------------

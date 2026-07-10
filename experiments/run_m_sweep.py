@@ -128,7 +128,7 @@ def apply_oracle_overrides(args: argparse.Namespace) -> None:
         for flag, is_overridden in (
             ("--mode", args.mode != "comm-only"),
             ("--epsilon-high", args.epsilon_high != 1.0),
-            ("--t-fix", args.t_fix != 0.4),
+            ("--t-fix", args.t_fix != 0.3),
             ("--locality-bias", args.locality_bias != 5.0),
             ("--max-candidates", args.max_candidates is not None),
             ("--m-values", args.m_values is not None),
@@ -198,7 +198,10 @@ def resolve_model(args: argparse.Namespace) -> tuple[str, str, int, list[int], s
 
 
 def resolve_dataset(args: argparse.Namespace) -> list[str]:
-    return resolve_benchmark_dataset(args.dataset, args.dataset_path)
+    dataset_entry = resolve_benchmark_dataset(args.dataset, args.dataset_path)
+    if args.dataset == "imbalanced-random" and args.imbalance is not None:
+        dataset_entry = [dataset_entry[0], dataset_entry[1], args.imbalance]
+    return dataset_entry
 
 
 def parallelism_label(args: argparse.Namespace) -> str:
@@ -243,6 +246,10 @@ def variant_tag(args: argparse.Namespace, max_candidates: int, m_choices: int) -
         return f"laser-comm-only-{max_candidates}-{m_choices}"
     if args.mode == "comm":
         return f"laser-comm-{max_candidates}-{m_choices}"
+    if args.mode == "ema-load":
+        return f"laser-ema-load-{max_candidates}-{m_choices}"
+    if args.mode == "post-balance-only":
+        return f"laser-post-balance-only-{max_candidates}-{m_choices}"
     return f"laser-{max_candidates}-{m_choices}"
 
 
@@ -273,6 +280,22 @@ def make_run_sweep_config(
         cfg["warmup_prompts"] = args.warmup_prompts
     if args.request_duration is not None:
         cfg["request_duration"] = args.request_duration
+    if args.dataset == "imbalanced-random":
+        benchmark_extra_args = [
+            "--imbalance-skew-phase",
+            args.imbalance_skew_phase,
+        ]
+        benchmark_extra_args.append(
+            "--imbalance-direct-token-ids"
+            if args.imbalance_direct_token_ids
+            else "--no-imbalance-direct-token-ids"
+        )
+        if args.imbalance_hot_token_id is not None:
+            benchmark_extra_args += [
+                "--imbalance-hot-token-id",
+                str(args.imbalance_hot_token_id),
+            ]
+        cfg["benchmark_extra_args"] = benchmark_extra_args
 
     return cfg
 
@@ -442,6 +465,11 @@ def run_win_summary(
         args.dataset,
         "--output-dir",
         str(args.result_root / "summaries"),
+        "--output-prefix",
+        (
+            f"{model_tag}_{parallelism_label(args)}_"
+            f"{summary_mode}_{args.dataset}_median"
+        ),
     ]
     print(f"Summarizing LASER wins: {shlex.join(cmd)}")
     subprocess.run(cmd, cwd=SCRIPT_DIR, check=True)
@@ -479,16 +507,55 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--dataset-path", default=None)
+    parser.add_argument(
+        "--imbalance",
+        type=float,
+        default=None,
+        help=(
+            "Token hotness fraction for --dataset imbalanced-random. "
+            "Defaults to run_sweep.py's imbalanced-random default when omitted."
+        ),
+    )
+    parser.add_argument(
+        "--imbalance-hot-token-id",
+        type=int,
+        default=None,
+        help="Model-calibrated token id used by the imbalanced serving workload.",
+    )
+    parser.add_argument(
+        "--imbalance-skew-phase",
+        choices=["prefill", "decode", "both"],
+        default="prefill",
+        help="Apply imbalanced-random skew during prefill, decode, or both.",
+    )
+    parser.add_argument(
+        "--imbalance-direct-token-ids",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Send exact token-id prompts instead of round-tripped text.",
+    )
     parser.add_argument("--m-values", nargs="+", default=None)
     parser.add_argument("--max-candidates", type=int, default=None)
     parser.add_argument(
         "--mode",
-        choices=["load", "comm", "comm-only"],
+        choices=[
+            "load",
+            "comm",
+            "comm-only",
+            "ema-load",
+            "post-balance-only",
+            "post-balancing-only",
+        ],
         default="comm-only",
-        help="LASER routing mode for additional_config. Default matches comm-only runs.",
+        help=(
+            "LASER routing mode for additional_config. Use ema-load for "
+            "pure cross-step EMA load balancing with no chunked dynamic load, "
+            "or post-balance-only for plain top-k assignment followed by "
+            "post-balancing within the LASER candidate pool."
+        ),
     )
     parser.add_argument("--epsilon-high", type=float, default=1.0)
-    parser.add_argument("--t-fix", type=float, default=0.4)
+    parser.add_argument("--t-fix", type=float, default=0.3)
     parser.add_argument("--locality-bias", type=float, default=5.0)
     parser.add_argument(
         "--laser-chunk-size",
@@ -497,6 +564,24 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Optional LASER chunk_size override for serving additional_config. "
             "Defaults to the router/model default when omitted."
+        ),
+    )
+    parser.add_argument(
+        "--load-decay",
+        type=float,
+        default=None,
+        help=(
+            "Optional LASER load_decay override. Applies to ema-load and "
+            "other EMA-enabled modes; default comes from LaserConfig."
+        ),
+    )
+    parser.add_argument(
+        "--post-balance-capacity-factor",
+        type=float,
+        default=None,
+        help=(
+            "Optional post-balance capacity factor override. Applies only to "
+            "post-balance-only mode; default comes from LaserConfig."
         ),
     )
     parser.add_argument(
@@ -642,6 +727,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.mode == "post-balancing-only":
+        args.mode = "post-balance-only"
     args.m_values = parse_int_items(args.m_values)
     args.arrival_rates = parse_float_items(args.arrival_rates)
     apply_oracle_overrides(args)
@@ -654,6 +741,10 @@ def main() -> None:
         raise ValueError("--repeats must be at least 1")
     if args.laser_chunk_size is not None and args.laser_chunk_size <= 0:
         raise ValueError("--laser-chunk-size must be positive")
+    if args.load_decay is not None and not 0.0 <= args.load_decay < 1.0:
+        raise ValueError("--load-decay must be in [0, 1)")
+    if args.imbalance is not None and not 0.0 <= args.imbalance <= 1.0:
+        raise ValueError("--imbalance must be in [0, 1]")
     if args.warmup_prompts is not None and args.warmup_prompts < 0:
         raise ValueError("--warmup-prompts must be non-negative")
     if args.request_duration is not None and args.request_duration <= 0:
@@ -766,6 +857,8 @@ def main() -> None:
                 mode=args.mode,
                 locality_bias=args.locality_bias,
                 chunk_size=args.laser_chunk_size,
+                load_decay=args.load_decay,
+                post_balance_capacity_factor=args.post_balance_capacity_factor,
             )
             run_setting(
                 setting_label=f"m={m_choices}",

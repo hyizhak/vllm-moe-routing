@@ -84,9 +84,9 @@ MODEL_ROUTING_CONFIGS = {
     "mixtral": {
         "model_path": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
         "laser_stage_params": {
-            "early": {"epsilon_high": 1, "t_fix": 0.4},
-            "middle": {"epsilon_high": 1, "t_fix": 0.4},
-            "final": {"epsilon_high": 1, "t_fix": 0.4},
+            "early": {"epsilon_high": 1, "t_fix": 0.3},
+            "middle": {"epsilon_high": 1, "t_fix": 0.3},
+            "final": {"epsilon_high": 1, "t_fix": 0.3},
         },
         "laser_common_params": {
             "max_candidates": 6,
@@ -101,9 +101,9 @@ MODEL_ROUTING_CONFIGS = {
     "deepseek": {
         "model_path": "deepseek-ai/deepseek-moe-16b-chat",
         "laser_stage_params": {
-            "early": {"epsilon_high": 1, "t_fix": 0.4},
-            "middle": {"epsilon_high": 1, "t_fix": 0.4},
-            "final": {"epsilon_high": 1, "t_fix": 0.4},
+            "early": {"epsilon_high": 1, "t_fix": 0.3},
+            "middle": {"epsilon_high": 1, "t_fix": 0.3},
+            "final": {"epsilon_high": 1, "t_fix": 0.3},
         },
         "laser_common_params": {
             "max_candidates": 12,
@@ -118,9 +118,9 @@ MODEL_ROUTING_CONFIGS = {
     "qwen": {
         "model_path": "Qwen/Qwen3-30B-A3B-Instruct-2507",
         "laser_stage_params": {
-            "early": {"epsilon_high": 1, "t_fix": 0.4},
-            "middle": {"epsilon_high": 1, "t_fix": 0.4},
-            "final": {"epsilon_high": 1, "t_fix": 0.4},
+            "early": {"epsilon_high": 1, "t_fix": 0.3},
+            "middle": {"epsilon_high": 1, "t_fix": 0.3},
+            "final": {"epsilon_high": 1, "t_fix": 0.3},
         },
         "laser_common_params": {
             "max_candidates": 16,
@@ -135,9 +135,9 @@ MODEL_ROUTING_CONFIGS = {
     "llama4": {
         "model_path": "nvidia/Llama-4-Scout-17B-16E-Instruct-FP8",
         "laser_stage_params": {
-            "early": {"epsilon_high": 1, "t_fix": 0.4},
-            "middle": {"epsilon_high": 1, "t_fix": 0.4},
-            "final": {"epsilon_high": 1, "t_fix": 0.4},
+            "early": {"epsilon_high": 1, "t_fix": 0.3},
+            "middle": {"epsilon_high": 1, "t_fix": 0.3},
+            "final": {"epsilon_high": 1, "t_fix": 0.3},
         },
         "laser_common_params": {
             "max_candidates": 8,
@@ -217,6 +217,16 @@ LASER_MODE_CONFIG = {
         "label_prefix": "LASER",
         "filename_tag": "_comm_only",
     },
+    "ema-load": {
+        "folder_prefix": "laser-ema-load",
+        "label_prefix": "EMA Load",
+        "filename_tag": "_ema_load",
+    },
+    "post-balance-only": {
+        "folder_prefix": "laser-post-balance-only",
+        "label_prefix": "Post-Balance",
+        "filename_tag": "_post_balance_only",
+    },
 }
 
 
@@ -255,6 +265,8 @@ def build_generation_laser_config(
     enable_comm: bool = False,
     comm_cost_only: bool = False,
     locality_bias: float = 5.0,
+    ema_load: bool = False,
+    load_decay: float | None = None,
 ) -> dict[str, Any]:
     stage_params = deepcopy(model_cfg["laser_stage_params"])
     common_params = model_cfg["laser_common_params"]
@@ -273,12 +285,16 @@ def build_generation_laser_config(
         "chunk_size": common_params["chunk_size"],
     }
 
-    if enable_comm or comm_cost_only:
+    if ema_load:
+        config["load_ema_only"] = True
+    elif enable_comm or comm_cost_only:
         config.update({
             "enable_locality": True,
             "locality_bias": locality_bias,
             "comm_cost_only": comm_cost_only,
         })
+    if load_decay is not None:
+        config["load_decay"] = load_decay
 
     return config
 
@@ -287,10 +303,12 @@ def build_server_laser_config(
     max_candidates: int,
     m_choices: int,
     epsilon_high: float = 1.0,
-    t_fix: float = 0.4,
+    t_fix: float = 0.3,
     mode: str = "comm-only",
     locality_bias: float = 5.0,
     chunk_size: int | None = None,
+    load_decay: float | None = None,
+    post_balance_capacity_factor: float | None = None,
 ) -> dict[str, Any]:
     laser_config: dict[str, Any] = {
         stage: {"epsilon_high": epsilon_high, "t_fix": t_fix}
@@ -308,6 +326,16 @@ def build_server_laser_config(
         laser_config["locality_bias"] = locality_bias
     if mode == "comm-only":
         laser_config["comm_cost_only"] = True
+    if mode == "ema-load":
+        laser_config["load_ema_only"] = True
+    if mode == "post-balance-only":
+        laser_config["post_balance_only"] = True
+        if post_balance_capacity_factor is not None:
+            laser_config["post_balance_capacity_factor"] = (
+                post_balance_capacity_factor
+            )
+    if load_decay is not None:
+        laser_config["load_decay"] = load_decay
 
     return laser_config
 
@@ -447,8 +475,13 @@ def infer_step_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def parse_benchmark_filename(fname: str) -> dict[str, Any] | None:
-    pattern = r"bench_io(\d+)x(\d+)_mc(\d+)_np(\d+)_ar(\d+(?:\.\d+)?)_([^.]+)\.json"
-    match = re.match(pattern, fname)
+    # Dataset tags may contain decimal parameters (for example
+    # ``imbalanced-random_imb0.95``), so do not use ``[^.]+`` here.
+    pattern = (
+        r"bench_io(\d+)x(\d+)_mc(\d+)_np(\d+)_ar"
+        r"(\d+(?:\.\d+)?)_(.+)\.json"
+    )
+    match = re.fullmatch(pattern, fname)
     if not match:
         return None
     input_len, output_len, conc, nprompts, ar, dataset = match.groups()

@@ -254,6 +254,65 @@ class MixtralMoE(nn.Module):
                         ),
                     })
 
+                pre_gpu_node_counts = getattr(
+                    self.experts,
+                    "laser_pre_balance_gpu_node_assignment_counts",
+                    None,
+                )
+                pre_gpu_node_fractions = getattr(
+                    self.experts,
+                    "laser_pre_balance_gpu_node_assignment_fractions",
+                    None,
+                )
+                redirected_assignments = getattr(
+                    self.experts,
+                    "laser_post_balance_redirected_assignments",
+                    None,
+                )
+                num_prefill_tokens = getattr(
+                    self.experts, "laser_num_prefill_tokens", None
+                )
+                num_decode_tokens = getattr(
+                    self.experts, "laser_num_decode_tokens", None
+                )
+                if (
+                    pre_gpu_node_counts is not None
+                    and pre_gpu_node_fractions is not None
+                    and redirected_assignments is not None
+                ):
+                    prefill_count = (
+                        int(num_prefill_tokens.item())
+                        if num_prefill_tokens is not None
+                        else -1
+                    )
+                    decode_count = (
+                        int(num_decode_tokens.item())
+                        if num_decode_tokens is not None
+                        else -1
+                    )
+                    if prefill_count > 0 and decode_count > 0:
+                        routing_phase = "mixed"
+                    elif prefill_count > 0:
+                        routing_phase = "prefill"
+                    elif decode_count > 0:
+                        routing_phase = "decode"
+                    else:
+                        routing_phase = "unknown"
+                    log_entry.update({
+                        "routing_phase": routing_phase,
+                        "num_prefill_tokens": prefill_count,
+                        "num_decode_tokens": decode_count,
+                        "pre_balance_gpu_node_assignment_counts": (
+                            pre_gpu_node_counts.detach().float().cpu().tolist()
+                        ),
+                        "pre_balance_gpu_node_assignment_fractions": (
+                            pre_gpu_node_fractions.detach().float().cpu().tolist()
+                        ),
+                        "post_balance_redirected_assignments": int(
+                            redirected_assignments.item()
+                        ),
+                    })
+
                 candidate_counts = getattr(self.experts, "laser_candidate_counts", None)
                 if candidate_counts is not None:
                     pair_counts = getattr(self.experts, "laser_pair_counts", None)

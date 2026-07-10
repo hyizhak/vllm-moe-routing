@@ -6,6 +6,7 @@
 #include <type_traits>
 #include <atomic>
 #include <cfloat>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <tuple>
@@ -1654,75 +1655,98 @@ void laserRoutingKernelLauncher(
 // any other LASER mode):
 //
 //   1. Count per-EP-rank load; cap = ceil(capacity_factor * mean_rank_load).
-//      A rank above cap is "too heavy" and sheds excess = load - cap of its
-//      LOWEST-gating-prob slots; a below-cap rank has room = cap - load.
+//      A rank above cap is "too heavy" and may shed load down to cap; a rank
+//      below cap may receive load up to cap.
 //   2. Reconstruct each token's LASER candidate subset (top max_candidates
 //      experts clearing the t_fix threshold, then m_choices selected from
 //      that pool). A token may ONLY be redirected within this subset, so the
 //      move stays inside the same C-to-M candidate construction used by
 //      LASER assignment.
-//   3. Greedily place movers (lowest-prob first): each takes the highest-prob
-//      expert in its pool on a rank that still has room and that it is not
-//      already routed to, decrementing that rank's room. A mover with no
+//   3. Each token considers its current slots from weakest to strongest. A
+//      successful redirect atomically reserves both destination room and one
+//      unit of source excess before rewriting the slot. A mover with no
 //      eligible pool candidate stays put (best-effort within the pool).
 //
-// Everything is a deterministic function of the (per-rank-local) inputs the
-// op receives: no cross-rank communication, and the only atomics are the
-// order-independent load counters. Mover order is fixed by one at::sort of a
-// composite key (rank, quantized prob, slot index) whose components are all
-// unique, and the greedy placement is a single-threaded pass, so the result
-// is identical on every rank given identical inputs. This keeps TP-replicated
-// routing rank-consistent and each rank-local DeepEP batch self-consistent.
-// The single-thread greedy trades parallelism for exact, deterministic,
-// pool-constrained placement (cheap for decode; heavier for large prefill).
+// The stage uses only the per-rank-local inputs the op receives: there is no
+// cross-rank communication. The initial load counts are order-independent and
+// redirect reservations are atomic,
+// so no destination can exceed cap, but which equally eligible token wins a
+// reservation is intentionally nondeterministic. This is safe on rank-local
+// DeepEP batches; union-batch backends disable this stage in Python.
 
-// One thread per assignment slot: fold the slot's owner rank into the per-rank
-// load count AND, from the atomicAdd return value, decide whether the slot is a
-// mover. rank_load ends as the true per-rank load (read later to pick the
-// least-loaded destination). A slot is a mover iff it is beyond the first
-// `cap` arrivals on its rank — i.e. part of the excess = load - cap a heavy
-// rank must shed. cap = clamp(ceil(factor * mean_rank_load)); the factor comes
-// from a device scalar when capacity_factor_ptr is non-null (so the online
-// tuner can retarget it between graph replays), and a huge factor pushes cap
-// past n so nothing is a mover (post-balance off). WHICH slots land beyond cap
-// follows atomic arrival order, so the mover set is not deterministic
-// run-to-run — acceptable because every redirect stays inside the
-// accuracy-preserving pool. rank_load must be zeroed before launch.
-template <typename IndType>
-__global__ void laserPostBalanceCountAndMark(
-    const IndType* __restrict__ topk_ids,
-    const int* __restrict__ rank_of_expert,
-    int* __restrict__ rank_load,
-    int* __restrict__ mover_mask,
-    const int num_rows,
-    const int top_k,
-    const int num_experts,
+// Compute the graph-live capacity. A device scalar can change between graph
+// replays. NaN and factors below one fail safe to the mean; a factor at least
+// num_ranks makes cap == n without overflowing the multiplication.
+__device__ __forceinline__ int laser_post_balance_cap(
+    const long n,
     const int num_ranks,
     const float capacity_factor,
     const float* __restrict__ capacity_factor_ptr) {
+    double factor = capacity_factor_ptr != nullptr
+                        ? static_cast<double>(capacity_factor_ptr[0])
+                        : static_cast<double>(capacity_factor);
+    if (factor != factor || factor < 1.0) {
+        factor = 1.0;
+    }
+    const double mean_ceil =
+        ceil(static_cast<double>(n) / static_cast<double>(num_ranks));
+    double cap_d =
+        factor >= static_cast<double>(num_ranks)
+            ? static_cast<double>(n)
+            : ceil(factor * static_cast<double>(n) /
+                   static_cast<double>(num_ranks));
+    cap_d = cap_d < mean_ceil ? mean_ceil : cap_d;
+    cap_d = cap_d > static_cast<double>(n) ? static_cast<double>(n) : cap_d;
+    cap_d = cap_d < 1.0 ? 1.0 : cap_d;
+    return static_cast<int>(cap_d);
+}
+
+// Atomically increment a rank load only while it is below cap.
+__device__ __forceinline__ bool laser_post_balance_claim_room(
+    int* __restrict__ load,
+    const int cap) {
+    int current = atomicAdd(load, 0);
+    while (current < cap) {
+        const int observed = atomicCAS(load, current, current + 1);
+        if (observed == current) {
+            return true;
+        }
+        current = observed;
+    }
+    return false;
+}
+
+// Atomically decrement a rank load only while it remains above cap.
+__device__ __forceinline__ bool laser_post_balance_claim_excess(
+    int* __restrict__ load,
+    const int cap) {
+    int current = atomicAdd(load, 0);
+    while (current > cap) {
+        const int observed = atomicCAS(load, current, current - 1);
+        if (observed == current) {
+            return true;
+        }
+        current = observed;
+    }
+    return false;
+}
+
+// One thread per assignment slot: fold the slot's owner rank into the initial
+// per-rank load histogram. rank_load must be zeroed before launch.
+template <typename IndType>
+__global__ void laserPostBalanceCount(
+    const IndType* __restrict__ topk_ids,
+    const int* __restrict__ rank_of_expert,
+    int* __restrict__ rank_load,
+    const int num_rows,
+    const int top_k,
+    const int num_experts,
+    const int num_ranks) {
     const long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
     const long n = static_cast<long>(num_rows) * top_k;
     if (i >= n) {
         return;
     }
-    const double factor = capacity_factor_ptr != nullptr
-                              ? static_cast<double>(capacity_factor_ptr[0])
-                              : static_cast<double>(capacity_factor);
-    const double mean_ceil =
-        ceil(static_cast<double>(n) / static_cast<double>(num_ranks));
-    double cap_d = ceil(factor * static_cast<double>(n) /
-                        static_cast<double>(num_ranks));
-    if (cap_d < mean_ceil) {
-        cap_d = mean_ceil;  // never demand shedding below the mean
-    }
-    if (cap_d > static_cast<double>(n)) {
-        cap_d = static_cast<double>(n);  // huge factor == post-balance off
-    }
-    if (cap_d < 1.0) {
-        cap_d = 1.0;
-    }
-    const int cap = static_cast<int>(cap_d);
-
     const int e = static_cast<int>(topk_ids[i]);
     int r = (e >= 0 && e < num_experts) ? rank_of_expert[e] : 0;
     if (r < 0) {
@@ -1730,26 +1754,15 @@ __global__ void laserPostBalanceCountAndMark(
     } else if (r >= num_ranks) {
         r = num_ranks - 1;
     }
-    // Warp-aggregated atomics: lanes routing to the same rank do ONE atomicAdd
-    // for the whole peer group (the leader reserves `count` slots) instead of
-    // one atomicAdd each. With few ranks most of a warp collapses to a couple
-    // of atomics, cutting the contention on the num_ranks global counters.
-    // Each lane still gets a unique, contiguous arrival position within its
-    // rank (base + intra-group offset), so rank_load and the per-rank mover
-    // count (= max(0, load-cap)) are exactly preserved; only WHICH slots land
-    // beyond cap changes, which is already non-deterministic by design.
+    // Warp-aggregated atomics: lanes routing to the same rank do one atomicAdd
+    // for the peer group instead of one atomicAdd each.
     const unsigned lane = threadIdx.x & 31u;
     const unsigned active = __activemask();
     const unsigned peers = __match_any_sync(active, r);
     const int leader = __ffs(static_cast<int>(peers)) - 1;
-    const int offset = __popc(peers & ((1u << lane) - 1u));
-    int base = 0;
     if (static_cast<int>(lane) == leader) {
-        base = atomicAdd(&rank_load[r], __popc(peers));
+        atomicAdd(&rank_load[r], __popc(peers));
     }
-    base = __shfl_sync(active, base, leader);
-    const int pos = base + offset;
-    mover_mask[i] = (pos >= cap) ? 1 : 0;
 }
 
 // One warp per token: reconstruct the LASER C-to-M candidate subset. First it
@@ -1987,78 +2000,136 @@ __global__ void laserPostBalanceDerivePools(
     }
 }
 
-// One thread per token (parallel across tokens). For each of the token's
-// mover slots, redirect it to the highest-prob expert in the token's candidate
-// pool that sits on the LEAST-LOADED rank (by the frozen per-rank load, never
-// updated here so every token places independently) other than its current
-// rank, and that the token is not already routed to. A mover with no eligible
-// pool candidate stays put. The per-token duplicate check reads/updates only
-// this token's slots, so one thread owning the row keeps it race-free without
-// touching the load stat — the whole pass is embarrassingly parallel. Loads
-// are not decremented, so several tokens can pile onto the same light rank
-// (approximate balance, traded for full parallelism).
+// One thread per token. Consider that token's current slots from weakest to
+// strongest. For each slot on a rank still above cap, choose the highest-prob
+// nonduplicate pool expert on the currently least-loaded rank with room. The
+// destination increment is reserved first, followed by the source decrement;
+// a lost source race releases the destination reservation. Consequently every
+// successful rewrite preserves the total assignment count and no destination
+// can cross cap. A heavy source can remain above cap when its token pools offer
+// insufficient cross-rank alternatives or when a best-effort parallel race
+// exhausts the immediately visible rooms.
 template <typename IndType>
 __global__ void laserPostBalancePlace(
     IndType* __restrict__ topk_ids,
     float* __restrict__ topk_weights,
-    const int* __restrict__ rank_load,
-    const int* __restrict__ mover_mask,
+    float* __restrict__ counts,
+    int* __restrict__ rank_load,
     const int* __restrict__ rank_of_expert,
     const int* __restrict__ pool_ids,
     const float* __restrict__ pool_prob,
     const int num_rows,
     const int top_k,
     const int num_experts,
-    const int pool_width) {
+    const int pool_width,
+    const int num_ranks,
+    const float capacity_factor,
+    const float* __restrict__ capacity_factor_ptr,
+    const bool update_counts) {
     const long m = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (m >= num_rows) {
         return;
     }
     const long id_base = m * static_cast<long>(top_k);
     const long pool_base = m * static_cast<long>(pool_width);
-    for (int k = 0; k < top_k; ++k) {
-        if (mover_mask[id_base + k] == 0) {
+    const long n = static_cast<long>(num_rows) * top_k;
+    const int cap = laser_post_balance_cap(
+        n, num_ranks, capacity_factor, capacity_factor_ptr);
+
+    // top_k is bounded by kMaxTopKSupported before this kernel is launched.
+    uint32_t considered = 0u;
+    for (int pass = 0; pass < top_k; ++pass) {
+        int k = -1;
+        float weakest = FLT_MAX;
+        for (int kk = 0; kk < top_k; ++kk) {
+            if ((considered & (1u << kk)) != 0u) {
+                continue;
+            }
+            float weight = topk_weights[id_base + kk];
+            if (!(weight >= 0.0f)) {
+                weight = -FLT_MAX;  // non-finite/negative is weakest
+            }
+            if (k < 0 || weight < weakest ||
+                (weight == weakest && kk > k)) {
+                k = kk;
+                weakest = weight;
+            }
+        }
+        if (k < 0) {
+            break;
+        }
+        considered |= (1u << k);
+
+        const int cur = static_cast<int>(topk_ids[id_base + k]);
+        if (cur < 0 || cur >= num_experts) {
             continue;
         }
-        const int cur = static_cast<int>(topk_ids[id_base + k]);
-        const int src =
-            (cur >= 0 && cur < num_experts) ? rank_of_expert[cur] : -1;
-        int best_c = -1;
-        int best_load = 0;
-        int best_e = -1;
-        float best_prob = 0.0f;
-        for (int c = 0; c < pool_width; ++c) {
-            const int e = pool_ids[pool_base + c];
-            if (e < 0) {
-                continue;
-            }
-            const int rr = rank_of_expert[e];
-            if (rr == src) {
-                continue;
-            }
-            bool dup = false;
-            for (int kk = 0; kk < top_k; ++kk) {
-                if (static_cast<int>(topk_ids[id_base + kk]) == e) {
-                    dup = true;
-                    break;
+        const int src = rank_of_expert[cur];
+        if (src < 0 || src >= num_ranks ||
+            atomicAdd(&rank_load[src], 0) <= cap) {
+            continue;
+        }
+
+        // A failed claim means another token filled that room. Re-scan live
+        // loads so a different rank can be tried in this same pass.
+        for (int attempt = 0; attempt < pool_width; ++attempt) {
+            int best_rank = -1;
+            int best_load = 0;
+            int best_e = -1;
+            float best_prob = 0.0f;
+            for (int c = 0; c < pool_width; ++c) {
+                const int e = pool_ids[pool_base + c];
+                if (e < 0 || e >= num_experts) {
+                    continue;
+                }
+                const int rr = rank_of_expert[e];
+                if (rr < 0 || rr >= num_ranks || rr == src) {
+                    continue;
+                }
+                bool dup = false;
+                for (int kk = 0; kk < top_k; ++kk) {
+                    if (static_cast<int>(topk_ids[id_base + kk]) == e) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) {
+                    continue;
+                }
+                const int load = atomicAdd(&rank_load[rr], 0);
+                if (load >= cap) {
+                    continue;
+                }
+                const float prob = pool_prob[pool_base + c];
+                if (best_e < 0 || load < best_load ||
+                    (load == best_load && prob > best_prob) ||
+                    (load == best_load && prob == best_prob && e < best_e)) {
+                    best_rank = rr;
+                    best_load = load;
+                    best_e = e;
+                    best_prob = prob;
                 }
             }
-            if (dup) {
+            if (best_e < 0) {
+                break;
+            }
+
+            if (!laser_post_balance_claim_room(
+                    &rank_load[best_rank], cap)) {
                 continue;
             }
-            const int load = rank_load[rr];
-            const float prob = pool_prob[pool_base + c];
-            if (best_c < 0 || load < best_load ||
-                (load == best_load && prob > best_prob)) {
-                best_c = c;
-                best_load = load;
-                best_e = e;
-                best_prob = prob;
+            if (!laser_post_balance_claim_excess(&rank_load[src], cap)) {
+                atomicSub(&rank_load[best_rank], 1);
+                break;
             }
-        }
-        if (best_e >= 0) {
+
             topk_ids[id_base + k] = static_cast<IndType>(best_e);
-            topk_weights[id_base + k] = pool_prob[pool_base + best_c];
+            topk_weights[id_base + k] = best_prob;
+            if (update_counts) {
+                atomicAdd(&counts[cur], -1.0f);
+                atomicAdd(&counts[best_e], 1.0f);
+            }
+            break;
         }
     }
 }
@@ -2242,6 +2313,7 @@ template <typename IndType, typename InputType>
 void launch_laser_post_balance(
     torch::Tensor& topk_weights,
     torch::Tensor& topk_indices,
+    torch::Tensor& counts,
     torch::Tensor& gating_output,
     torch::Tensor& subsample_noise,
     const torch::Tensor& rank_of_expert,
@@ -2260,6 +2332,7 @@ void launch_laser_post_balance(
     bool subsample_noise_is_device_counter,
     uint64_t subsample_seed,
     int scoring_func,
+    bool update_counts,
     cudaStream_t stream)
 {
     const long n = static_cast<long>(num_rows) * top_k;
@@ -2270,21 +2343,17 @@ void launch_laser_post_balance(
     const auto i32_opts = topk_weights.options().dtype(at::kInt);
     const auto f32_opts = topk_weights.options().dtype(at::kFloat);
 
-    // rank_load doubles as the atomic arrival counter in countAndMark, so it
-    // must start zeroed; it ends holding the true per-rank load.
+    // rank_load starts as the initial histogram and is updated transactionally
+    // by place, so its final value also matches the rewritten assignments.
     torch::Tensor rank_load = at::zeros({num_ranks}, i32_opts);
-    torch::Tensor mover_mask =
-        at::empty({static_cast<int64_t>(n)}, i32_opts);
 
     constexpr int TPB = 256;
     const int nblk = static_cast<int>((n + TPB - 1) / TPB);
-    vllm::moe::laserPostBalanceCountAndMark<IndType><<<nblk, TPB, 0, stream>>>(
+    vllm::moe::laserPostBalanceCount<IndType><<<nblk, TPB, 0, stream>>>(
         topk_indices.data_ptr<IndType>(),
         rank_of_expert.data_ptr<int>(),
         rank_load.data_ptr<int>(),
-        mover_mask.data_ptr<int>(),
-        num_rows, top_k, num_experts, num_ranks, capacity_factor,
-        capacity_factor_ptr);
+        num_rows, top_k, num_experts, num_ranks);
 
     torch::Tensor pool_ids =
         at::empty({static_cast<int64_t>(num_rows) * m_choices}, i32_opts);
@@ -2308,18 +2377,19 @@ void launch_laser_post_balance(
     vllm::moe::laserPostBalancePlace<IndType><<<rblk, TPB, 0, stream>>>(
         topk_indices.data_ptr<IndType>(),
         topk_weights.data_ptr<float>(),
+        counts.data_ptr<float>(),
         rank_load.data_ptr<int>(),
-        mover_mask.data_ptr<int>(),
         rank_of_expert.data_ptr<int>(),
         pool_ids.data_ptr<int>(),
-        pool_prob.data_ptr<float>(),
-        num_rows, top_k, num_experts, m_choices);
+        pool_prob.data_ptr<float>(), num_rows, top_k, num_experts, m_choices,
+        num_ranks, capacity_factor, capacity_factor_ptr, update_counts);
 }
 
 template <typename InputType>
 void dispatch_laser_post_balance(
     torch::Tensor& topk_weights,
     torch::Tensor& topk_indices,
+    torch::Tensor& counts,
     torch::Tensor& gating_output,
     torch::Tensor& subsample_noise,
     const torch::Tensor& rank_of_expert,
@@ -2338,33 +2408,34 @@ void dispatch_laser_post_balance(
     bool subsample_noise_is_device_counter,
     uint64_t subsample_seed,
     int scoring_func,
+    bool update_counts,
     cudaStream_t stream)
 {
     if (topk_indices.scalar_type() == at::ScalarType::Int) {
         launch_laser_post_balance<int, InputType>(
-            topk_weights, topk_indices, gating_output, subsample_noise,
+            topk_weights, topk_indices, counts, gating_output, subsample_noise,
             rank_of_expert, num_rows, num_experts, top_k, max_candidates,
             m_choices, num_ranks, capacity_factor, capacity_factor_ptr, t_fix,
             t_fix_use_topk_ref, subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, scoring_func, stream);
+            subsample_seed, scoring_func, update_counts, stream);
     } else if (topk_indices.scalar_type() == at::ScalarType::UInt32) {
         launch_laser_post_balance<uint32_t, InputType>(
-            topk_weights, topk_indices, gating_output, subsample_noise,
+            topk_weights, topk_indices, counts, gating_output, subsample_noise,
             rank_of_expert, num_rows, num_experts, top_k, max_candidates,
             m_choices, num_ranks, capacity_factor, capacity_factor_ptr, t_fix,
             t_fix_use_topk_ref, subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, scoring_func, stream);
+            subsample_seed, scoring_func, update_counts, stream);
     } else {
         TORCH_CHECK(topk_indices.scalar_type() == at::ScalarType::Long);
         launch_laser_post_balance<int64_t, InputType>(
-            topk_weights, topk_indices, gating_output, subsample_noise,
+            topk_weights, topk_indices, counts, gating_output, subsample_noise,
             rank_of_expert, num_rows, num_experts, top_k, max_candidates,
             m_choices, num_ranks, capacity_factor, capacity_factor_ptr, t_fix,
             t_fix_use_topk_ref, subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, scoring_func, stream);
+            subsample_seed, scoring_func, update_counts, stream);
     }
 }
 
@@ -2402,6 +2473,9 @@ void laser_routing(
     int64_t post_balance_max_candidates,
     int64_t post_balance_m_choices)
 {
+    TORCH_CHECK(gating_output.dim() == 2 && gating_output.size(1) > 0,
+                "gating_output must have shape [num_rows, num_experts] with "
+                "num_experts > 0");
     const int num_experts = gating_output.size(-1);
     const int num_rows = gating_output.numel() / num_experts;
 
@@ -2419,8 +2493,6 @@ void laser_routing(
     TORCH_CHECK(select_noise.is_cuda(), "select_noise must be a CUDA tensor");
     TORCH_CHECK(subsample_noise.is_cuda(),
                 "subsample_noise must be a CUDA tensor");
-    TORCH_CHECK(gating_output.dim() == 2,
-                "gating_output must have shape [num_rows, num_experts]");
     TORCH_CHECK(loads.dim() == 1 && loads.size(0) == num_experts,
                 "loads must have shape [num_experts]");
     TORCH_CHECK(locality_costs.dim() == 1 && locality_costs.size(0) == num_experts,
@@ -2444,6 +2516,24 @@ void laser_routing(
             (subsample_noise.dim() == 2 && subsample_noise.size(0) == num_rows),
                 "subsample_noise must have shape [num_rows, num_experts], "
                 "[num_rows, max_candidates], [num_rows, 0], or int64[1]");
+    TORCH_CHECK(select_noise.scalar_type() == gating_output.scalar_type(),
+                "select_noise dtype must match gating_output dtype");
+    TORCH_CHECK(subsample_noise_is_device_counter ||
+                    subsample_noise.scalar_type() == gating_output.scalar_type(),
+                "subsample_noise dtype must match gating_output dtype unless it "
+                "is the int64 generated-noise counter");
+
+    const auto gating_device = gating_output.device();
+    TORCH_CHECK(topk_weights.device() == gating_device &&
+                    topk_indices.device() == gating_device &&
+                    counts.device() == gating_device &&
+                    loads.device() == gating_device &&
+                    locality_costs.device() == gating_device &&
+                    expert_locality_ranks.device() == gating_device &&
+                    token_owner_ranks.device() == gating_device &&
+                    select_noise.device() == gating_device &&
+                    subsample_noise.device() == gating_device,
+                "all laser_routing tensors must be on the same CUDA device");
 
     int safe_top_k = static_cast<int>(top_k);
     int safe_max_candidates = static_cast<int>(max_candidates);
@@ -2505,11 +2595,15 @@ void laser_routing(
     }
     TORCH_CHECK(select_noise.is_contiguous(), "select_noise must be contiguous");
     TORCH_CHECK(subsample_noise.is_contiguous(), "subsample_noise must be contiguous");
-    TORCH_CHECK(topk_weights.size(0) == num_rows && topk_weights.size(1) == safe_top_k,
+    TORCH_CHECK(topk_weights.dim() == 2 &&
+                    topk_weights.size(0) == num_rows &&
+                    topk_weights.size(1) == safe_top_k,
                 "topk_weights must have shape [num_rows, top_k]");
-    TORCH_CHECK(topk_indices.size(0) == num_rows && topk_indices.size(1) == safe_top_k,
+    TORCH_CHECK(topk_indices.dim() == 2 &&
+                    topk_indices.size(0) == num_rows &&
+                    topk_indices.size(1) == safe_top_k,
                 "topk_indices must have shape [num_rows, top_k]");
-    TORCH_CHECK(counts.size(0) == num_experts,
+    TORCH_CHECK(counts.dim() == 1 && counts.size(0) == num_experts,
                 "counts must have shape [num_experts]");
 
     if (num_rows == 0) {
@@ -2591,17 +2685,35 @@ void laser_routing(
     // so it runs strictly after the assignment kernel. num_ranks is the EP
     // world size; a single rank has nothing to rebalance, and top_k ==
     // num_experts leaves no routing freedom, so both are skipped.
+    TORCH_CHECK(!post_balance || post_balance_num_ranks >= 1,
+                "post_balance_num_ranks must be >= 1 when post_balance is "
+                "enabled, got ", post_balance_num_ranks);
     const int safe_num_ranks = static_cast<int>(post_balance_num_ranks);
     if (post_balance && num_rows > 0 && safe_num_ranks > 1 &&
         safe_top_k < num_experts) {
+        TORCH_CHECK(!is_random_mode,
+                    "post_balance does not support random candidate routing");
+        TORCH_CHECK(safe_top_k <= vllm::moe::kMaxTopKSupported,
+                    "post_balance supports top_k <= ",
+                    vllm::moe::kMaxTopKSupported, ", got ", safe_top_k);
+        TORCH_CHECK(post_balance_max_candidates <=
+                        vllm::moe::kMaxCandidatesSupported,
+                    "post_balance_max_candidates must be <= ",
+                    vllm::moe::kMaxCandidatesSupported, ", got ",
+                    post_balance_max_candidates);
+        TORCH_CHECK(post_balance_m_choices <=
+                        vllm::moe::kMaxMChoicesSupported,
+                    "post_balance_m_choices must be <= ",
+                    vllm::moe::kMaxMChoicesSupported, ", got ",
+                    post_balance_m_choices);
         TORCH_CHECK(post_balance_expert_ranks.has_value(),
                     "post_balance requires post_balance_expert_ranks");
         const torch::Tensor& roe = post_balance_expert_ranks.value();
         TORCH_CHECK(roe.is_cuda() && roe.scalar_type() == at::ScalarType::Int &&
                         roe.dim() == 1 && roe.size(0) == num_experts &&
-                        roe.is_contiguous(),
+                        roe.is_contiguous() && roe.device() == gating_device,
                     "post_balance_expert_ranks must be a contiguous int32 CUDA "
-                    "tensor of shape [num_experts]");
+                    "tensor of shape [num_experts] on the routing device");
         // Capacity factor: a device scalar (tuner-writable, read at graph
         // replay) takes precedence; otherwise the host double is used and
         // validated. The kernel clamps the value either way.
@@ -2610,12 +2722,14 @@ void laser_routing(
             const torch::Tensor& cap_t = post_balance_capacity.value();
             TORCH_CHECK(cap_t.is_cuda() &&
                             cap_t.scalar_type() == at::ScalarType::Float &&
-                            cap_t.numel() == 1 && cap_t.is_contiguous(),
+                            cap_t.numel() == 1 && cap_t.is_contiguous() &&
+                            cap_t.device() == gating_device,
                         "post_balance_capacity must be a contiguous float32 "
-                        "CUDA tensor with a single element");
+                        "CUDA tensor with a single element on the routing device");
             capacity_ptr = cap_t.data_ptr<float>();
         } else {
-            TORCH_CHECK(post_balance_capacity_factor >= 1.0,
+            TORCH_CHECK(!std::isnan(post_balance_capacity_factor) &&
+                            post_balance_capacity_factor >= 1.0,
                         "post_balance_capacity_factor must be >= 1.0, got ",
                         post_balance_capacity_factor);
         }
@@ -2639,33 +2753,43 @@ void laser_routing(
         pb_m_choices = MAX(pb_m_choices, safe_top_k);
         pb_m_choices = MIN(pb_m_choices, pb_max_candidates);
         pb_m_choices = MIN(pb_m_choices, vllm::moe::kMaxMChoicesSupported);
+        TORCH_CHECK(
+            !(subsample_noise_is_compact &&
+              pb_m_choices < pb_max_candidates &&
+              pb_max_candidates != safe_max_candidates),
+            "compact subsample_noise uses the assignment max_candidates stride; "
+            "post-balance C->M with a different max_candidates requires full "
+            "[num_rows, num_experts] or generated subsample noise");
         if (gating_output.scalar_type() == at::ScalarType::Float) {
             dispatch_laser_post_balance<float>(
-                topk_weights, topk_indices, gating_output, subsample_noise,
+                topk_weights, topk_indices, counts, gating_output,
+                subsample_noise,
                 roe, num_rows, num_experts, safe_top_k, pb_max_candidates,
                 pb_m_choices, safe_num_ranks, capacity_factor, capacity_ptr,
                 static_cast<float>(t_fix), t_fix_use_topk_ref,
                 subsample_noise_is_compact, subsample_noise_is_generated,
                 subsample_noise_is_device_counter, subsample_seed,
-                safe_scoring_func, stream);
+                safe_scoring_func, !comm_cost_only, stream);
         } else if (gating_output.scalar_type() == at::ScalarType::Half) {
             dispatch_laser_post_balance<__half>(
-                topk_weights, topk_indices, gating_output, subsample_noise,
+                topk_weights, topk_indices, counts, gating_output,
+                subsample_noise,
                 roe, num_rows, num_experts, safe_top_k, pb_max_candidates,
                 pb_m_choices, safe_num_ranks, capacity_factor, capacity_ptr,
                 static_cast<float>(t_fix), t_fix_use_topk_ref,
                 subsample_noise_is_compact, subsample_noise_is_generated,
                 subsample_noise_is_device_counter, subsample_seed,
-                safe_scoring_func, stream);
+                safe_scoring_func, !comm_cost_only, stream);
         } else {  // BFloat16; the dtype was already validated above.
             dispatch_laser_post_balance<__nv_bfloat16>(
-                topk_weights, topk_indices, gating_output, subsample_noise,
+                topk_weights, topk_indices, counts, gating_output,
+                subsample_noise,
                 roe, num_rows, num_experts, safe_top_k, pb_max_candidates,
                 pb_m_choices, safe_num_ranks, capacity_factor, capacity_ptr,
                 static_cast<float>(t_fix), t_fix_use_topk_ref,
                 subsample_noise_is_compact, subsample_noise_is_generated,
                 subsample_noise_is_device_counter, subsample_seed,
-                safe_scoring_func, stream);
+                safe_scoring_func, !comm_cost_only, stream);
         }
     }
 }

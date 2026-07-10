@@ -1050,23 +1050,26 @@ class LaserConfig:
             normal assignment (comm-only or any other LASER mode) is
             finalized, a hard rebalance runs inside the same CUDA op: every
             EP rank whose token load exceeds capacity =
-            ceil(post_balance_capacity_factor * mean_rank_load) sheds its
-            excess LOWEST-gating-prob tokens, water-filled into the
-            least-loaded ranks (each moved token re-pointed at its
-            best-scoring expert on the destination rank). It is a rank-local,
-            deterministic function of this call's assignment (no cross-rank
-            sync). Only takes effect on the single-launch comm-only CUDA fast
-            path and when ep_size > 1; a no-op otherwise.
+            ceil(post_balance_capacity_factor * mean_rank_load) attempts to
+            shed excess slots. Each token considers its weaker slots first;
+            successful redirects reserve live destination capacity and choose
+            the best eligible expert in the token's configured LASER pool.
+            It is rank-local and intentionally nondeterministic under equal
+            reservations (no cross-rank sync). Candidate starvation can leave
+            a heavy rank above capacity. Only takes effect on the single-launch
+            comm-only CUDA fast path and when ep_size > 1; a no-op otherwise.
         post_balance_capacity_factor (float): Capacity multiple of the mean
             per-rank load above which a rank is "too heavy" and sheds excess.
             Must be >= 1.0 (a value below the mean cannot be satisfied by the
-            water-fill). Default 1.25.
-        post_balance_only (bool): "Plain top-k, then balance" as a single
-            flag. Routes each batch in one comm-only launch with a plain
-            top-k assignment (candidate pool == top_k, no comm/locality term,
-            no load-EMA reordering) and then runs post-balancing on it.
-            Implies comm_cost_only and post_balance; forces the candidate
-            pool to top_k. Incompatible with enable_locality: true,
+            water-fill). Default 1.1.
+        post_balance_only (bool): "Plain top-k assignment, then balance" as
+            a single flag. Routes each batch in one comm-only launch with a
+            plain top-k first-stage assignment (no comm/locality term, no
+            load-EMA reordering), then post-balancing may redirect mover
+            slots within the configured LASER candidate subset
+            (max_candidates/m_choices/t_fix). Implies comm_cost_only and
+            post_balance. m_choices affects the post-balance move pool, not
+            the first-stage assignment. Incompatible with enable_locality: true,
             comm_cost_tiers/comm_cost_profile, comm_cost_continuous,
             load_ema_weight > 0, and load_ema_only (all describe an
             assignment this mode deliberately does not use). A no-op unless
@@ -1094,18 +1097,17 @@ class LaserConfig:
     load_ema_weight: float = 0.0
     cost_quantum: float = 0.0625
     post_balance: bool = False
-    post_balance_capacity_factor: float = 1.25
+    post_balance_capacity_factor: float = 1.1
     post_balance_only: bool = False
 
 
 COMM_COST_TIER_NAMES = ("local", "intra_node", "inter_node")
 
-# Fixed sort-key separation between comm-cost tiers. With gating scores in
-# [0, 1] (softmax/sigmoid) and tier gaps of 0 or >= 1 (enforced below),
-# score - LASER_COMM_TIER_SEPARATION * tier orders candidates exactly
-# lexicographically: lower tier always wins; the gating score decides only
-# within a tier, at full fp32 resolution.
-LASER_COMM_TIER_SEPARATION = 8.0
+# Fixed sort-key separation between comm-cost tiers/buckets. With gating scores
+# in [0, 1] (softmax/sigmoid) and tier gaps of 0 or >= 1 (enforced below),
+# score - LASER_COMM_TIER_SEPARATION * tier orders candidates lexicographically:
+# lower tier always wins; the gating score only decides within a tier.
+LASER_COMM_TIER_SEPARATION = 1e6
 
 
 def normalize_comm_cost_tiers(

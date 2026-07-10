@@ -23,7 +23,8 @@ def run_benchmark(common_args, result_dir, dataset, dataset_path,
     if dataset in ("random", "imbalanced-random"):
         args += ["--random-input-len", str(input_len), "--random-output-len", str(output_len)]
         if dataset == "imbalanced-random":
-            # Token-distribution skew that drives MoE expert-load imbalance.
+            # Token-distribution skew; calibrated hot ids can make the
+            # resulting MoE rank-load skew reproducible.
             args += ["--imbalance", str(imbalance)]
     elif dataset == "sharegpt":
         input_len, output_len = 0, 0  # ShareGPT dataset defines its own lengths
@@ -51,6 +52,12 @@ def run_benchmark(common_args, result_dir, dataset, dataset_path,
     if dataset == "imbalanced-random":
         # Keep runs at different imbalance levels in separate files.
         dataset_tag = f"{dataset_tag}_imb{imbalance}"
+        if "--imbalance-skew-phase" in args:
+            phase_idx = args.index("--imbalance-skew-phase") + 1
+            dataset_tag += f"_{args[phase_idx]}"
+        if "--imbalance-hot-token-id" in args:
+            hot_idx = args.index("--imbalance-hot-token-id") + 1
+            dataset_tag += f"_hot{args[hot_idx]}"
     args += ["--metadata", f"dataset={dataset_tag}"]
 
     outfile = os.path.join(
@@ -135,6 +142,11 @@ def main():
     request_duration = cfg.get("request_duration", None)
     slo = cfg.get("slo") or {}
     save_detailed = bool(cfg.get("save_detailed", False))
+    benchmark_extra_args = cfg.get("benchmark_extra_args", [])
+    if not isinstance(benchmark_extra_args, list) or not all(
+        isinstance(value, str) for value in benchmark_extra_args
+    ):
+        raise ValueError("benchmark_extra_args must be a list of strings")
 
     valid_slo_keys = {"ttft_ms", "tpot_ms", "e2el_ms"}
     unknown_slo_keys = set(slo) - valid_slo_keys
@@ -173,6 +185,7 @@ def main():
         "--tokenizer", tokenizer,
         "--percentile-metrics", "ttft,tpot,itl,e2el"
     ]
+    common_args += benchmark_extra_args
 
     if slo:
         # benchmark_serving.py expects "KEY:VALUE" pairs in milliseconds,

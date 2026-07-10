@@ -378,13 +378,14 @@ class RandomDataset(BenchmarkDataset):
 
 
 class ImbalancedRandomDataset(BenchmarkDataset):
-    """Synthetic dataset that induces imbalanced MoE expert load.
+    """Synthetic dataset with an exact, configurable hot-token distribution.
 
     Like `RandomDataset`, but a fraction `imbalance` of every prompt's token
-    positions are set to a fixed hot token, so those positions all route to the
-    same top-k experts (hot experts / GPU load imbalance). The remaining
-    positions are uniform-random over the vocab, so their routing stays
-    balanced.
+    positions are set to a fixed hot token. Exact token ids can be sent to the
+    OpenAI completions endpoint, avoiding lossy decode/re-tokenize round trips.
+    A hot token must still be calibrated against the model: token-frequency
+    skew alone does not guarantee MoE rank-load skew because routing depends on
+    contextual hidden states.
 
     Knobs:
       input_len      : target prompt length in tokens.
@@ -392,6 +393,9 @@ class ImbalancedRandomDataset(BenchmarkDataset):
       imbalance      : fraction x in [0,1] of tokens set to a hot token.
                        0 = all random (balanced), 1 = all hot (max imbalance).
       num_hot_tokens : size of the shared hot-token set (1 = single top-k).
+      hot_token_ids  : optional model-calibrated ids, shared by all requests.
+      direct_token_ids: return list[int] prompts instead of decoded text.
+      skew_prompt    : false builds a random prompt for decode-only studies.
     """
 
     DEFAULT_INPUT_LEN = 1024
@@ -402,6 +406,7 @@ class ImbalancedRandomDataset(BenchmarkDataset):
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
+        self.selected_hot_token_ids: list[int] = []
 
     def sample(
         self,
@@ -412,6 +417,9 @@ class ImbalancedRandomDataset(BenchmarkDataset):
         range_ratio: float = DEFAULT_RANGE_RATIO,
         imbalance: float = DEFAULT_IMBALANCE,
         num_hot_tokens: int = DEFAULT_NUM_HOT_TOKENS,
+        hot_token_ids: Optional[list[int]] = None,
+        direct_token_ids: bool = True,
+        skew_prompt: bool = True,
         **kwargs,
     ) -> list[SampleRequest]:
         assert range_ratio < 1.0, (
@@ -423,7 +431,32 @@ class ImbalancedRandomDataset(BenchmarkDataset):
         num_special_tokens = tokenizer.num_special_tokens_to_add()
 
         cfg = ImbalanceConfig(imbalance=imbalance, num_hot_tokens=num_hot_tokens)
-        hot_token_ids = choose_hot_tokens(vocab_size, cfg.num_hot_tokens, rng)
+        if hot_token_ids:
+            selected_hot_ids = np.asarray(hot_token_ids, dtype=np.int64)
+            invalid_ids = selected_hot_ids[
+                (selected_hot_ids < 0) | (selected_hot_ids >= vocab_size)
+            ]
+            if invalid_ids.size:
+                raise ValueError(
+                    "hot_token_ids must be valid tokenizer ids; got "
+                    f"{invalid_ids.tolist()} for vocab_size={vocab_size}"
+                )
+            special_ids = set(getattr(tokenizer, "all_special_ids", []))
+            selected_special = [
+                int(token_id)
+                for token_id in selected_hot_ids
+                if int(token_id) in special_ids
+            ]
+            if selected_special:
+                raise ValueError(
+                    "hot_token_ids must not contain special tokens because "
+                    f"they cannot safely drive fixed-length decode: {selected_special}"
+                )
+        else:
+            selected_hot_ids = choose_hot_tokens(
+                vocab_size, cfg.num_hot_tokens, rng
+            )
+        self.selected_hot_token_ids = [int(token_id) for token_id in selected_hot_ids]
 
         input_low = int(input_len * (1 - range_ratio))
         input_high = int(input_len * (1 + range_ratio))
@@ -431,20 +464,35 @@ class ImbalancedRandomDataset(BenchmarkDataset):
 
         requests: list[SampleRequest] = []
         for i in range(num_requests):
-            real_input_len = max(1, int(input_lens[i]) - num_special_tokens)
+            target_input_len = max(1, int(input_lens[i]))
+            real_input_len = (
+                target_input_len
+                if direct_token_ids
+                else max(1, target_input_len - num_special_tokens)
+            )
             token_ids = sample_prompt_token_ids(
-                real_input_len, vocab_size, hot_token_ids, cfg.imbalance, rng
+                real_input_len,
+                vocab_size,
+                selected_hot_ids,
+                cfg.imbalance if skew_prompt else 0.0,
+                rng,
             ).tolist()
-            prompt = tokenizer.decode(token_ids)
-            # Re-encode/truncate to keep the realized token count on target.
-            re_encoded = tokenizer.encode(prompt, add_special_tokens=False)[
-                :real_input_len
-            ]
-            prompt = tokenizer.decode(re_encoded)
+            if direct_token_ids:
+                prompt: Union[str, list[int]] = token_ids
+                prompt_len = len(token_ids)
+            else:
+                prompt = tokenizer.decode(token_ids)
+                # Text mode is retained for non-completions backends, but it
+                # cannot guarantee that the hot-token distribution survives.
+                re_encoded = tokenizer.encode(prompt, add_special_tokens=False)[
+                    :real_input_len
+                ]
+                prompt = tokenizer.decode(re_encoded)
+                prompt_len = len(re_encoded)
             requests.append(
                 SampleRequest(
                     prompt=prompt,
-                    prompt_len=len(re_encoded),
+                    prompt_len=prompt_len,
                     expected_output_len=int(output_len),
                 )
             )

@@ -22,7 +22,7 @@ AIOHTTP_TIMEOUT = aiohttp.ClientTimeout(total=6 * 60 * 60)
 
 @dataclass
 class RequestFuncInput:
-    prompt: str
+    prompt: Union[str, list[int]]
     api_url: str
     prompt_len: int
     output_len: int

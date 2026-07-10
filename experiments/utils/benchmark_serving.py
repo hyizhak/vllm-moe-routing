@@ -832,6 +832,7 @@ def main(args: argparse.Namespace):
         tokenizer_mode=tokenizer_mode,
         trust_remote_code=args.trust_remote_code,
     )
+    selected_hot_token_ids: list[int] = []
 
     if args.dataset_name is None:
         raise ValueError(
@@ -932,6 +933,40 @@ def main(args: argparse.Namespace):
             output_len=args.hf_output_len,
         )
 
+    elif args.dataset_name == "imbalanced-random":
+        if args.imbalance_direct_token_ids and backend not in (
+            "vllm",
+            "openai",
+            "lmdeploy",
+            "sglang",
+            "scalellm",
+        ):
+            raise ValueError(
+                "Exact token-id prompts require an OpenAI completions-compatible "
+                f"backend, got {backend!r}. Use --no-imbalance-direct-token-ids "
+                "only when exact token preservation is not required."
+            )
+        imbalanced_dataset = ImbalancedRandomDataset(
+            random_seed=args.seed, dataset_path=args.dataset_path
+        )
+        input_requests = imbalanced_dataset.sample(
+            tokenizer=tokenizer,
+            num_requests=args.num_prompts,
+            input_len=args.random_input_len,
+            output_len=args.random_output_len,
+            range_ratio=args.random_range_ratio,
+            imbalance=args.imbalance,
+            num_hot_tokens=args.imbalance_num_hot_tokens,
+            hot_token_ids=(
+                [args.imbalance_hot_token_id]
+                if args.imbalance_hot_token_id is not None
+                else None
+            ),
+            direct_token_ids=args.imbalance_direct_token_ids,
+            skew_prompt=args.imbalance_skew_phase in ("prefill", "both"),
+        )
+        selected_hot_token_ids = imbalanced_dataset.selected_hot_token_ids
+
     else:
         # For datasets that follow a similar structure, use a mapping.
         dataset_mapping = {
@@ -952,17 +987,6 @@ def main(args: argparse.Namespace):
                 input_len=args.random_input_len,
                 output_len=args.random_output_len,
                 range_ratio=args.random_range_ratio,
-            ),
-            "imbalanced-random": lambda: ImbalancedRandomDataset(
-                random_seed=args.seed, dataset_path=args.dataset_path
-            ).sample(
-                tokenizer=tokenizer,
-                num_requests=args.num_prompts,
-                input_len=args.random_input_len,
-                output_len=args.random_output_len,
-                range_ratio=args.random_range_ratio,
-                imbalance=args.imbalance,
-                num_hot_tokens=args.imbalance_num_hot_tokens,
             ),
         }
 
@@ -992,6 +1016,23 @@ def main(args: argparse.Namespace):
 
     if "temperature" not in sampling_params:
         sampling_params["temperature"] = 0.0  # Default to greedy decoding.
+
+    if args.dataset_name == "imbalanced-random" and args.imbalance_skew_phase in (
+        "decode",
+        "both",
+    ):
+        if len(selected_hot_token_ids) != 1:
+            raise ValueError(
+                "Exact decode skew requires one calibrated hot token; set "
+                "--imbalance-num-hot-tokens 1 or --imbalance-hot-token-id."
+            )
+        sampling_params.update(
+            {
+                "allowed_token_ids": selected_hot_token_ids,
+                "ignore_eos": True,
+                "return_token_ids": True,
+            }
+        )
 
     # Avoid GC processing "static" data - reduce pause times.
     gc.collect()
@@ -1034,6 +1075,20 @@ def main(args: argparse.Namespace):
         result_json["model_id"] = model_id
         result_json["tokenizer_id"] = tokenizer_id
         result_json["num_prompts"] = args.num_prompts
+        if args.dataset_name == "imbalanced-random":
+            result_json.update(
+                {
+                    "imbalance": args.imbalance,
+                    "imbalance_skew_phase": args.imbalance_skew_phase,
+                    "imbalance_direct_token_ids": (
+                        args.imbalance_direct_token_ids
+                    ),
+                    "imbalance_hot_token_ids": selected_hot_token_ids,
+                    "imbalance_forced_decode": (
+                        args.imbalance_skew_phase in ("decode", "both")
+                    ),
+                }
+            )
 
         # Metadata
         if args.metadata:
@@ -1377,9 +1432,10 @@ if __name__ == "__main__":
         type=float,
         default=0.9,
         help="Fraction x in [0, 1] of token positions set to a hot token for "
-        "the 'imbalanced-random' dataset. Those tokens all route to the same "
-        "top-k experts (hot experts / GPU load imbalance); the rest are "
-        "uniform-random (balanced). 0 = balanced, 1 = all hot. Reuses "
+        "the 'imbalanced-random' dataset. Use --imbalance-hot-token-id with a "
+        "router-calibrated token when rank-load skew is required; repeated "
+        "token ids alone do not guarantee repeated expert assignments. "
+        "0 = random prompt, 1 = all hot. Reuses "
         "--random-input-len / --random-output-len / --random-range-ratio for "
         "length control.",
     )
@@ -1387,8 +1443,35 @@ if __name__ == "__main__":
         "--imbalance-num-hot-tokens",
         type=int,
         default=1,
-        help="Size of the shared hot-token set. 1 => all hot tokens route to a "
-        "single top-k; >1 spreads the hot mass over a few expert groups.",
+        help="Size of the shared hot-token set. Decode forcing requires 1.",
+    )
+    imbalance_group.add_argument(
+        "--imbalance-hot-token-id",
+        type=int,
+        default=None,
+        help=(
+            "Model-calibrated non-special token id shared by every request. "
+            "When omitted, a deterministic random token is chosen; that is "
+            "useful for plumbing tests but does not guarantee router skew."
+        ),
+    )
+    imbalance_group.add_argument(
+        "--imbalance-direct-token-ids",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Send list[int] prompts to the completions API so the requested "
+            "hot-token distribution survives serving tokenization exactly."
+        ),
+    )
+    imbalance_group.add_argument(
+        "--imbalance-skew-phase",
+        choices=["prefill", "decode", "both"],
+        default="prefill",
+        help=(
+            "Apply the calibrated skew to the prompt, forced decode, or both. "
+            "Decode skew uses allowed_token_ids and fixed output length."
+        ),
     )
 
     hf_group = parser.add_argument_group("hf dataset options")

@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from enum import Enum
 from functools import partial
 import os
-from typing import Literal, cast, get_args, overload
+from typing import Any, Literal, cast, get_args, overload
 
 import torch
 import torch.nn.functional as F
@@ -2177,6 +2177,7 @@ class LaserRoutingMixin:
     _laser_dynamic_load_scale = 0.0
     _laser_load_use_ep_rank = False
     _laser_post_balance = False
+    _laser_post_balance_only = False
     _laser_post_balance_factor = 1.1
     _laser_post_balance_num_ranks = 1
     _laser_post_balance_max_candidates = 0
@@ -2344,6 +2345,31 @@ class LaserRoutingMixin:
         self.register_buffer(
             "laser_gpu_node_assignment_fractions",
             torch.zeros(max(int(self.ep_size), 1), dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_pre_balance_gpu_node_assignment_counts",
+            torch.zeros(max(int(self.ep_size), 1), dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_pre_balance_gpu_node_assignment_fractions",
+            torch.zeros(max(int(self.ep_size), 1), dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_post_balance_redirected_assignments",
+            torch.tensor(0.0, dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_num_prefill_tokens",
+            torch.tensor(-1, dtype=torch.int64),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_num_decode_tokens",
+            torch.tensor(-1, dtype=torch.int64),
             persistent=False,
         )
         self.register_buffer(
@@ -2781,6 +2807,7 @@ class LaserRoutingMixin:
         # first-stage assignment must stay plain top-k, so it is incompatible
         # with comm/load terms that reshape that assignment.
         post_balance_only = bool(getattr(cfg, "post_balance_only", False))
+        self._laser_post_balance_only = post_balance_only
         if post_balance_only:
             if ema_load_only:
                 raise ValueError(
@@ -3051,19 +3078,34 @@ class LaserRoutingMixin:
         # corrupt the combine, so post-balance is disabled there — matching the
         # online tuner's union-batch deactivation. Rank-local backends (DeepEP)
         # route their own tokens, so per-rank differences are fine.
-        union_batch = (
+        union_batch_backend = (
             all2all_backend in ("allgather_reducescatter", "naive")
             and self.dp_size > 1
         )
+        # PCP also all-gathers router rows before routing and reduce-scatters
+        # afterward. Nondeterministic post-balance redirects would therefore
+        # make the replicas disagree just like the DP union-batch backends.
+        pcp_union_batch = int(getattr(self, "pcp_size", 1)) > 1
+        union_batch = union_batch_backend or pcp_union_batch
         if union_batch and self._laser_post_balance:
             logger.warning_once(
-                "[%s] post-balancing disabled on %s DP+EP: its mover "
+                "[%s] post-balancing disabled on %s union routing: its mover "
                 "selection is not rank-identical and would corrupt the "
                 "union-batch combine.",
                 self.__class__.__name__,
-                all2all_backend,
+                all2all_backend if union_batch_backend else "PCP",
             )
         if union_batch:
+            self._laser_post_balance = False
+        # EPLB maps logical expert ids to physical replicas only after the
+        # custom router returns. The post-balance stage sees logical ids and
+        # cannot safely infer the live physical destination rank.
+        if getattr(self, "enable_eplb", False) and self._laser_post_balance:
+            logger.warning_once(
+                "[%s] post-balancing disabled with EPLB: logical-to-physical "
+                "expert mapping occurs after LASER routing.",
+                self.__class__.__name__,
+            )
             self._laser_post_balance = False
         # Post-balance tunability. Post-balance only runs on the single-launch
         # comm-only CUDA fast path, and only with real EP.
@@ -3555,6 +3597,53 @@ class LaserRoutingMixin:
             return num_rows
         return self._laser_active_rows_from_metadata(attn_metadata, num_rows)
 
+    def _laser_phase_token_counts(self, num_rows: int) -> tuple[int, int]:
+        """Return (decode, prefill) rows represented by this router call."""
+        try:
+            attn_metadata = get_forward_context().attn_metadata
+        except AssertionError:
+            return 0, num_rows
+
+        def iter_metadata(metadata: Any):
+            if isinstance(metadata, dict):
+                for value in metadata.values():
+                    yield from iter_metadata(value)
+            elif isinstance(metadata, list):
+                for value in metadata:
+                    yield from iter_metadata(value)
+            else:
+                yield metadata
+
+        for metadata in iter_metadata(attn_metadata):
+            num_decode = getattr(metadata, "num_decode_tokens", None)
+            num_prefill = getattr(metadata, "num_prefill_tokens", None)
+            if num_decode is None or num_prefill is None:
+                continue
+            if isinstance(num_decode, torch.Tensor):
+                num_decode = int(num_decode.item())
+            if isinstance(num_prefill, torch.Tensor):
+                num_prefill = int(num_prefill.item())
+            num_decode = max(int(num_decode), 0)
+            num_prefill = max(int(num_prefill), 0)
+            if num_decode + num_prefill <= num_rows:
+                return num_decode, num_prefill
+
+        for metadata in iter_metadata(attn_metadata):
+            query_start_loc = getattr(metadata, "query_start_loc", None)
+            num_actual = getattr(metadata, "num_actual_tokens", None)
+            if query_start_loc is None or num_actual is None:
+                continue
+            if isinstance(num_actual, torch.Tensor):
+                num_actual = int(num_actual.item())
+            else:
+                num_actual = int(num_actual)
+            query_lens = query_start_loc[1:] - query_start_loc[:-1]
+            num_decode = int((query_lens == 1).sum().item())
+            num_actual = min(max(num_actual, 0), num_rows)
+            num_decode = min(num_decode, num_actual)
+            return num_decode, num_actual - num_decode
+        return 0, num_rows
+
     def _laser_validation_rows(self, num_rows: int) -> tuple[int, bool]:
         try:
             ctx = get_forward_context()
@@ -3863,7 +3952,10 @@ class LaserRoutingMixin:
                     self._laser_update_load_ema(topk_ids, M, topk, device)
                 return topk_weights, topk_ids
             except Exception as e:
-                if os.environ.get("VLLM_LASER_DISABLE_FALLBACK") == "1":
+                if (
+                    os.environ.get("VLLM_LASER_DISABLE_FALLBACK") == "1"
+                    or self._laser_post_balance
+                ):
                     raise
                 logger.warning(
                     f"[{self.__class__.__name__}] CUDA LASER fast path failed, "
@@ -3983,6 +4075,29 @@ class LaserRoutingMixin:
 
         if self._laser_cuda_op is not None:
             try:
+                pb_expert_ranks = None
+                if self._laser_post_balance:
+                    pb_expert_ranks = self._laser_expert_ep_ranks_i32_ref
+                    if (
+                        pb_expert_ranks is None
+                        or pb_expert_ranks.device != device
+                    ):
+                        pb_expert_ranks = self._laser_runtime_buffer(
+                            "laser_expert_ep_ranks_i32",
+                            device,
+                        )
+                        self._laser_expert_ep_ranks_i32_ref = pb_expert_ranks
+
+                pb_capacity = None
+                if self._laser_post_balance_tuned:
+                    pb_capacity = self._laser_post_balance_capacity_ref
+                    if pb_capacity is None or pb_capacity.device != device:
+                        pb_capacity = self._laser_runtime_buffer(
+                            "laser_post_balance_capacity",
+                            device,
+                        )
+                        self._laser_post_balance_capacity_ref = pb_capacity
+
                 if not comm_cost_only:
                     # Single-chunk calls never write working_loads, so it
                     # stays all-zeros and the reset can be skipped. Graph
@@ -4093,6 +4208,15 @@ class LaserRoutingMixin:
                         self._laser_token_rank_node_ids,
                         *self._laser_token_tiers,
                         self._laser_t_fix_use_topk,
+                        self._laser_post_balance
+                        and start_idx == 0
+                        and end_idx == M,
+                        self._laser_post_balance_factor,
+                        self._laser_post_balance_num_ranks,
+                        pb_expert_ranks,
+                        pb_capacity,
+                        pb_c_param,
+                        pb_m_param,
                     )
                     if can_sync_laser_debug:
                         torch.cuda.synchronize(gating_output.device)
@@ -4136,7 +4260,10 @@ class LaserRoutingMixin:
                 use_fallback = False
 
             except Exception as e:
-                if os.environ.get("VLLM_LASER_DISABLE_FALLBACK") == "1":
+                if (
+                    os.environ.get("VLLM_LASER_DISABLE_FALLBACK") == "1"
+                    or self._laser_post_balance
+                ):
                     raise
                 logger.warning(
                     f"[{self.__class__.__name__}] CUDA LASER kernel failed, "
@@ -4145,6 +4272,12 @@ class LaserRoutingMixin:
                 self.cuda_kernel = None
                 self._laser_cuda_op = None
                 use_fallback = True
+
+        if use_fallback and self._laser_post_balance:
+            raise RuntimeError(
+                "post-balance requires the CUDA LASER op; falling back would "
+                "silently skip redirection"
+            )
 
         if (
             use_fallback
@@ -4237,7 +4370,10 @@ class LaserRoutingMixin:
                 use_fallback = False
                 
             except Exception as e:
-                if os.environ.get("VLLM_LASER_DISABLE_FALLBACK") == "1":
+                if (
+                    os.environ.get("VLLM_LASER_DISABLE_FALLBACK") == "1"
+                    or self._laser_post_balance
+                ):
                     raise
                 logger.warning(f"[{self.__class__.__name__}] Triton kernel failed, using Python fallback. Error: {e}")
                 use_fallback = True
@@ -4574,7 +4710,19 @@ class LaserRoutingMixin:
         # Logging
         if log_metrics:
             with torch.no_grad():
-                flat_indices = topk_ids.view(-1).to(dtype=torch.int64)
+                num_decode_tokens, num_prefill_tokens = (
+                    self._laser_phase_token_counts(M)
+                )
+                logged_rows = num_decode_tokens + num_prefill_tokens
+                if logged_rows <= 0 or logged_rows > M:
+                    logged_rows = M
+                    num_decode_tokens = 0
+                    num_prefill_tokens = M
+                self.laser_num_decode_tokens.fill_(num_decode_tokens)
+                self.laser_num_prefill_tokens.fill_(num_prefill_tokens)
+
+                logged_topk_ids = topk_ids[:logged_rows]
+                flat_indices = logged_topk_ids.reshape(-1).to(dtype=torch.int64)
                 total_assignments = torch.tensor(
                     float(flat_indices.numel()),
                     device=flat_indices.device,
@@ -4597,11 +4745,11 @@ class LaserRoutingMixin:
                 expert_map = getattr(self, "expert_map", None)
                 if self._laser_use_all2all_kernels() and expert_map is not None:
                     if use_token_locality:
-                        flat_token_owner_ranks = token_owner_ranks.to(
+                        flat_token_owner_ranks = token_owner_ranks[:logged_rows].to(
                             device=flat_indices.device,
                         ).view(-1, 1).expand(
                             -1,
-                            topk_ids.size(1),
+                            logged_topk_ids.size(1),
                         ).reshape(-1)
                         selected_locality_ranks = expert_locality_ranks.gather(
                             0,
@@ -4661,6 +4809,47 @@ class LaserRoutingMixin:
                         device=self.laser_gpu_node_assignment_fractions.device,
                     )
                 )
+
+                if self._laser_post_balance_only and self._laser_post_balance:
+                    pre_balance_ids = torch.topk(
+                        gating_output[:logged_rows],
+                        topk,
+                        dim=-1,
+                    ).indices
+                else:
+                    pre_balance_ids = logged_topk_ids
+                flat_pre_balance_ids = pre_balance_ids.reshape(-1).to(
+                    dtype=torch.int64
+                )
+                pre_owner_ranks = self._laser_expert_owner_ranks(
+                    flat_pre_balance_ids
+                )
+                pre_gpu_node_counts = torch.zeros_like(gpu_node_counts)
+                pre_gpu_node_counts.scatter_add_(
+                    0,
+                    pre_owner_ranks,
+                    torch.ones_like(pre_owner_ranks, dtype=torch.float32),
+                )
+                pre_total = pre_gpu_node_counts.sum().clamp_min(1.0)
+                self.laser_pre_balance_gpu_node_assignment_counts.copy_(
+                    pre_gpu_node_counts.to(
+                        device=(
+                            self.laser_pre_balance_gpu_node_assignment_counts.device
+                        )
+                    )
+                )
+                self.laser_pre_balance_gpu_node_assignment_fractions.copy_(
+                    (pre_gpu_node_counts / pre_total).to(
+                        device=(
+                            self.laser_pre_balance_gpu_node_assignment_fractions.device
+                        )
+                    )
+                )
+                redirected = (
+                    pre_balance_ids.to(dtype=logged_topk_ids.dtype)
+                    != logged_topk_ids
+                ).to(dtype=torch.float32).sum()
+                self.laser_post_balance_redirected_assignments.copy_(redirected)
 
                 # Count occurrences of each expert in this batch
                 counts = torch.zeros(
