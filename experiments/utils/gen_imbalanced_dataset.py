@@ -41,7 +41,7 @@ Example
   python gen_imbalanced_dataset.py \
       --model openai/gpt-oss-20b \
       --num-prompts 512 --input-len 1024 --output-len 128 \
-      --imbalance 0.9 --num-hot-tokens 1 --range-ratio 0.1 \
+      --imbalance 1.0 --num-hot-tokens 1 --range-ratio 0.1 \
       --out ./data/imbal_i1024_b90
 """
 
@@ -64,7 +64,7 @@ class ImbalanceConfig:
                      single top-k. >1 spreads the hot mass over a few groups.
     """
 
-    imbalance: float = 0.9
+    imbalance: float = 1.0
     num_hot_tokens: int = 1
 
 
@@ -222,7 +222,7 @@ def main():
     ap.add_argument("--range-ratio", type=float, default=0.0,
                     help="Per-request length jitter: lengths drawn from "
                          "[input_len*(1-r), input_len*(1+r)]. 0 = fixed length.")
-    ap.add_argument("--imbalance", type=float, default=0.9,
+    ap.add_argument("--imbalance", type=float, default=1.0,
                     help="Fraction x in [0,1] of token positions set to a hot "
                          "token. 0=balanced (all random), 1=all hot.")
     ap.add_argument("--num-hot-tokens", type=int, default=1,

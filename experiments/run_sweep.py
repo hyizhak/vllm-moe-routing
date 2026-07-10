@@ -201,7 +201,7 @@ def main():
         # optional 3rd field [name, path, imbalance] where imbalance is a
         # float in [0, 1] or a list of floats to sweep.
         dataset, dataset_path = entry[0], entry[1]
-        imbalance_values = entry[2] if len(entry) > 2 else 0.9
+        imbalance_values = entry[2] if len(entry) > 2 else 1.0
         if not isinstance(imbalance_values, (list, tuple)):
             imbalance_values = [imbalance_values]
         # Non-imbalanced datasets ignore imbalance; run them exactly once.

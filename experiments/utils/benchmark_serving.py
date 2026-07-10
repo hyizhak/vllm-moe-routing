@@ -1430,7 +1430,7 @@ if __name__ == "__main__":
     imbalance_group.add_argument(
         "--imbalance",
         type=float,
-        default=0.9,
+        default=ImbalancedRandomDataset.DEFAULT_IMBALANCE,
         help="Fraction x in [0, 1] of token positions set to a hot token for "
         "the 'imbalanced-random' dataset. Use --imbalance-hot-token-id with a "
         "router-calibrated token when rank-load skew is required; repeated "
@@ -1448,11 +1448,10 @@ if __name__ == "__main__":
     imbalance_group.add_argument(
         "--imbalance-hot-token-id",
         type=int,
-        default=None,
+        default=ImbalancedRandomDataset.DEFAULT_CALIBRATED_HOT_TOKEN_ID,
         help=(
-            "Model-calibrated non-special token id shared by every request. "
-            "When omitted, a deterministic random token is chosen; that is "
-            "useful for plumbing tests but does not guarantee router skew."
+            "Mixtral-calibrated non-special token id shared by every request. "
+            "Override it after calibrating another model or expert placement."
         ),
     )
     imbalance_group.add_argument(
@@ -1467,7 +1466,7 @@ if __name__ == "__main__":
     imbalance_group.add_argument(
         "--imbalance-skew-phase",
         choices=["prefill", "decode", "both"],
-        default="prefill",
+        default="both",
         help=(
             "Apply the calibrated skew to the prompt, forced decode, or both. "
             "Decode skew uses allowed_token_ids and fixed output length."
