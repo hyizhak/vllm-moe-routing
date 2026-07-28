@@ -1,7 +1,12 @@
 import argparse
+import json
 import os
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
+from statistics import median
 
 import yaml
 
@@ -10,10 +15,164 @@ BENCHMARK_SCRIPT = "utils/benchmark_serving.py"
 CONFIG_FILE = "combos.yaml"
 
 
+def probe_decode_tpot(
+    base_url: str,
+    model: str,
+    *,
+    probe_tokens: int = 64,
+    timed_probes: int = 3,
+    timeout_s: float = 180.0,
+) -> float | None:
+    """Median single-request decode latency (ms/token) via streaming completions.
+
+    A single greedy request still exercises DeepEP dispatch/combine across the
+    whole EP group, so a straggler rank anywhere in the deployment shows up
+    here. Returns None when the probe cannot be measured (server unreachable,
+    non-streaming response, <2 tokens) — callers must treat None as "no
+    verdict", not "healthy".
+    """
+    url = f"{base_url.rstrip('/')}/v1/completions"
+    tpots: list[float] = []
+    # First request is an untimed warmup so one-time costs (graph capture,
+    # cache allocation after idle) don't pollute the measurement.
+    for attempt in range(timed_probes + 1):
+        payload = {
+            "model": model,
+            "prompt": "The quick brown fox jumps over the lazy dog. " * 4,
+            "max_tokens": 8 if attempt == 0 else probe_tokens,
+            "temperature": 0.0,
+            "stream": True,
+            "ignore_eos": True,
+        }
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        t_first = t_last = None
+        chunks = 0
+        try:
+            with urllib.request.urlopen(request, timeout=timeout_s) as response:
+                for raw_line in response:
+                    line = raw_line.strip()
+                    if not line.startswith(b"data:"):
+                        continue
+                    if line == b"data: [DONE]":
+                        break
+                    now = time.perf_counter()
+                    if t_first is None:
+                        t_first = now
+                    t_last = now
+                    chunks += 1
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            print(f"[health] probe request failed: {exc}")
+            return None
+        if attempt == 0:
+            continue
+        if chunks >= 2:
+            tpots.append((t_last - t_first) * 1000.0 / (chunks - 1))
+    if not tpots:
+        print("[health] probe got no streamed tokens; cannot measure TPOT")
+        return None
+    return median(tpots)
+
+
+class HealthGate:
+    """Detects intermittent node-level slowdowns around each benchmark.
+
+    Job 35184063 (2x4 H200 DP8) showed silent multi-minute episodes of a
+    uniform ~2.2-3x decode slowdown that switch on/off mid-benchmark and hit
+    vanilla and LASER servers alike, contaminating A/B comparisons. The gate
+    probes single-request decode TPOT before and after every benchmark,
+    compares against the best (minimum) probe seen for this server, delays
+    the benchmark while the node is degraded, and flags results whose pre- or
+    post-probe exceeded ratio * baseline so they can be retried and excluded
+    from summaries.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        *,
+        ratio: float,
+        cooldown_s: float,
+        max_waits: int,
+    ) -> None:
+        self.base_url = base_url
+        self.model = model
+        self.ratio = ratio
+        self.cooldown_s = cooldown_s
+        self.max_waits = max_waits
+        self.min_tpot: float | None = None
+
+    def probe(self) -> float | None:
+        tpot = probe_decode_tpot(self.base_url, self.model)
+        if tpot is not None:
+            self.min_tpot = tpot if self.min_tpot is None else min(self.min_tpot, tpot)
+        return tpot
+
+    def degraded(self, tpot: float | None) -> bool:
+        return (
+            tpot is not None
+            and self.min_tpot is not None
+            and tpot > self.ratio * self.min_tpot
+        )
+
+    def await_healthy(self) -> float | None:
+        """Probe until healthy or the wait budget runs out; return last probe."""
+        tpot = self.probe()
+        waits = 0
+        while self.degraded(tpot) and waits < self.max_waits:
+            waits += 1
+            print(
+                f"[health] decode probe {tpot:.2f} ms/token vs baseline "
+                f"{self.min_tpot:.2f} (> {self.ratio}x): node degraded; "
+                f"waiting {self.cooldown_s:.0f}s ({waits}/{self.max_waits})"
+            )
+            time.sleep(self.cooldown_s)
+            tpot = self.probe()
+        return tpot
+
+
+def annotate_result(
+    outfile: str,
+    *,
+    pre_tpot: float | None,
+    post_tpot: float | None,
+    baseline_tpot: float | None,
+    contaminated: bool,
+    attempt: int,
+) -> None:
+    """Record the health probes inside the benchmark JSON so downstream
+    analysis (summarize_laser_wins) can exclude or flag contaminated cells."""
+    try:
+        with open(outfile, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"[health] could not annotate {outfile}: {exc}")
+        return
+    data["probe_pre_tpot_ms"] = pre_tpot
+    data["probe_post_tpot_ms"] = post_tpot
+    data["probe_baseline_tpot_ms"] = baseline_tpot
+    data["health_contaminated"] = contaminated
+    data["health_attempt"] = attempt
+    tmpfile = outfile + ".tmp"
+    with open(tmpfile, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmpfile, outfile)
+
+
 def run_benchmark(common_args, result_dir, dataset, dataset_path,
                   input_len, output_len, concurrency, num_prompts, arrival_rate=0,
-                  warmup_prompts=0, request_duration=None, imbalance=None):
-    """Run benchmark for a single combination of parameters."""
+                  warmup_prompts=0, request_duration=None, imbalance=None,
+                  gate=None, bench_retries=0):
+    """Run benchmark for a single combination of parameters.
+
+    Returns (ok, contaminated): ok mirrors the old bool (exit 0 + JSON
+    written); contaminated is True when the health gate saw a degraded node
+    probe before or after the final attempt (see HealthGate).
+    """
     args = common_args.copy()
     args += ["--dataset-name", dataset]
 
@@ -68,23 +227,68 @@ def run_benchmark(common_args, result_dir, dataset, dataset_path,
 
     if outfile and os.path.exists(outfile):
         print(f"Skipping existing result: {outfile}")
-        return
+        return True, False
 
-    print(f"Running: {' '.join(args)}")
-    ret = subprocess.run(args, capture_output=True, text=True)
+    attempt = 0
+    while True:
+        # Hold the benchmark while the node is in a degraded episode; the
+        # probe values land in the result JSON either way.
+        pre_tpot = gate.await_healthy() if gate else None
 
-    if ret.returncode != 0:
-        print(
-            f"Error for io=({input_len},{output_len}), mc={concurrency}, np={num_prompts}, "
-            f"ar={arrival_rate}, {dataset_tag}: {ret.stderr}"
+        print(f"Running: {' '.join(args)}")
+        ret = subprocess.run(args, capture_output=True, text=True)
+
+        # A benchmark counts as done only if it exited 0 AND wrote its result JSON.
+        # A server that dies mid-run makes the client exit non-zero with no file;
+        # returning that here lets main() surface it instead of silently continuing.
+        ok = ret.returncode == 0 and bool(outfile) and os.path.exists(outfile)
+        if not ok:
+            print(
+                f"Error for io=({input_len},{output_len}), mc={concurrency}, np={num_prompts}, "
+                f"ar={arrival_rate}, {dataset_tag}: rc={ret.returncode} "
+                f"result_written={bool(outfile) and os.path.exists(outfile)}\n{ret.stderr}"
+            )
+            subprocess.run(["sleep", "5"])
+            return ok, False
+
+        post_tpot = gate.probe() if gate else None
+        contaminated = gate is not None and (
+            gate.degraded(pre_tpot) or gate.degraded(post_tpot)
         )
-    else:
+        if gate is not None:
+            annotate_result(
+                outfile,
+                pre_tpot=pre_tpot,
+                post_tpot=post_tpot,
+                baseline_tpot=gate.min_tpot,
+                contaminated=contaminated,
+                attempt=attempt,
+            )
+
+        if contaminated and attempt < bench_retries:
+            # Quarantine under a name parse_benchmark_filename ignores, so the
+            # data survives for forensics but stays out of every summary/plot.
+            attempt += 1
+            quarantine = f"{outfile[:-len('.json')]}.contaminated{attempt}.json"
+            os.replace(outfile, quarantine)
+            print(
+                f"[health] CONTAMINATED bench (pre={pre_tpot}, post={post_tpot}, "
+                f"baseline={gate.min_tpot}); quarantined to {quarantine}; "
+                f"retrying ({attempt}/{bench_retries})"
+            )
+            continue
+
+        if contaminated:
+            print(
+                f"[health] WARNING: result remains contaminated after "
+                f"{attempt} retr{'y' if attempt == 1 else 'ies'}: {outfile}"
+            )
         print(
             f"Finished io=({input_len},{output_len}), mc={concurrency}, np={num_prompts}, "
             f"ar={arrival_rate}, {dataset_tag}, saved: {outfile}"
         )
-
-    subprocess.run(["sleep", "5"])
+        subprocess.run(["sleep", "5"])
+        return ok, contaminated
 
 
 def main():
@@ -120,6 +324,53 @@ def main():
         help=(
             "Override measured request duration in seconds for finite-QPS runs. "
             f"Default: config request_duration or None."
+        ),
+    )
+    parser.add_argument(
+        "--health-probe",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Probe single-request decode TPOT before/after each benchmark to "
+            "detect intermittent node slowdowns; delays benches while degraded "
+            "and flags/retries contaminated results. Default: config "
+            "health_probe or on."
+        ),
+    )
+    parser.add_argument(
+        "--health-ratio",
+        type=float,
+        default=None,
+        help=(
+            "Probe TPOT above ratio * best-seen TPOT counts as degraded. "
+            "Default: config health_ratio or 1.5."
+        ),
+    )
+    parser.add_argument(
+        "--health-cooldown",
+        type=float,
+        default=None,
+        help=(
+            "Seconds to wait between probes while degraded. "
+            "Default: config health_cooldown_s or 45."
+        ),
+    )
+    parser.add_argument(
+        "--health-max-waits",
+        type=int,
+        default=None,
+        help=(
+            "Max cooldown waits before running the benchmark anyway "
+            "(it still gets flagged). Default: config health_max_waits or 8."
+        ),
+    )
+    parser.add_argument(
+        "--bench-retries",
+        type=int,
+        default=None,
+        help=(
+            "Re-run a benchmark up to N times when its health probes flag "
+            "contamination. Default: config bench_retries or 1."
         ),
     )
     args = parser.parse_args()
@@ -169,6 +420,18 @@ def main():
     if args.request_duration is not None:
         request_duration = args.request_duration
 
+    def pick(cli_value, cfg_key, default):
+        if cli_value is not None:
+            return cli_value
+        cfg_value = cfg.get(cfg_key)
+        return default if cfg_value is None else cfg_value
+
+    health_probe = bool(pick(args.health_probe, "health_probe", True))
+    health_ratio = float(pick(args.health_ratio, "health_ratio", 1.5))
+    health_cooldown = float(pick(args.health_cooldown, "health_cooldown_s", 45.0))
+    health_max_waits = int(pick(args.health_max_waits, "health_max_waits", 8))
+    bench_retries = int(pick(args.bench_retries, "bench_retries", 1))
+
     warmup_prompts = int(warmup_prompts or 0)
     if warmup_prompts < 0:
         raise ValueError("warmup_prompts must be non-negative")
@@ -196,6 +459,23 @@ def main():
     if save_detailed:
         common_args += ["--save-detailed"]
 
+    gate = None
+    if health_probe:
+        gate = HealthGate(
+            base_url,
+            model,
+            ratio=health_ratio,
+            cooldown_s=health_cooldown,
+            max_waits=health_max_waits,
+        )
+        print(
+            f"[health] gate enabled: ratio={health_ratio}, "
+            f"cooldown={health_cooldown}s, max_waits={health_max_waits}, "
+            f"bench_retries={bench_retries}"
+        )
+
+    failures = []
+    contaminated_cells = []
     for entry in datasets:
         # Dataset entries are [name, path] or, for imbalanced-random, an
         # optional 3rd field [name, path, imbalance] where imbalance is a
@@ -212,7 +492,7 @@ def main():
             for input_len, output_len in io_pairs:
                 for concurrency, num_prompts in cp_pairs:
                     for arrival_rate in arrival_rates:
-                        run_benchmark(
+                        ok, contaminated = run_benchmark(
                             common_args, result_dir,
                             dataset, dataset_path,
                             input_len, output_len,
@@ -221,7 +501,30 @@ def main():
                             warmup_prompts,
                             request_duration,
                             imbalance,
+                            gate,
+                            bench_retries,
                         )
+                        cell = (
+                            f"{dataset} ar={arrival_rate} io=({input_len},{output_len}) "
+                            f"mc={concurrency} np={num_prompts}"
+                            + (f" imb={imbalance}" if imbalance is not None else "")
+                        )
+                        if not ok:
+                            failures.append(cell)
+                        elif contaminated:
+                            contaminated_cells.append(cell)
+    if contaminated_cells:
+        print(f"\n[run_sweep] WARNING: {len(contaminated_cells)} benchmark(s) remain "
+              f"CONTAMINATED by node slowdown episodes after retries (flagged "
+              f"health_contaminated in their JSONs):")
+        for x in contaminated_cells:
+            print(f"  - {x}")
+    if failures:
+        print(f"\n[run_sweep] ERROR: {len(failures)} benchmark(s) FAILED (server likely "
+              f"died mid-run); results are INCOMPLETE:")
+        for x in failures:
+            print(f"  - {x}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

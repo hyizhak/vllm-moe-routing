@@ -52,13 +52,17 @@ def load_rows(log_prefix: str):
 MOE_PHASES = ("dispatch", "compute", "combine")
 
 
-def collect_step_classes(rows, decode_token_threshold: int):
+def collect_step_classes(rows, decode_token_threshold: int, skip_first_steps: int = 0):
     """Group rows into matched steps and split decode/prefill/all.
 
-    Returns {"decode"|"prefill"|"all": [step entries]} where each entry is
-    {"total": ms, "num_tokens": n, "phases": {phase: ms}}. Only steps with
-    a matched model_forward row are included (they form the step-time
-    denominator). Shared by the CLI report and plot_time_breakdown.py."""
+    Returns {"decode"|"prefill"|"all": [step entries], "skipped": [...]} where
+    each entry is {"total": ms, "num_tokens": n, "phases": {phase: ms}}. Only
+    steps with a matched model_forward row are included (they form the
+    step-time denominator). The first skip_first_steps matched steps (by seq)
+    land in "skipped" instead: the very first DeepEP dispatch carries one-time
+    NVSHMEM/IBGDA bootstrap costs of tens of SECONDS (rank0 of job 35184063:
+    66s in a single layer-1 dispatch), which dwarfs every real step and
+    corrupts the means. Shared by the CLI report and plot_time_breakdown.py."""
     steps = {}  # seq -> entry
     for row in rows:
         seq = row["seq"]
@@ -74,23 +78,26 @@ def collect_step_classes(rows, decode_token_threshold: int):
     matched = {
         seq: e for seq, e in steps.items() if e["total"] is not None
     }
+    ordered = [matched[seq] for seq in sorted(matched)]
+    skipped = ordered[:skip_first_steps]
+    kept = ordered[skip_first_steps:]
     return {
         "decode": [
-            e
-            for e in matched.values()
-            if e["num_tokens"] <= decode_token_threshold
+            e for e in kept if e["num_tokens"] <= decode_token_threshold
         ],
         "prefill": [
-            e
-            for e in matched.values()
-            if e["num_tokens"] > decode_token_threshold
+            e for e in kept if e["num_tokens"] > decode_token_threshold
         ],
-        "all": list(matched.values()),
+        "all": kept,
+        "skipped": skipped,
     }
 
 
-def summarize_rank(tag: str, rows, decode_token_threshold: int):
-    classes = collect_step_classes(rows, decode_token_threshold)
+def summarize_rank(tag: str, rows, decode_token_threshold: int,
+                   skip_first_steps: int = 0):
+    classes = collect_step_classes(
+        rows, decode_token_threshold, skip_first_steps
+    )
     matched = classes["all"]
 
     print(f"\n===== {tag} =====")
@@ -98,6 +105,12 @@ def summarize_rank(tag: str, rows, decode_token_threshold: int):
         f"steps with model_forward: {len(matched)} "
         f"(decode {len(classes['decode'])}, prefill {len(classes['prefill'])})"
     )
+    for entry in classes["skipped"]:
+        print(
+            f"  skipped warmup step : {entry['total']:9.3f} ms "
+            f"({entry['num_tokens']} tokens, "
+            f"dispatch {entry['phases']['dispatch']:.1f} ms)"
+        )
 
     result = {}
     for name in ("decode", "prefill", "all"):
@@ -171,13 +184,24 @@ def main():
         action="store_true",
         help="Also print per-layer dispatch+combine totals.",
     )
+    parser.add_argument(
+        "--skip-first-steps",
+        type=int,
+        default=2,
+        help="Drop this many initial steps per rank before aggregating; the "
+        "first DeepEP dispatch pays one-time NVSHMEM/IBGDA bootstrap costs "
+        "(tens of seconds) that corrupt the means. Skipped steps are printed. "
+        "Set 0 for the old behavior.",
+    )
     args = parser.parse_args()
 
     per_rank = load_rows(args.log_prefix)
 
     shares = []
     for tag, rows in per_rank.items():
-        result = summarize_rank(tag, rows, args.decode_token_threshold)
+        result = summarize_rank(
+            tag, rows, args.decode_token_threshold, args.skip_first_steps
+        )
         if "all" in result:
             shares.append(result)
 

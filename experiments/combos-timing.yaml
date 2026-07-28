@@ -1,0 +1,23 @@
+# Short workload for the MoE time-breakdown (dispatch/compute/combine) pre-phase.
+# Runs in eager mode (cudagraph=none) so the per-phase brackets execute, which is
+# slow -- hence a single moderate arrival rate and a short measured window, just
+# long enough to collect many prefill+decode steps. model/tokenizer/datasets and
+# base_url are overwritten by run_m_sweep.py from the CLI (--model/--dataset).
+model: "deepseek-ai/deepseek-moe-16b-chat"
+base_url: "http://localhost:8000"
+tokenizer: "deepseek-ai/deepseek-moe-16b-chat"
+
+datasets:
+  - ["hf", "openai/gsm8k"]
+
+input_output:
+  - [256, 256]
+
+concurrency_prompts:
+  - [256, 256]
+
+arrival_rate:
+  - 64
+
+warmup_prompts: 64
+request_duration: 30

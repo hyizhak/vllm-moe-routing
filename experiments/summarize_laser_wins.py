@@ -326,6 +326,15 @@ def summarize_serving(
                 "baseline_variant": baseline_variant,
                 "baseline_repeats": len(base_rows),
                 "laser_repeats": len(laser_rows),
+                # Benches flagged by run_sweep's health gate (intermittent
+                # node slowdown episodes); a nonzero count means this cell's
+                # numbers compare a degraded server against a healthy one.
+                "baseline_contaminated": sum(
+                    1 for r in base_rows if r.get("health_contaminated")
+                ),
+                "laser_contaminated": sum(
+                    1 for r in laser_rows if r.get("health_contaminated")
+                ),
             }
 
             for metric in HIGHER_IS_BETTER:
@@ -387,11 +396,14 @@ def best_rows(rows: list[dict[str, Any]], metric: str, limit: int) -> list[dict[
 
 
 def row_label(row: dict[str, Any]) -> str:
-    return (
+    label = (
         f"{row['variant']} @ ar={row['arrival_rate']} "
         f"({row['dataset']}, {row['stat']}, n={row['baseline_repeats']}/"
         f"{row['laser_repeats']})"
     )
+    if row.get("baseline_contaminated") or row.get("laser_contaminated"):
+        label += " [CONTAMINATED]"
+    return label
 
 
 def summarize_remote_logs(

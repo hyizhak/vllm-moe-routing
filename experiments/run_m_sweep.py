@@ -344,6 +344,14 @@ def make_run_sweep_config(
         cfg["warmup_prompts"] = args.warmup_prompts
     if args.request_duration is not None:
         cfg["request_duration"] = args.request_duration
+    # Health gating (see run_sweep.HealthGate): written into the generated
+    # config so the run_sweep subprocess inherits it without CLI plumbing.
+    cfg["health_probe"] = bool(args.health_probe)
+    cfg["health_ratio"] = args.health_ratio
+    cfg["health_cooldown_s"] = args.health_cooldown
+    cfg["health_max_waits"] = args.health_max_waits
+    cfg["bench_retries"] = args.bench_retries
+
     if args.dataset == "imbalanced-random":
         benchmark_extra_args = [
             "--imbalance-skew-phase",
@@ -363,19 +371,41 @@ def make_run_sweep_config(
     return cfg
 
 
-def build_server_cmd(
+def _dp_worker_prefixes(args: argparse.Namespace) -> list[str]:
+    """Launch-command prefixes, one per ADDITIONAL (headless worker) node.
+
+    Empty for a single-node run. Each entry is a shell-quoted string (e.g. an
+    ``srun`` invocation pinned to that node) that gets prepended to a headless
+    ``vllm serve``.
+    """
+    return list(getattr(args, "dp_worker_launch_prefix", None) or [])
+
+
+def multinode_dp_active(args: argparse.Namespace) -> bool:
+    """True when at least one headless worker node is configured, i.e. this is
+    a multi-node ``mp``-backend data-parallel launch."""
+    return len(_dp_worker_prefixes(args)) > 0
+
+
+def _serve_common_args(
     args: argparse.Namespace,
     model_path: str,
     served_model_name: str,
     laser_config: dict[str, Any] | None,
-    tuner_config: dict[str, Any] | None = None,
+    tuner_config: dict[str, Any] | None,
 ) -> list[str]:
+    """``vllm serve`` args shared by the head and every headless worker.
+
+    Covers the model, routing/additional config, DP world size, TP, the EP /
+    all2all backend, and model-specific tweaks. Node-role-specific flags
+    (``--port``/``--host`` for the head vs ``--headless`` /
+    ``--data-parallel-start-rank`` for a worker) are appended by the callers so
+    that every rank agrees on the model and routing configuration.
+    """
     cmd = [
         "vllm",
         "serve",
         model_path,
-        "--port",
-        str(args.port),
         "--data-parallel-size",
         str(args.data_parallel_size),
     ]
@@ -384,9 +414,6 @@ def build_server_cmd(
         if tuner_config is not None:
             additional["laser_tuner"] = tuner_config
         cmd += ["--additional-config", json.dumps(additional)]
-
-    if args.host:
-        cmd += ["--host", args.host]
     if args.tensor_parallel_size != 1:
         cmd += ["--tensor-parallel-size", str(args.tensor_parallel_size)]
     if args.disable_prefix_caching:
@@ -403,10 +430,75 @@ def build_server_cmd(
         cmd.append("--trust-remote-code")
     if args.model == "llama4" or "Llama-4" in model_path:
         cmd += ["--limit-mm-per-prompt", json.dumps({"image": 0})]
+    return cmd
+
+
+def _dp_rendezvous_args(args: argparse.Namespace) -> list[str]:
+    """``--data-parallel-address`` / ``--data-parallel-rpc-port`` shared by all
+    nodes in a multi-node DP launch."""
+    return [
+        "--data-parallel-address",
+        str(args.data_parallel_address),
+        "--data-parallel-rpc-port",
+        str(args.data_parallel_rpc_port),
+    ]
+
+
+def build_server_cmd(
+    args: argparse.Namespace,
+    model_path: str,
+    served_model_name: str,
+    laser_config: dict[str, Any] | None,
+    tuner_config: dict[str, Any] | None = None,
+) -> list[str]:
+    """Head-node ``vllm serve`` command (the process that hosts the API server).
+
+    Single-node behaviour is unchanged. In a multi-node launch this node also
+    hosts ``--data-parallel-size-local`` ranks locally and rendezvouses with
+    the headless worker node(s) over ``--data-parallel-address``/rpc-port.
+    """
+    cmd = _serve_common_args(
+        args, model_path, served_model_name, laser_config, tuner_config
+    )
+    cmd += ["--port", str(args.port)]
+    if args.host:
+        cmd += ["--host", args.host]
+    if multinode_dp_active(args):
+        cmd += ["--data-parallel-size-local", str(args.data_parallel_size_local)]
+        cmd += _dp_rendezvous_args(args)
     if args.serve_extra_args:
         cmd += args.serve_extra_args
-
     return cmd
+
+
+def build_worker_cmd(
+    args: argparse.Namespace,
+    worker_index: int,
+    model_path: str,
+    served_model_name: str,
+    laser_config: dict[str, Any] | None,
+    tuner_config: dict[str, Any] | None = None,
+) -> list[str]:
+    """Headless ``vllm serve`` command for one additional node.
+
+    Prepended by that node's launcher prefix (e.g. an ``srun`` pinned to the
+    node). It carries the same model / routing / EP config as the head and
+    differs only in ``--headless`` and its data-parallel rank offset: worker
+    ``worker_index`` (0-indexed) starts at rank
+    ``(worker_index + 1) * data_parallel_size_local``.
+    """
+    prefix = shlex.split(_dp_worker_prefixes(args)[worker_index])
+    cmd = _serve_common_args(
+        args, model_path, served_model_name, laser_config, tuner_config
+    )
+    start_rank = (worker_index + 1) * args.data_parallel_size_local
+    cmd.append("--headless")
+    cmd += ["--data-parallel-size-local", str(args.data_parallel_size_local)]
+    cmd += ["--data-parallel-start-rank", str(start_rank)]
+    cmd += _dp_rendezvous_args(args)
+    if args.serve_extra_args:
+        cmd += args.serve_extra_args
+    return prefix + cmd
 
 
 def wait_for_server(
@@ -414,10 +506,12 @@ def wait_for_server(
     proc: subprocess.Popen,
     timeout_s: int,
     log_path: Path,
+    workers: list[tuple[subprocess.Popen, Any]] | None = None,
 ) -> None:
     deadline = time.monotonic() + timeout_s
     health_url = f"{base_url.rstrip('/')}/health"
     models_url = f"{base_url.rstrip('/')}/v1/models"
+    workers = workers or []
 
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -425,6 +519,13 @@ def wait_for_server(
                 f"vLLM server exited early with code {proc.returncode}. "
                 f"See {log_path}"
             )
+        for worker_index, (worker_proc, worker_log_f) in enumerate(workers):
+            if worker_proc.poll() is not None:
+                worker_log = getattr(worker_log_f, "name", "<worker log>")
+                raise RuntimeError(
+                    f"vLLM DP worker {worker_index} exited early with code "
+                    f"{worker_proc.returncode}. See {worker_log}"
+                )
 
         for url in (health_url, models_url):
             try:
@@ -449,7 +550,7 @@ def start_server(
     laser_config: dict[str, Any] | None,
     log_path: Path,
     tuner_config: dict[str, Any] | None = None,
-) -> tuple[subprocess.Popen, Any]:
+) -> tuple[subprocess.Popen, Any, list[tuple[subprocess.Popen, Any]]]:
     cmd = build_server_cmd(
         args, model_path, served_model_name, laser_config, tuner_config
     )
@@ -460,9 +561,11 @@ def start_server(
     if args.moe_timing_file:
         env = dict(os.environ)
         env["VLLM_MOE_PHASE_TIMING"] = "1"
-        # One stem per server launch (derived from its log name), or a
-        # multi-setting sweep would overwrite the previous run's jsonl.
-        timing_stem = f"{args.moe_timing_file}.{log_path.stem}"
+        # One stem per server launch: use the (unique) result-dir name, not the
+        # log filename -- every setting's log is named "server.log", so keying
+        # on log_path.stem would collide and a multi-setting run (e.g. vanilla +
+        # post-balance) would overwrite the previous setting's jsonl.
+        timing_stem = f"{args.moe_timing_file}.{log_path.parent.name}"
         env["VLLM_MOE_PHASE_TIMING_FILE"] = timing_stem
         print(f"MoE phase timing enabled: {timing_stem}.rank*.jsonl")
     proc = subprocess.Popen(
@@ -474,18 +577,70 @@ def start_server(
         start_new_session=True,
         env=env,
     )
-    return proc, log_f
+    # Multi-node DP: co-launch a headless `vllm serve` on each additional node
+    # (via its launch prefix, e.g. an srun step). These must be (re)started in
+    # lockstep with the head because they rendezvous with this head's DP
+    # coordinator; a per-M restart of the head requires a matching worker.
+    workers: list[tuple[subprocess.Popen, Any]] = []
+    for worker_index in range(len(_dp_worker_prefixes(args))):
+        worker_cmd = build_worker_cmd(
+            args,
+            worker_index,
+            model_path,
+            served_model_name,
+            laser_config,
+            tuner_config,
+        )
+        worker_log_path = log_path.with_suffix(
+            f".worker{worker_index}{log_path.suffix}"
+        )
+        worker_log_f = worker_log_path.open("w", encoding="utf-8")
+        print(f"Starting DP worker {worker_index}: {shlex.join(worker_cmd)}")
+        print(f"DP worker {worker_index} log: {worker_log_path}")
+        worker_proc = subprocess.Popen(
+            worker_cmd,
+            cwd=REPO_ROOT,
+            stdout=worker_log_f,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+            env=env,
+        )
+        workers.append((worker_proc, worker_log_f))
+    return proc, log_f, workers
 
 
-def stop_server(proc: subprocess.Popen, log_f: Any, timeout_s: int = 60) -> None:
-    if proc.poll() is None:
-        os.killpg(proc.pid, signal.SIGTERM)
+def stop_server(
+    proc: subprocess.Popen,
+    log_f: Any,
+    workers: list[tuple[subprocess.Popen, Any]] | None = None,
+    timeout_s: int = 60,
+) -> None:
+    # Signal the head first: when its DP coordinator goes away the headless
+    # workers exit on their own, so this cleans up even if an srun step's own
+    # teardown is slow. We still SIGTERM each worker launcher to be tidy.
+    handles = [(proc, log_f)] + list(workers or [])
+    for p, _ in handles:
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    for p, _ in handles:
+        if p.poll() is None:
+            try:
+                p.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                p.wait()
+    for _, f in handles:
         try:
-            proc.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-    log_f.close()
+            f.close()
+        except Exception:
+            pass
 
 
 def run_sweep(config_path: Path, result_dir: Path) -> None:
@@ -630,6 +785,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--t-fix", type=float, default=0.3)
     parser.add_argument("--locality-bias", type=float, default=5.0)
     parser.add_argument(
+        "--comm-hierarchical",
+        action="store_true",
+        help=(
+            "Use a node-aware 3-tier comm cost "
+            "(local<intra-node<inter-node) instead of the default binary "
+            "local/remote cost, so routing avoids the cross-node RDMA hop. "
+            "Applies to comm-only and post-balance (not post-balance-only)."
+        ),
+    )
+    parser.add_argument(
         "--laser-chunk-size",
         type=int,
         default=None,
@@ -709,6 +874,44 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-parallel-size", type=int, default=1)
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
     parser.add_argument(
+        "--data-parallel-size-local",
+        type=int,
+        default=None,
+        help=(
+            "Data-parallel ranks to run on the head (API-server) node in a "
+            "multi-node mp DP launch. Requires --dp-worker-launch-prefix; "
+            "leave unset for single-node runs."
+        ),
+    )
+    parser.add_argument(
+        "--data-parallel-address",
+        default=None,
+        help=(
+            "Head-node IP used as the multi-node DP rendezvous address "
+            "(--data-parallel-address on every node)."
+        ),
+    )
+    parser.add_argument(
+        "--data-parallel-rpc-port",
+        type=int,
+        default=None,
+        help="RPC port for the multi-node DP rendezvous (reachable by all nodes).",
+    )
+    parser.add_argument(
+        "--dp-worker-launch-prefix",
+        action="append",
+        default=None,
+        metavar="PREFIX",
+        help=(
+            "One per ADDITIONAL (headless) node: a shell-quoted command prefix "
+            "(e.g. an `srun` invocation pinned to that node) prepended to a "
+            "headless `vllm serve` for that node's DP ranks. Repeat for >2 "
+            "nodes. Presence enables multi-node mp data parallel; worker N "
+            "(0-indexed) gets data-parallel-start-rank "
+            "(N+1)*data_parallel_size_local."
+        ),
+    )
+    parser.add_argument(
         "--all2all-backend",
         choices=ALL2ALL_BACKEND_CHOICES,
         default="deepep_high_throughput",
@@ -754,6 +957,40 @@ def parse_args() -> argparse.Namespace:
         "--tokenizer",
         default=None,
         help="Tokenizer used by run_sweep/benchmark_serving. Defaults to the served model path.",
+    )
+    parser.add_argument(
+        "--health-probe",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Have run_sweep probe single-request decode TPOT before/after "
+            "each benchmark to detect intermittent node slowdowns (delays "
+            "benches while degraded; flags + retries contaminated results)."
+        ),
+    )
+    parser.add_argument(
+        "--health-ratio",
+        type=float,
+        default=1.5,
+        help="Probe TPOT above ratio * best-seen counts as degraded.",
+    )
+    parser.add_argument(
+        "--health-cooldown",
+        type=float,
+        default=45.0,
+        help="Seconds between probes while the node is degraded.",
+    )
+    parser.add_argument(
+        "--health-max-waits",
+        type=int,
+        default=8,
+        help="Max cooldown waits before benchmarking anyway (still flagged).",
+    )
+    parser.add_argument(
+        "--bench-retries",
+        type=int,
+        default=1,
+        help="Re-run a contaminated benchmark up to N times.",
     )
     parser.add_argument("--startup-timeout", type=int, default=900)
     parser.add_argument(
@@ -873,6 +1110,13 @@ def main() -> None:
     args.m_values = parse_int_items(args.m_values)
     args.arrival_rates = parse_float_items(args.arrival_rates)
     apply_oracle_overrides(args)
+    # Ordinal 3-tier node-aware comm cost (local<intra-node<inter-node),
+    # or None to keep the default binary local/remote cost.
+    comm_cost_tiers = (
+        {"local": 0.0, "intra_node": 1.0, "inter_node": 2.0}
+        if args.comm_hierarchical
+        else None
+    )
     if args.cudagraph_mode and serve_extra_has_cudagraph_mode(args):
         raise ValueError(
             "Set CUDA graph mode with either --cudagraph-mode or "
@@ -910,6 +1154,38 @@ def main() -> None:
             "without --enable-expert-parallel.",
             flush=True,
         )
+    if args.dp_worker_launch_prefix:
+        missing = [
+            name
+            for name, value in (
+                ("--data-parallel-size-local", args.data_parallel_size_local),
+                ("--data-parallel-address", args.data_parallel_address),
+                ("--data-parallel-rpc-port", args.data_parallel_rpc_port),
+            )
+            if value is None
+        ]
+        if missing:
+            raise ValueError(
+                "Multi-node DP (--dp-worker-launch-prefix) also requires "
+                + ", ".join(missing)
+            )
+        n_nodes = 1 + len(args.dp_worker_launch_prefix)
+        expected = args.data_parallel_size_local * n_nodes
+        if expected != args.data_parallel_size:
+            raise ValueError(
+                f"--data-parallel-size ({args.data_parallel_size}) must equal "
+                f"data-parallel-size-local ({args.data_parallel_size_local}) x "
+                f"nodes ({n_nodes}) = {expected} for a homogeneous multi-node "
+                "DP launch."
+            )
+        if not args.enable_expert_parallel:
+            print(
+                "[warning] multi-node DP without --enable-expert-parallel "
+                "replicates the full model on every node with no expert "
+                "sharding across nodes.",
+                flush=True,
+            )
+
     if args.base_url is None:
         args.base_url = f"http://localhost:{args.port}"
 
@@ -962,6 +1238,20 @@ def main() -> None:
                         )
                     )
                 )
+                for worker_index in range(len(_dp_worker_prefixes(args))):
+                    print(
+                        f"worker_cmd[{worker_index}]: "
+                        + shlex.join(
+                            build_worker_cmd(
+                                args,
+                                worker_index,
+                                model_path,
+                                served_model_name,
+                                laser_config,
+                                tuner_config,
+                            )
+                        )
+                    )
                 print(yaml.safe_dump(cfg, sort_keys=False).strip())
                 if laser_config is None:
                     print("additional_config: <none>")
@@ -976,7 +1266,7 @@ def main() -> None:
                 return
 
             for launch_attempt in range(args.server_launch_retries + 1):
-                proc, log_f = start_server(
+                proc, log_f, workers = start_server(
                     args,
                     model_path,
                     served_model_name,
@@ -986,11 +1276,15 @@ def main() -> None:
                 )
                 try:
                     wait_for_server(
-                        args.base_url, proc, args.startup_timeout, server_log
+                        args.base_url,
+                        proc,
+                        args.startup_timeout,
+                        server_log,
+                        workers,
                     )
                     break
                 except (RuntimeError, TimeoutError) as exc:
-                    stop_server(proc, log_f)
+                    stop_server(proc, log_f, workers)
                     if (
                         isinstance(exc, TimeoutError)
                         or launch_attempt >= args.server_launch_retries
@@ -1019,7 +1313,7 @@ def main() -> None:
                     )
                     run_sweep(cfg_path, repeat_result_dir)
             finally:
-                stop_server(proc, log_f)
+                stop_server(proc, log_f, workers)
                 time.sleep(args.sleep_after_stop)
 
         if args.include_vanilla:
@@ -1048,6 +1342,7 @@ def main() -> None:
                 mode=base_assignment_mode(args.mode),
                 locality_bias=args.locality_bias,
                 chunk_size=args.laser_chunk_size,
+                comm_cost_tiers=comm_cost_tiers,
             )
             run_setting(
                 setting_label="topk",
@@ -1079,6 +1374,7 @@ def main() -> None:
                     if args.mode in ("post-balance", "post-balance-only")
                     else None
                 ),
+                comm_cost_tiers=comm_cost_tiers,
             )
             run_setting(
                 setting_label=f"m={m_choices}",

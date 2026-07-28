@@ -320,6 +320,7 @@ def build_server_laser_config(
     post_balance: bool = False,
     post_balance_only: bool = False,
     post_balance_capacity_factor: float | None = None,
+    comm_cost_tiers: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     laser_config: dict[str, Any] = {
         stage: {"epsilon_high": epsilon_high, "t_fix": t_fix}
@@ -348,6 +349,18 @@ def build_server_laser_config(
     if mode in {"comm", "comm-only"}:
         laser_config["enable_locality"] = True
         laser_config["locality_bias"] = locality_bias
+        # Hierarchical (node-aware) comm cost: replaces the default binary
+        # local(0)/remote(1) cost with a 3-tier local<intra-node<inter-node
+        # cost so routing avoids the expensive cross-node RDMA hop, not just
+        # any remote hop. Applies to comm-only AND post-balance (both use the
+        # comm term); post-balance-only returns earlier and rejects tiers.
+        # comm_cost_tiers is a dict-valued LaserConfig FIELD, so it must live
+        # inside each per-stage config: the server's laser_configs parser
+        # treats any dict at the top level of laser_configs as a *named phase
+        # config* (LaserConfig(**value)) and would crash on the tier keys.
+        if comm_cost_tiers is not None:
+            for stage in LASER_STAGE_KEYS:
+                laser_config[stage]["comm_cost_tiers"] = comm_cost_tiers
     if mode == "comm-only":
         laser_config["comm_cost_only"] = True
     if mode == "ema-load":
