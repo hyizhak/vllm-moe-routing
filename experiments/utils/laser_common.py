@@ -106,11 +106,11 @@ MODEL_ROUTING_CONFIGS = {
             "final": {"epsilon_high": 1, "t_fix": 0.3},
         },
         "laser_common_params": {
-            "max_candidates": 12,
+            "max_candidates": 32,
             "noise_multiplier": 0.0,
             "chunk_size": 32,
         },
-        "candidate_m_values": [7, 8, 9],
+        "candidate_m_values": [22, 26, 30],
         "num_layers": 28,
         "warmup_steps": 5,
         "I_max": 12,
@@ -123,11 +123,11 @@ MODEL_ROUTING_CONFIGS = {
             "final": {"epsilon_high": 1, "t_fix": 0.3},
         },
         "laser_common_params": {
-            "max_candidates": 16,
+            "max_candidates": 32,
             "noise_multiplier": 0.0,
             "chunk_size": 32,
         },
-        "candidate_m_values": [9, 10, 11, 12, 13, 14],
+        "candidate_m_values": [22, 26, 30],
         "num_layers": 48,
         "warmup_steps": 5,
         "I_max": 12.2,
@@ -165,11 +165,11 @@ MODEL_NUM_LAYERS = {
     name: cfg["num_layers"] for name, cfg in MODEL_ROUTING_CONFIGS.items()
 }
 
-# Preserve the older throughput/analyze layouts used by the plotting scripts.
+# Default throughput/analyze layouts used by the plotting scripts.
 THROUGHPUT_MODEL_LASER_CM = {
     "mixtral": {"c": 6, "m_list": [3, 4, 5]},
-    "deepseek": {"c": 12, "m_list": [7, 8, 9]},
-    "qwen": {"c": 16, "m_list": [9, 10, 11, 12, 13, 14]},
+    "deepseek": {"c": 32, "m_list": [22, 26, 30]},
+    "qwen": {"c": 32, "m_list": [22, 26, 30]},
     "llama4": {"c": 8, "m_list": [2, 3, 4]},
 }
 
@@ -182,16 +182,15 @@ ANALYZE_MODEL_VARIANTS = {
     ],
     "deepseek": [
         "",
-        "laser-12-7",
-        "laser-12-8",
-        "laser-12-9",
+        "laser-32-22",
+        "laser-32-26",
+        "laser-32-30",
     ],
     "qwen": [
         "",
-        "laser-16-9",
-        "laser-16-10",
-        "laser-16-11",
-        "laser-16-12",
+        "laser-32-22",
+        "laser-32-26",
+        "laser-32-30",
     ],
     "llama4": [
         "",
