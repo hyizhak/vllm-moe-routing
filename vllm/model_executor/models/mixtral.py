@@ -148,6 +148,7 @@ class MixtralMoE(nn.Module):
                 intermediate_size=intermediate_size,
                 params_dtype=params_dtype,
                 quant_config=quant_config,
+                reduce_results=True,
                 renormalize=True,
                 tp_size=tp_size,
                 dp_size=dp_size,

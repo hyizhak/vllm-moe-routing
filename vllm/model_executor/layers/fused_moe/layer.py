@@ -3855,6 +3855,14 @@ class LaserRoutingMixin:
             # huge scale (bias * 1e6 / load) quantizes scores to ~0.06
             # steps inside the key, defeating score tie-breaking.
             locality_penalty_scale = LASER_COMM_TIER_SEPARATION
+        elif self._laser_dynamic_load_scale == 0.0:
+            # Binary local/remote comm cost with no load term in the key:
+            # lexicographic separation at full fp32 score resolution, same
+            # as the tiers branch. The load-unit numerator below reaches
+            # ~5e6 at decode batch sizes, which quantizes fp32 scores to
+            # ~0.5 steps inside the key and defeats within-tier
+            # tie-breaking entirely.
+            locality_penalty_scale = LASER_COMM_TIER_SEPARATION
         else:
             locality_penalty_scale = (
                 self._laser_penalty_numerator

@@ -151,7 +151,13 @@ __device__ __forceinline__ float laser_generated_subsample_noise(
     int row,
     int candidate_pos) {
     uint64_t x = seed;
-    x ^= (static_cast<uint64_t>(row) + 0x9e3779b97f4a7c15ULL);
+    // The row term must be diffused multiplicatively before mixing: the
+    // device-counter seed is itself row-affine (seed = counter + row_slot
+    // + golden), so a plain additive-shift XOR cancels against it (row 0 of
+    // a fresh counter hashed to x == 0 for EVERY row, making the m-subset
+    // eviction pattern identical across a whole launch instead of iid).
+    x ^= (static_cast<uint64_t>(row) + 0x9e3779b97f4a7c15ULL)
+         * 0xff51afd7ed558ccdULL;
     x ^= (static_cast<uint64_t>(candidate_pos) + 0xbf58476d1ce4e5b9ULL)
          * 0x94d049bb133111ebULL;
     const uint32_t bits = laser_mix32(x) >> 8;

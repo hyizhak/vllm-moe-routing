@@ -1116,9 +1116,15 @@ COMM_COST_TIER_NAMES = ("local", "intra_node", "inter_node")
 
 # Fixed sort-key separation between comm-cost tiers/buckets. With gating scores
 # in [0, 1] (softmax/sigmoid) and tier gaps of 0 or >= 1 (enforced below),
-# score - LASER_COMM_TIER_SEPARATION * tier orders candidates lexicographically:
-# lower tier always wins; the gating score only decides within a tier.
-LASER_COMM_TIER_SEPARATION = 1e6
+# score - LASER_COMM_TIER_SEPARATION * tier orders candidates exactly
+# lexicographically: lower tier always wins; the gating score decides only
+# within a tier, at full fp32 resolution. The separation must stay SMALL:
+# fp32 keys near 1e6 have 0.0625 ulp, which quantizes within-tier score
+# ordering into 1/16 buckets (ties then fall to the lowest expert index) and
+# makes the fanout charge/restore roundtrip (key -= s; key += s) destroy the
+# score outright ((0.3 - 1e6) + 1e6 == 0.3125). Near 8.0 the same roundtrip
+# error is ~1e-7.
+LASER_COMM_TIER_SEPARATION = 8.0
 
 
 def normalize_comm_cost_tiers(
