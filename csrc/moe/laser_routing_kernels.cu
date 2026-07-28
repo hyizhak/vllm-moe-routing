@@ -57,9 +57,26 @@ constexpr float kNegInf = -1.0e20f;
 constexpr int kMaxTopKSupported = 16;
 constexpr int kMaxCandidatesSupported = 16;
 constexpr int kMaxMChoicesSupported = 16;
+// The existing warp kernel stays specialized at C/M<=16 so its compile-time
+// arrays do not grow. A separate serving-hot
+// COMM_ONLY+epsilon=1 specialization covers 16<C<=32 and M<=32.
+constexpr int kMaxWideWarpCandidatesSupported = 32;
+constexpr int kMaxWideWarpMChoicesSupported = 32;
+// Keep the register-backed assignment kernel's proven C/M limits above
+// unchanged. Post-balancing has its own width-specialized derive kernel and
+// can reconstruct a wider legal-move pool without bloating that hot path.
+constexpr int kMaxPostBalanceCandidatesSupported = 64;
+constexpr int kMaxPostBalanceMChoicesSupported = 64;
 constexpr int kLaserScoringSoftmax = 0;
 constexpr int kLaserScoringSigmoid = 1;
-static_assert(kMaxMChoicesSupported <= kMaxCandidatesSupported, "m_choices must be <= max_candidates");
+static_assert(kMaxMChoicesSupported <= kMaxCandidatesSupported,
+              "m_choices must be <= max_candidates");
+static_assert(kMaxWideWarpMChoicesSupported <=
+                  kMaxWideWarpCandidatesSupported,
+              "wide-warp m_choices must be <= max_candidates");
+static_assert(kMaxPostBalanceMChoicesSupported <=
+                  kMaxPostBalanceCandidatesSupported,
+              "post-balance m_choices must be <= max_candidates");
 
 // Hierarchical comm-cost tiers for token-locality mode. rank_node_ids maps
 // a (DP-collapsed) rank id to its node id; nullptr preserves the legacy
@@ -300,10 +317,27 @@ __device__ __forceinline__ void load_row_chunk(const InputType* thread_read_ptr,
     }
 }
 
-// Warp-level optimized LASER routing kernel.
-template <bool COMM_ONLY, bool EPSILON_HIGH_IS_ONE, int VPT, int NUM_EXPERTS, int WARPS_PER_CTA, int BYTES_PER_LDG, int WARP_SIZE_PARAM,
-          typename IndType, typename InputType = float>
-__launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
+// Warp-level optimized LASER routing kernel. WARP_MAX_* keep the established
+// C/M<=16 instantiations resource-identical while allowing a separately
+// dispatched C/M<=32 serving specialization. The latter is only instantiated
+// for the compile-time comm-only epsilon=1 fast branch, so the larger arrays do
+// not inflate the general routing path.
+template <
+    bool COMM_ONLY,
+    bool EPSILON_HIGH_IS_ONE,
+    int VPT,
+    int NUM_EXPERTS,
+    int WARPS_PER_CTA,
+    int BYTES_PER_LDG,
+    int WARP_SIZE_PARAM,
+    int WARP_MAX_CANDIDATES,
+    int WARP_MAX_M_CHOICES,
+    bool FAST_COMM_ONLY_EPS_ONE_ONLY,
+    typename IndType,
+    typename InputType = float>
+__launch_bounds__(
+    WARPS_PER_CTA * WARP_SIZE_PARAM,
+    WARP_MAX_CANDIDATES <= kMaxCandidatesSupported ? 12 : 6) __global__
     void laserRoutingSoftmax(
         const InputType* __restrict__ input,
         const InputType* __restrict__ select_noise,
@@ -341,6 +375,16 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
 
     static_assert(BYTES_PER_LDG == (BYTES_PER_LDG & -BYTES_PER_LDG), "BYTES_PER_LDG must be power of 2");
     static_assert(BYTES_PER_LDG <= 16, "BYTES_PER_LDG must be leq 16");
+    static_assert(WARP_MAX_CANDIDATES <= 32,
+                  "the warp candidate-selection mask supports at most 32");
+    static_assert(WARP_MAX_M_CHOICES <= WARP_MAX_CANDIDATES,
+                  "warp m_choices must be <= max_candidates");
+    static_assert(VPT <= 32,
+                  "the per-lane expert subset mask supports at most 32");
+    static_assert(
+        !FAST_COMM_ONLY_EPS_ONE_ONLY ||
+            (COMM_ONLY && EPSILON_HIGH_IS_ONE),
+        "fast-only specialization requires comm-only epsilon=1");
 
     static constexpr int ELTS_PER_LDG = BYTES_PER_LDG / sizeof(InputType);
     static constexpr int ELTS_PER_ROW = NUM_EXPERTS;
@@ -439,14 +483,19 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     }
 
     if constexpr (COMM_ONLY && EPSILON_HIGH_IS_ONE) {
-        if (!is_random_mode && top_k < NUM_EXPERTS) {
+        // The wide host dispatch guarantees non-random mode and top_k <
+        // NUM_EXPERTS. Making that guarantee a template property lets the
+        // compiler discard the large general-routing branch from C/M<=32
+        // instantiations before assigning registers.
+        if (FAST_COMM_ONLY_EPS_ONE_ONLY ||
+            (!is_random_mode && top_k < NUM_EXPERTS)) {
             float row_work[VPT];
 #pragma unroll
             for (int ii = 0; ii < VPT; ++ii) {
                 row_work[ii] = row_probs[ii];
             }
 
-            LocalIndexType candidate_idx[kMaxCandidatesSupported];
+            LocalIndexType candidate_idx[WARP_MAX_CANDIDATES];
             const int fast_start_col = first_elt_read_by_thread;
             static constexpr int FAST_COLS_PER_GROUP_LDG =
                 ELTS_PER_LDG * THREADS_PER_ROW;
@@ -494,6 +543,15 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                 if (keep_candidate) {
                     candidate_count += 1;
                 }
+                if constexpr (FAST_COMM_ONLY_EPS_ONE_ONLY) {
+                    if (c_idx >= top_k && !keep_candidate) {
+                        // Extraction is probability-descending. Once a
+                        // post-top-k candidate misses t_fix, every remaining
+                        // candidate misses too. The serving traces typically
+                        // hit this well before C=32.
+                        break;
+                    }
+                }
                 if (has_candidate) {
                     const int ldg_group_for_expert =
                         expert / FAST_COLS_PER_GROUP_LDG;
@@ -521,12 +579,15 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                 // bitmask instead of clearing cand_scores[best_pos] at a
                 // runtime index, so cand_scores stays register-resident.
                 uint32_t selected_mask = 0u;
-                float cand_scores[kMaxCandidatesSupported];
+                float cand_scores[WARP_MAX_CANDIDATES];
+                const int candidate_scan_count =
+                    FAST_COMM_ONLY_EPS_ONE_ONLY ? candidate_count
+                                                : max_candidates;
                 if (subsample_noise_is_generated) {
 #pragma unroll
-                    for (int c_idx = 0; c_idx < kMaxCandidatesSupported;
+                    for (int c_idx = 0; c_idx < WARP_MAX_CANDIDATES;
                          ++c_idx) {
-                        if (c_idx < max_candidates) {
+                        if (c_idx < candidate_scan_count) {
                             const int idx = candidate_idx[c_idx];
                             cand_scores[c_idx] =
                                 idx >= 0
@@ -546,9 +607,9 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                     const InputType* sub_row_ptr =
                         subsample_noise + safe_thread_row * sub_row_stride;
 #pragma unroll
-                    for (int c_idx = 0; c_idx < kMaxCandidatesSupported;
+                    for (int c_idx = 0; c_idx < WARP_MAX_CANDIDATES;
                          ++c_idx) {
-                        if (c_idx < max_candidates) {
+                        if (c_idx < candidate_scan_count) {
                             const int idx = candidate_idx[c_idx];
                             const int sub_idx =
                                 subsample_noise_is_compact ? c_idx : idx;
@@ -566,7 +627,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                     float best_val = kNegInf;
                     int best_pos = -1;
 #pragma unroll
-                    for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
+                    for (int c_idx = 0; c_idx < WARP_MAX_CANDIDATES; ++c_idx) {
                         const bool avail =
                             ((selected_mask >> c_idx) & 1u) == 0u;
                         float val = avail ? cand_scores[c_idx] : kNegInf;
@@ -922,8 +983,8 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         }
     }
 
-    LocalIndexType candidate_idx[kMaxCandidatesSupported];
-    LocalIndexType subset_idx[kMaxMChoicesSupported];
+    LocalIndexType candidate_idx[WARP_MAX_CANDIDATES];
+    LocalIndexType subset_idx[WARP_MAX_M_CHOICES];
 #pragma unroll 1
     for (int c_idx = 0; c_idx < max_candidates; ++c_idx) {
         float max_val = kNegInf;
@@ -966,7 +1027,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         use_all_candidates = m_choices >= max_candidates;
         int candidate_count = 0;
 #pragma unroll
-        for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
+        for (int c_idx = 0; c_idx < WARP_MAX_CANDIDATES; ++c_idx) {
             if (use_all_candidates) break;
             if (c_idx >= max_candidates) break;
             candidate_count += candidate_idx[c_idx] >= 0 ? 1 : 0;
@@ -977,7 +1038,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
     uint32_t subset_local_mask = 0u;
     if (use_all_candidates) {
 #pragma unroll
-        for (int s_idx = 0; s_idx < kMaxMChoicesSupported; ++s_idx) {
+        for (int s_idx = 0; s_idx < WARP_MAX_M_CHOICES; ++s_idx) {
             if (s_idx >= m_choices) break;
             const int idx = candidate_idx[s_idx];
             subset_idx[s_idx] = idx;
@@ -994,7 +1055,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
         }
     } else {
         // Subsample m_choices using subsample_noise on candidate set.
-        float cand_scores[kMaxCandidatesSupported];
+        float cand_scores[WARP_MAX_CANDIDATES];
         const int sub_row_stride =
             subsample_noise_is_compact ? max_candidates : ELTS_PER_ROW;
         const InputType* sub_row_ptr =
@@ -1002,7 +1063,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
                 ? nullptr
                 : subsample_noise + safe_thread_row * sub_row_stride;
 #pragma unroll
-        for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
+        for (int c_idx = 0; c_idx < WARP_MAX_CANDIDATES; ++c_idx) {
             if (c_idx < max_candidates) {
                 const int idx = candidate_idx[c_idx];
                 const int sub_idx =
@@ -1026,7 +1087,7 @@ __launch_bounds__(WARPS_PER_CTA * WARP_SIZE_PARAM, 12) __global__
             float best_val = kNegInf;
             int best_pos = -1;
 #pragma unroll
-            for (int c_idx = 0; c_idx < kMaxCandidatesSupported; ++c_idx) {
+            for (int c_idx = 0; c_idx < WARP_MAX_CANDIDATES; ++c_idx) {
                 if (c_idx >= max_candidates) break;
                 float val = cand_scores[c_idx];
                 if (val > best_val || (val == best_val && c_idx < best_pos)) {
@@ -1500,8 +1561,18 @@ struct TopkConstants {
 };
 } // namespace detail
 
-template <bool COMM_ONLY, bool EPSILON_HIGH_IS_ONE, int EXPERTS, int WARPS_PER_TB, int WARP_SIZE_PARAM, int MAX_BYTES_PER_LDG,
-          typename IndType, typename InputType>
+template <
+    bool COMM_ONLY,
+    bool EPSILON_HIGH_IS_ONE,
+    int EXPERTS,
+    int WARPS_PER_TB,
+    int WARP_SIZE_PARAM,
+    int MAX_BYTES_PER_LDG,
+    int WARP_MAX_CANDIDATES,
+    int WARP_MAX_M_CHOICES,
+    bool FAST_COMM_ONLY_EPS_ONE_ONLY,
+    typename IndType,
+    typename InputType>
 void laserRoutingLauncherHelper(
     const InputType* input,
     const InputType* select_noise,
@@ -1543,8 +1614,10 @@ void laserRoutingLauncherHelper(
     const int num_blocks = (num_warps + WARPS_PER_TB - 1) / WARPS_PER_TB;
 
     dim3 block_dim(WARP_SIZE_PARAM, WARPS_PER_TB);
-    laserRoutingSoftmax<COMM_ONLY, EPSILON_HIGH_IS_ONE, VPT, EXPERTS, WARPS_PER_TB,
-                        BYTES_PER_LDG, WARP_SIZE_PARAM, IndType, InputType>
+    laserRoutingSoftmax<
+        COMM_ONLY, EPSILON_HIGH_IS_ONE, VPT, EXPERTS, WARPS_PER_TB,
+        BYTES_PER_LDG, WARP_SIZE_PARAM, WARP_MAX_CANDIDATES,
+        WARP_MAX_M_CHOICES, FAST_COMM_ONLY_EPS_ONE_ONLY, IndType, InputType>
         <<<num_blocks, block_dim, 0, stream>>>(
             input, select_noise, subsample_noise, loads, locality_costs,
             expert_locality_ranks, token_owner_ranks,
@@ -1558,47 +1631,68 @@ void laserRoutingLauncherHelper(
 }
 
 #ifndef USE_ROCM
-#define LAUNCH_LASER(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)                          \
-    static_assert(WARP_SIZE == 32,                                                  \
-                  "Unsupported warp size. Only 32 is supported for CUDA");          \
-    laserRoutingLauncherHelper<COMM_ONLY, EPSILON_HIGH_IS_ONE, NUM_EXPERTS, WARPS_PER_TB, WARP_SIZE, MAX_BYTES>( \
-        input, select_noise, subsample_noise, loads, locality_costs,               \
-        expert_locality_ranks, token_owner_ranks, output,                          \
-        indices, counts, num_rows, top_k, max_candidates, m_choices, epsilon_high,  \
-        t_fix, load_scale_factor, locality_penalty_scale, is_random_mode,           \
-        use_token_locality, minimize_fanout, fanout_source_rank, token_tiers,       \
-        t_fix_use_topk_ref,                                                         \
-        subsample_noise_is_compact,                                                 \
-        subsample_noise_is_generated, subsample_noise_is_device_counter,            \
+#define LAUNCH_LASER_CONFIG(                                             \
+    NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES, MAX_C, MAX_M, FAST_ONLY)       \
+    static_assert(WARP_SIZE == 32,                                       \
+                  "Unsupported warp size. Only 32 is supported for CUDA"); \
+    laserRoutingLauncherHelper<                                          \
+        COMM_ONLY, EPSILON_HIGH_IS_ONE, NUM_EXPERTS, WARPS_PER_TB,       \
+        WARP_SIZE, MAX_BYTES, MAX_C, MAX_M, FAST_ONLY, IndType,          \
+        InputType>(                                                       \
+        input, select_noise, subsample_noise, loads, locality_costs,      \
+        expert_locality_ranks, token_owner_ranks, output, indices, counts, \
+        num_rows, top_k, max_candidates, m_choices, epsilon_high, t_fix,  \
+        load_scale_factor, locality_penalty_scale, is_random_mode,        \
+        use_token_locality, minimize_fanout, fanout_source_rank,          \
+        token_tiers, t_fix_use_topk_ref, subsample_noise_is_compact,      \
+        subsample_noise_is_generated, subsample_noise_is_device_counter,  \
         subsample_seed, scoring_func, stream);
 #else
-#define LAUNCH_LASER(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)                             \
-    if (WARP_SIZE == 64) {                                                             \
-        laserRoutingLauncherHelper<COMM_ONLY, EPSILON_HIGH_IS_ONE, NUM_EXPERTS, WARPS_PER_TB, 64, MAX_BYTES>( \
-            input, select_noise, subsample_noise, loads, locality_costs,             \
-            expert_locality_ranks, token_owner_ranks, output,                        \
-            indices, counts, num_rows, top_k, max_candidates, m_choices,              \
-            epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,           \
-            is_random_mode, use_token_locality, minimize_fanout,                      \
-            fanout_source_rank, token_tiers, t_fix_use_topk_ref,                       \
-            subsample_noise_is_compact, subsample_noise_is_generated,                   \
-            subsample_noise_is_device_counter, subsample_seed, scoring_func,            \
-            stream);                                      \
-    } else if (WARP_SIZE == 32) {                                                      \
-        laserRoutingLauncherHelper<COMM_ONLY, EPSILON_HIGH_IS_ONE, NUM_EXPERTS, WARPS_PER_TB, 32, MAX_BYTES>( \
-            input, select_noise, subsample_noise, loads, locality_costs,             \
-            expert_locality_ranks, token_owner_ranks, output,                        \
-            indices, counts, num_rows, top_k, max_candidates, m_choices,              \
-            epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,           \
-            is_random_mode, use_token_locality, minimize_fanout,                      \
-            fanout_source_rank, token_tiers, t_fix_use_topk_ref,                       \
-            subsample_noise_is_compact, subsample_noise_is_generated,                   \
-            subsample_noise_is_device_counter, subsample_seed, scoring_func,            \
-            stream);                                      \
-    } else {                                                                           \
-        assert(false && "Unsupported warp size. Only 32 and 64 are supported");       \
+#define LAUNCH_LASER_CONFIG(                                              \
+    NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES, MAX_C, MAX_M, FAST_ONLY)        \
+    if (WARP_SIZE == 64) {                                                \
+        laserRoutingLauncherHelper<                                       \
+            COMM_ONLY, EPSILON_HIGH_IS_ONE, NUM_EXPERTS, WARPS_PER_TB,    \
+            64, MAX_BYTES, MAX_C, MAX_M, FAST_ONLY, IndType, InputType>(  \
+            input, select_noise, subsample_noise, loads, locality_costs,   \
+            expert_locality_ranks, token_owner_ranks, output, indices,     \
+            counts, num_rows, top_k, max_candidates, m_choices,            \
+            epsilon_high, t_fix, load_scale_factor,                        \
+            locality_penalty_scale, is_random_mode, use_token_locality,    \
+            minimize_fanout, fanout_source_rank, token_tiers,              \
+            t_fix_use_topk_ref, subsample_noise_is_compact,                \
+            subsample_noise_is_generated,                                  \
+            subsample_noise_is_device_counter, subsample_seed,             \
+            scoring_func, stream);                                         \
+    } else if (WARP_SIZE == 32) {                                         \
+        laserRoutingLauncherHelper<                                       \
+            COMM_ONLY, EPSILON_HIGH_IS_ONE, NUM_EXPERTS, WARPS_PER_TB,    \
+            32, MAX_BYTES, MAX_C, MAX_M, FAST_ONLY, IndType, InputType>(  \
+            input, select_noise, subsample_noise, loads, locality_costs,   \
+            expert_locality_ranks, token_owner_ranks, output, indices,     \
+            counts, num_rows, top_k, max_candidates, m_choices,            \
+            epsilon_high, t_fix, load_scale_factor,                        \
+            locality_penalty_scale, is_random_mode, use_token_locality,    \
+            minimize_fanout, fanout_source_rank, token_tiers,              \
+            t_fix_use_topk_ref, subsample_noise_is_compact,                \
+            subsample_noise_is_generated,                                  \
+            subsample_noise_is_device_counter, subsample_seed,             \
+            scoring_func, stream);                                         \
+    } else {                                                              \
+        assert(false && "Unsupported warp size. Only 32 and 64 are supported"); \
     }
 #endif
+
+#define LAUNCH_LASER(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)                \
+    LAUNCH_LASER_CONFIG(                                                  \
+        NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES, kMaxCandidatesSupported,    \
+        kMaxMChoicesSupported, false)
+
+#define LAUNCH_LASER_WIDE32(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)         \
+    LAUNCH_LASER_CONFIG(                                                  \
+        NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES,                             \
+        kMaxWideWarpCandidatesSupported,                                  \
+        kMaxWideWarpMChoicesSupported, true)
 
 template <bool COMM_ONLY, bool EPSILON_HIGH_IS_ONE, typename IndType, typename InputType>
 void laserRoutingKernelLauncherImpl(
@@ -1640,6 +1734,37 @@ void laserRoutingKernelLauncherImpl(
     static constexpr int BYTES_PER_LDG_MULTIPLE_64 =
         (std::is_same_v<InputType, __nv_bfloat16> || std::is_same_v<InputType, __half>) ? 4 : 8;
 #endif
+
+    // C=32 is a common DeepSeek serving configuration. Keep it off the
+    // one-block-per-token generic fallback when the compile-time/runtime
+    // conditions select the existing comm-only epsilon=1 non-random fast
+    // algorithm. Restricting the extra instantiations to common E=32/64/128
+    // rows bounds binary size; other expert widths retain the generic fallback.
+    if constexpr (COMM_ONLY && EPSILON_HIGH_IS_ONE) {
+        const bool use_wide32_warp_kernel =
+            !is_random_mode && top_k <= kMaxTopKSupported &&
+            max_candidates > kMaxCandidatesSupported &&
+            max_candidates <= kMaxWideWarpCandidatesSupported &&
+            m_choices <= kMaxWideWarpMChoicesSupported;
+        if (use_wide32_warp_kernel) {
+            switch (num_experts) {
+                case 32:
+                    LAUNCH_LASER_WIDE32(
+                        32, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                    return;
+                case 64:
+                    LAUNCH_LASER_WIDE32(
+                        64, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                    return;
+                case 128:
+                    LAUNCH_LASER_WIDE32(
+                        128, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                    return;
+                default:
+                    break;
+            }
+        }
+    }
 
     // Use the register-backed warp layout for measured small-expert rows and
     // the larger-expert regimes.
@@ -1723,6 +1848,10 @@ void laserRoutingKernelLauncherImpl(
         subsample_noise_is_generated, subsample_noise_is_device_counter,
         subsample_seed, scoring_func);
 }
+
+#undef LAUNCH_LASER_WIDE32
+#undef LAUNCH_LASER
+#undef LAUNCH_LASER_CONFIG
 
 template <bool COMM_ONLY, typename IndType, typename InputType>
 void laserRoutingKernelLauncher(
@@ -1934,17 +2063,19 @@ __global__ void laserPostBalanceDerivePools(
     const float* __restrict__ capacity_factor_ptr,
     const int scoring_func) {
     // One warp per token (launched as such): lane L owns the strided experts
-    // L, L+32, L+64, ... . The per-thread work (row_max, row_sum, and each
-    // selection pass) is split across the 32 lanes and combined with warp
-    // shuffles, and the launch issues 32x as many resident warps as the old
-    // one-thread-per-token layout, which was severely under-occupied (a single
-    // wave of ceil(num_rows/256) blocks on a >100-SM GPU).
+    // L, L+warp_size, ... . The per-thread work (row_max, row_sum, and each
+    // selection pass) is split across the warp lanes and combined with
+    // shuffles. The one-warp-per-token layout supplies far more resident work
+    // than the old one-thread-per-token launch, which was severely
+    // under-occupied (a single wave of ceil(num_rows/256) blocks on a
+    // >100-SM GPU).
     const int lane = threadIdx.x & (WARP_SIZE - 1);
-    const int warps_per_block = blockDim.x >> 5;
+    const int warps_per_block = blockDim.x / WARP_SIZE;
     const long m =
-        static_cast<long>(blockIdx.x) * warps_per_block + (threadIdx.x >> 5);
+        static_cast<long>(blockIdx.x) * warps_per_block +
+        (threadIdx.x / WARP_SIZE);
     const bool row_valid = m < num_rows;
-    const int row_slot = threadIdx.x >> 5;
+    const int row_slot = threadIdx.x / WARP_SIZE;
     unsigned long long generated_row_seed =
         static_cast<unsigned long long>(subsample_seed);
     __shared__ unsigned long long generated_cta_seed_base;
@@ -2179,7 +2310,7 @@ __global__ void laserPostBalanceDerivePools(
         }
     } else {
         // Warp-parallel subsample selection. Lane c owns candidate c (c <
-        // max_candidates <= 32); every lane already holds the full cand_ids /
+        // max_candidates <= 16); every lane already holds the full cand_ids /
         // cand_probs from the extraction butterfly, so each lane reads only its
         // own entry. Each of the m_choices rounds does one warp butterfly that
         // picks the highest-noise unselected candidate, ties -> lowest index,
@@ -2223,6 +2354,465 @@ __global__ void laserPostBalanceDerivePools(
             }
         }
     }
+}
+
+// Width-specialized post-balance pool reconstruction for 16 < C <= 64.
+// Unlike the C<=16 kernel above, candidates are distributed across the warp:
+// lane L owns candidate L and, when needed, L+warp_size. This keeps only one
+// or two ids/probabilities per lane instead of replicating a C-sized array in
+// every thread. Since candidates are extracted in descending probability,
+// the first post-top-k value below the t_fix threshold proves that every later
+// value is also ineligible, so the expensive top-C loop can stop early.
+template <
+    typename InputType,
+    int MAX_CANDIDATES,
+    int CACHED_VALUES_PER_LANE = 0>
+__global__ void laserPostBalanceDerivePoolsWide(
+    const InputType* __restrict__ gating,
+    const InputType* __restrict__ subsample_noise,
+    int* __restrict__ pool_ids,
+    float* __restrict__ pool_prob,
+    const int num_rows,
+    const int num_experts,
+    const int top_k,
+    const int max_candidates,
+    const int m_choices,
+    const float t_fix,
+    const bool t_fix_use_topk_ref,
+    const bool subsample_noise_is_compact,
+    const bool subsample_noise_is_generated,
+    const bool subsample_noise_is_device_counter,
+    const uint64_t subsample_seed,
+    int* __restrict__ rank_load,
+    const int num_ranks,
+    const float capacity_factor,
+    const float* __restrict__ capacity_factor_ptr,
+    const int scoring_func) {
+    static_assert(
+        MAX_CANDIDATES == 32 || MAX_CANDIDATES == 64,
+        "wide post-balance derive supports C=32 or C=64 specializations");
+
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const int warps_per_block = blockDim.x / WARP_SIZE;
+    const long m =
+        static_cast<long>(blockIdx.x) * warps_per_block +
+        (threadIdx.x / WARP_SIZE);
+    const bool row_valid = m < num_rows;
+    const int row_slot = threadIdx.x / WARP_SIZE;
+    unsigned long long generated_row_seed =
+        static_cast<unsigned long long>(subsample_seed);
+    __shared__ unsigned long long generated_cta_seed_base;
+    if (subsample_noise_is_generated && subsample_noise_is_device_counter) {
+        if (threadIdx.x == 0) {
+            const int rows_left =
+                num_rows - static_cast<int>(blockIdx.x) * warps_per_block;
+            const int rows_to_reserve =
+                rows_left >= warps_per_block ? warps_per_block
+                                             : max(rows_left, 0);
+            generated_cta_seed_base =
+                atomicAdd(
+                    laser_seed_counter_ptr(subsample_noise),
+                    static_cast<unsigned long long>(rows_to_reserve)) +
+                0x9e3779b97f4a7c15ULL;
+        }
+        __syncthreads();
+        if (row_valid) {
+            generated_row_seed =
+                generated_cta_seed_base +
+                static_cast<unsigned long long>(row_slot);
+        }
+    }
+
+    // Preserve the existing balanced-batch fast exit. The extra rank-load slot
+    // communicates this CTA-independent result to the placement kernel.
+    __shared__ int block_has_excess;
+    if (threadIdx.x == 0) {
+        const long n = static_cast<long>(num_rows) * top_k;
+        const int cap = laser_post_balance_cap(
+            n, num_ranks, capacity_factor, capacity_factor_ptr);
+        int has_excess = 0;
+        for (int r = 0; r < num_ranks; ++r) {
+            if (rank_load[r] > cap) {
+                has_excess = 1;
+                break;
+            }
+        }
+        block_has_excess = has_excess;
+        if (blockIdx.x == 0) {
+            rank_load[num_ranks] = has_excess;
+        }
+    }
+    __syncthreads();
+    if (block_has_excess == 0) {
+        return;
+    }
+    if (!row_valid) {
+        return;
+    }
+
+    const InputType* grow = gating + m * static_cast<long>(num_experts);
+    const int sub_row_stride =
+        subsample_noise_is_compact ? max_candidates : num_experts;
+    const InputType* sub_row_ptr =
+        subsample_noise_is_generated
+            ? nullptr
+            : subsample_noise + m * static_cast<long>(sub_row_stride);
+
+    float cached_values[CACHED_VALUES_PER_LANE > 0
+                            ? CACHED_VALUES_PER_LANE
+                            : 1];
+    if constexpr (CACHED_VALUES_PER_LANE > 0) {
+#pragma unroll
+        for (int i = 0; i < CACHED_VALUES_PER_LANE; ++i) {
+            const int e = lane + i * WARP_SIZE;
+            cached_values[i] =
+                e < num_experts ? toFloat(grow[e]) : -FLT_MAX;
+        }
+    }
+
+    float row_max = -FLT_MAX;
+    if constexpr (CACHED_VALUES_PER_LANE > 0) {
+#pragma unroll
+        for (int i = 0; i < CACHED_VALUES_PER_LANE; ++i) {
+            const float v = cached_values[i];
+            row_max = v > row_max ? v : row_max;
+        }
+    } else {
+        for (int e = lane; e < num_experts; e += WARP_SIZE) {
+            const float v = toFloat(grow[e]);
+            row_max = v > row_max ? v : row_max;
+        }
+    }
+#pragma unroll
+    for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
+        const float o = VLLM_SHFL_XOR_SYNC(row_max, off);
+        row_max = o > row_max ? o : row_max;
+    }
+
+    float row_sum = 0.0f;
+    if (scoring_func == kLaserScoringSoftmax) {
+        if constexpr (CACHED_VALUES_PER_LANE > 0) {
+#pragma unroll
+            for (int i = 0; i < CACHED_VALUES_PER_LANE; ++i) {
+                const int e = lane + i * WARP_SIZE;
+                if (e < num_experts) {
+                    row_sum += expf(cached_values[i] - row_max);
+                }
+            }
+        } else {
+            for (int e = lane; e < num_experts; e += WARP_SIZE) {
+                row_sum += expf(toFloat(grow[e]) - row_max);
+            }
+        }
+#pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
+            row_sum += VLLM_SHFL_XOR_SYNC(row_sum, off);
+        }
+    }
+
+    // A lane owns at most two candidate records. Scalars avoid runtime-indexed
+    // C-sized arrays and the resulting local-memory/stack pressure.
+    int cand_id0 = -1;
+    float cand_prob0 = 0.0f;
+    int cand_id1 = -1;
+    float cand_prob1 = 0.0f;
+    int candidate_count = 0;
+    float prev_val = 0.0f;
+    int prev_e = -1;
+    const int ref = t_fix_use_topk_ref ? (top_k - 1) : 0;
+    float ref_prob = 0.0f;
+
+    for (int c = 0; c < max_candidates; ++c) {
+        float best = -FLT_MAX;
+        int best_e = -1;
+        if constexpr (CACHED_VALUES_PER_LANE > 0) {
+#pragma unroll
+            for (int i = 0; i < CACHED_VALUES_PER_LANE; ++i) {
+                const int e = lane + i * WARP_SIZE;
+                if (e >= num_experts) {
+                    continue;
+                }
+                const float v = cached_values[i];
+                if (prev_e >= 0 &&
+                    !(v < prev_val || (v == prev_val && e > prev_e))) {
+                    continue;
+                }
+                if (v > best ||
+                    (v == best && (best_e < 0 || e < best_e))) {
+                    best = v;
+                    best_e = e;
+                }
+            }
+        } else {
+            for (int e = lane; e < num_experts; e += WARP_SIZE) {
+                const float v = toFloat(grow[e]);
+                if (prev_e >= 0 &&
+                    !(v < prev_val || (v == prev_val && e > prev_e))) {
+                    continue;
+                }
+                if (v > best ||
+                    (v == best && (best_e < 0 || e < best_e))) {
+                    best = v;
+                    best_e = e;
+                }
+            }
+        }
+#pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
+            const float ov = VLLM_SHFL_XOR_SYNC(best, off);
+            const int oe = VLLM_SHFL_XOR_SYNC(best_e, off);
+            if (oe >= 0 &&
+                (best_e < 0 || ov > best || (ov == best && oe < best_e))) {
+                best = ov;
+                best_e = oe;
+            }
+        }
+        if (best_e < 0) {
+            break;
+        }
+
+        prev_val = best;
+        prev_e = best_e;
+        const float prob = (scoring_func == kLaserScoringSigmoid)
+                               ? laser_sigmoid_accurate(best)
+                               : expf(best - row_max) / row_sum;
+        if (c == ref) {
+            ref_prob = prob;
+        }
+        if (c >= top_k && prob < t_fix * ref_prob) {
+            // Scores are descending, so every later candidate also fails.
+            break;
+        }
+
+        if ((c & (WARP_SIZE - 1)) == lane) {
+            if (c < WARP_SIZE) {
+                cand_id0 = best_e;
+                cand_prob0 = prob;
+            } else if (MAX_CANDIDATES > WARP_SIZE) {
+                cand_id1 = best_e;
+                cand_prob1 = prob;
+            }
+        }
+        ++candidate_count;
+    }
+
+    const long out_base = m * static_cast<long>(m_choices);
+    if (candidate_count <= m_choices) {
+        // Qualified candidates are a dense prefix. Write the prefix in
+        // parallel and one sentinel; placement stops there, so the unused tail
+        // need not be initialized on every routing call.
+        if (lane < candidate_count) {
+            pool_ids[out_base + lane] = cand_id0;
+            pool_prob[out_base + lane] = cand_prob0;
+        }
+        if (MAX_CANDIDATES > WARP_SIZE) {
+            const int c1 = lane + WARP_SIZE;
+            if (c1 < candidate_count) {
+                pool_ids[out_base + c1] = cand_id1;
+                pool_prob[out_base + c1] = cand_prob1;
+            }
+        }
+        if (lane == 0 && candidate_count < m_choices) {
+            pool_ids[out_base + candidate_count] = -1;
+            pool_prob[out_base + candidate_count] = 0.0f;
+        }
+        return;
+    }
+
+    // The rare C->M subsample path supports up to two candidates per lane.
+    // Each lane first picks its better unselected local candidate, then one
+    // warp butterfly chooses the global winner. Selection state is lane-local,
+    // so a cross-warp bit mask is unnecessary for C=64.
+    const bool owns0 = lane < candidate_count;
+    const int c1 = lane + WARP_SIZE;
+    const bool owns1 =
+        MAX_CANDIDATES > WARP_SIZE && c1 < candidate_count;
+    float noise0 = kNegInf;
+    float noise1 = kNegInf;
+    if (owns0) {
+        const int sub_idx =
+            subsample_noise_is_compact ? lane : cand_id0;
+        noise0 = subsample_noise_is_generated
+                     ? laser_generated_subsample_noise(
+                           generated_row_seed, static_cast<int>(m), lane)
+                     : toFloat(sub_row_ptr[sub_idx]);
+    }
+    if (owns1) {
+        const int sub_idx =
+            subsample_noise_is_compact ? c1 : cand_id1;
+        noise1 = subsample_noise_is_generated
+                     ? laser_generated_subsample_noise(
+                           generated_row_seed, static_cast<int>(m), c1)
+                     : toFloat(sub_row_ptr[sub_idx]);
+    }
+    if (!(noise0 > kNegInf * 0.5f)) {
+        noise0 = kNegInf;
+    }
+    if (!(noise1 > kNegInf * 0.5f)) {
+        noise1 = kNegInf;
+    }
+
+    bool selected0 = false;
+    bool selected1 = false;
+    for (int s = 0; s < m_choices; ++s) {
+        float noise = kNegInf;
+        int cc = -1;
+        if (owns0 && !selected0) {
+            noise = noise0;
+            cc = lane;
+        }
+        if (owns1 && !selected1 &&
+            (cc < 0 || noise1 > noise ||
+             (noise1 == noise && c1 < cc))) {
+            noise = noise1;
+            cc = c1;
+        }
+#pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
+            const float on = VLLM_SHFL_XOR_SYNC(noise, off);
+            const int oc = VLLM_SHFL_XOR_SYNC(cc, off);
+            if (oc >= 0 &&
+                (cc < 0 || on > noise || (on == noise && oc < cc))) {
+                noise = on;
+                cc = oc;
+            }
+        }
+
+        if (!(cc >= 0 && noise > kNegInf * 0.5f)) {
+            if (lane == 0) {
+                pool_ids[out_base + s] = -1;
+                pool_prob[out_base + s] = 0.0f;
+            }
+            break;
+        }
+
+        const int owner = cc & (WARP_SIZE - 1);
+        int owner_id = cand_id0;
+        float owner_prob = cand_prob0;
+        if (MAX_CANDIDATES > WARP_SIZE) {
+            if (cc >= WARP_SIZE) {
+                owner_id = cand_id1;
+                owner_prob = cand_prob1;
+            }
+        }
+        const int winner_id = VLLM_SHFL_SYNC(owner_id, owner);
+        const float winner_prob = VLLM_SHFL_SYNC(owner_prob, owner);
+        if (lane == owner) {
+            if (cc < WARP_SIZE) {
+                selected0 = true;
+            } else {
+                selected1 = true;
+            }
+        }
+        if (lane == 0) {
+            pool_ids[out_base + s] = winner_id;
+            pool_prob[out_base + s] = winner_prob;
+        }
+    }
+}
+
+template <typename InputType, int CACHED_VALUES_PER_LANE>
+void launchLaserPostBalanceDerivePoolsCached(
+    const InputType* gating,
+    const InputType* subsample_noise,
+    int* pool_ids,
+    float* pool_prob,
+    int num_rows,
+    int num_experts,
+    int top_k,
+    int max_candidates,
+    int m_choices,
+    float t_fix,
+    bool t_fix_use_topk_ref,
+    bool subsample_noise_is_compact,
+    bool subsample_noise_is_generated,
+    bool subsample_noise_is_device_counter,
+    uint64_t subsample_seed,
+    int* rank_load,
+    int num_ranks,
+    float capacity_factor,
+    const float* capacity_factor_ptr,
+    int scoring_func,
+    cudaStream_t stream) {
+    constexpr int TPB = 256;
+    const int warps_per_tpb = TPB / WARP_SIZE;
+    const int dblk = (num_rows + warps_per_tpb - 1) / warps_per_tpb;
+#define POST_BALANCE_DERIVE_ARGS                                         \
+    gating, subsample_noise, pool_ids, pool_prob, num_rows, num_experts, \
+        top_k, max_candidates, m_choices, t_fix, t_fix_use_topk_ref,     \
+        subsample_noise_is_compact, subsample_noise_is_generated,        \
+        subsample_noise_is_device_counter, subsample_seed, rank_load,    \
+        num_ranks, capacity_factor, capacity_factor_ptr, scoring_func
+    if (max_candidates <= kMaxCandidatesSupported) {
+        laserPostBalanceDerivePools<InputType, CACHED_VALUES_PER_LANE>
+            <<<dblk, TPB, 0, stream>>>(POST_BALANCE_DERIVE_ARGS);
+    } else if (max_candidates <= 32) {
+        laserPostBalanceDerivePoolsWide<
+            InputType, 32, CACHED_VALUES_PER_LANE>
+            <<<dblk, TPB, 0, stream>>>(POST_BALANCE_DERIVE_ARGS);
+    } else {
+        laserPostBalanceDerivePoolsWide<
+            InputType, 64, CACHED_VALUES_PER_LANE>
+            <<<dblk, TPB, 0, stream>>>(POST_BALANCE_DERIVE_ARGS);
+    }
+#undef POST_BALANCE_DERIVE_ARGS
+}
+
+// Shared by the production driver and the standalone benchmark harness so
+// correctness/performance checks exercise the exact same width dispatch.
+template <typename InputType>
+void launchLaserPostBalanceDerivePools(
+    const InputType* gating,
+    const InputType* subsample_noise,
+    int* pool_ids,
+    float* pool_prob,
+    int num_rows,
+    int num_experts,
+    int top_k,
+    int max_candidates,
+    int m_choices,
+    float t_fix,
+    bool t_fix_use_topk_ref,
+    bool subsample_noise_is_compact,
+    bool subsample_noise_is_generated,
+    bool subsample_noise_is_device_counter,
+    uint64_t subsample_seed,
+    int* rank_load,
+    int num_ranks,
+    float capacity_factor,
+    const float* capacity_factor_ptr,
+    int scoring_func,
+    cudaStream_t stream) {
+    TORCH_CHECK(max_candidates > 0 &&
+                    max_candidates <= kMaxPostBalanceCandidatesSupported,
+                "post-balance derive max_candidates must be in [1, ",
+                kMaxPostBalanceCandidatesSupported, "], got ",
+                max_candidates);
+    TORCH_CHECK(m_choices > 0 && m_choices <= max_candidates &&
+                    m_choices <= kMaxPostBalanceMChoicesSupported,
+                "post-balance derive m_choices must be in [1, ",
+                MIN(max_candidates, kMaxPostBalanceMChoicesSupported),
+                "], got ", m_choices);
+
+#define LAUNCH_POST_BALANCE_DERIVE(CACHED_VALUES)                         \
+    launchLaserPostBalanceDerivePoolsCached<                              \
+        InputType, CACHED_VALUES>(                                        \
+        gating, subsample_noise, pool_ids, pool_prob, num_rows,           \
+        num_experts, top_k, max_candidates, m_choices, t_fix,             \
+        t_fix_use_topk_ref, subsample_noise_is_compact,                   \
+        subsample_noise_is_generated, subsample_noise_is_device_counter,  \
+        subsample_seed, rank_load, num_ranks, capacity_factor,            \
+        capacity_factor_ptr, scoring_func, stream)
+    if (num_experts <= 32) {
+        LAUNCH_POST_BALANCE_DERIVE(1);
+    } else if (num_experts <= 64) {
+        LAUNCH_POST_BALANCE_DERIVE(2);
+    } else if (num_experts <= 128) {
+        LAUNCH_POST_BALANCE_DERIVE(4);
+    } else {
+        LAUNCH_POST_BALANCE_DERIVE(0);
+    }
+#undef LAUNCH_POST_BALANCE_DERIVE
 }
 
 // One thread per token. Consider that token's current slots from weakest to
@@ -2307,7 +2897,13 @@ __global__ void laserPostBalancePlace(
             float best_prob = 0.0f;
             for (int c = 0; c < pool_width; ++c) {
                 const int e = pool_ids[pool_base + c];
-                if (e < 0 || e >= num_experts) {
+                // DerivePools emits a dense valid prefix followed by one -1
+                // sentinel. Avoid scanning the M-sized scratch tail when the
+                // t_fix-qualified pool is much smaller than m_choices.
+                if (e < 0) {
+                    break;
+                }
+                if (e >= num_experts) {
                     continue;
                 }
                 const int rr = rank_of_expert[e];
@@ -2432,7 +3028,7 @@ void dispatch_laser_routing_launch(
                 epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
                 is_random_mode, use_token_locality, minimize_fanout,
                 fanout_source_rank, token_tiers, t_fix_use_topk_ref,
-            subsample_noise_is_compact,
+                subsample_noise_is_compact,
                 subsample_noise_is_generated, subsample_noise_is_device_counter,
                 subsample_seed, scoring_func, stream);
             return;
@@ -2472,7 +3068,7 @@ void dispatch_laser_routing_launch(
                 epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
                 is_random_mode, use_token_locality, minimize_fanout,
                 fanout_source_rank, token_tiers, t_fix_use_topk_ref,
-            subsample_noise_is_compact,
+                subsample_noise_is_compact,
                 subsample_noise_is_generated, subsample_noise_is_device_counter,
                 subsample_seed, scoring_func, stream);
             return;
@@ -2513,7 +3109,7 @@ void dispatch_laser_routing_launch(
                 epsilon_high, t_fix, load_scale_factor, locality_penalty_scale,
                 is_random_mode, use_token_locality, minimize_fanout,
                 fanout_source_rank, token_tiers, t_fix_use_topk_ref,
-            subsample_noise_is_compact,
+                subsample_noise_is_compact,
                 subsample_noise_is_generated, subsample_noise_is_device_counter,
                 subsample_seed, scoring_func, stream);
             return;
@@ -2609,31 +3205,15 @@ void launch_laser_post_balance(
                                   ? pool_prob_workspace.value()
                                   : at::empty({pool_elements}, f32_opts);
     const int rblk = (num_rows + TPB - 1) / TPB;
-    // derivePools runs one WARP per token, so it needs 32x the blocks.
-    constexpr int WARPS_PER_TPB = TPB / 32;
-    const int dblk = (num_rows + WARPS_PER_TPB - 1) / WARPS_PER_TPB;
-#define LAUNCH_POST_BALANCE_DERIVE(CACHED_VALUES)                         \
-    vllm::moe::laserPostBalanceDerivePools<InputType, CACHED_VALUES>      \
-        <<<dblk, TPB, 0, stream>>>(                                      \
-            reinterpret_cast<const InputType*>(gating_output.data_ptr()), \
-            reinterpret_cast<const InputType*>(subsample_noise.data_ptr()), \
-            pool_ids.data_ptr<int>(), pool_prob.data_ptr<float>(),        \
-            num_rows, num_experts, top_k, max_candidates, m_choices,      \
-            t_fix, t_fix_use_topk_ref, subsample_noise_is_compact,        \
-            subsample_noise_is_generated,                                \
-            subsample_noise_is_device_counter, subsample_seed,            \
-            rank_load.data_ptr<int>(), num_ranks, capacity_factor,        \
-            capacity_factor_ptr, scoring_func)
-    if (num_experts <= 32) {
-        LAUNCH_POST_BALANCE_DERIVE(1);
-    } else if (num_experts <= 64) {
-        LAUNCH_POST_BALANCE_DERIVE(2);
-    } else if (num_experts <= 128) {
-        LAUNCH_POST_BALANCE_DERIVE(4);
-    } else {
-        LAUNCH_POST_BALANCE_DERIVE(0);
-    }
-#undef LAUNCH_POST_BALANCE_DERIVE
+    vllm::moe::launchLaserPostBalanceDerivePools<InputType>(
+        reinterpret_cast<const InputType*>(gating_output.data_ptr()),
+        reinterpret_cast<const InputType*>(subsample_noise.data_ptr()),
+        pool_ids.data_ptr<int>(), pool_prob.data_ptr<float>(), num_rows,
+        num_experts, top_k, max_candidates, m_choices, t_fix,
+        t_fix_use_topk_ref, subsample_noise_is_compact,
+        subsample_noise_is_generated, subsample_noise_is_device_counter,
+        subsample_seed, rank_load.data_ptr<int>(), num_ranks, capacity_factor,
+        capacity_factor_ptr, scoring_func, stream);
 
     vllm::moe::laserPostBalancePlace<IndType><<<rblk, TPB, 0, stream>>>(
         topk_indices.data_ptr<IndType>(),
@@ -2995,14 +3575,14 @@ void laser_routing(
                     "post_balance supports top_k <= ",
                     vllm::moe::kMaxTopKSupported, ", got ", safe_top_k);
         TORCH_CHECK(post_balance_max_candidates <=
-                        vllm::moe::kMaxCandidatesSupported,
+                        vllm::moe::kMaxPostBalanceCandidatesSupported,
                     "post_balance_max_candidates must be <= ",
-                    vllm::moe::kMaxCandidatesSupported, ", got ",
+                    vllm::moe::kMaxPostBalanceCandidatesSupported, ", got ",
                     post_balance_max_candidates);
         TORCH_CHECK(post_balance_m_choices <=
-                        vllm::moe::kMaxMChoicesSupported,
+                        vllm::moe::kMaxPostBalanceMChoicesSupported,
                     "post_balance_m_choices must be <= ",
-                    vllm::moe::kMaxMChoicesSupported, ", got ",
+                    vllm::moe::kMaxPostBalanceMChoicesSupported, ", got ",
                     post_balance_m_choices);
         TORCH_CHECK(post_balance_expert_ranks.has_value(),
                     "post_balance requires post_balance_expert_ranks");
@@ -3042,15 +3622,17 @@ void laser_routing(
                 : safe_max_candidates;
         pb_max_candidates = MAX(pb_max_candidates, safe_top_k);
         pb_max_candidates = MIN(pb_max_candidates, num_experts);
-        pb_max_candidates = MIN(pb_max_candidates,
-                                vllm::moe::kMaxCandidatesSupported);
+        pb_max_candidates = MIN(
+            pb_max_candidates,
+            vllm::moe::kMaxPostBalanceCandidatesSupported);
         int pb_m_choices =
             post_balance_m_choices > 0
                 ? static_cast<int>(post_balance_m_choices)
                 : pb_max_candidates;
         pb_m_choices = MAX(pb_m_choices, safe_top_k);
         pb_m_choices = MIN(pb_m_choices, pb_max_candidates);
-        pb_m_choices = MIN(pb_m_choices, vllm::moe::kMaxMChoicesSupported);
+        pb_m_choices = MIN(
+            pb_m_choices, vllm::moe::kMaxPostBalanceMChoicesSupported);
         TORCH_CHECK(
             !(subsample_noise_is_compact &&
               pb_m_choices < pb_max_candidates &&

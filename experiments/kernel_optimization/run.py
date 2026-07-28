@@ -118,7 +118,18 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {{
       "bool use_token_locality, int scoring_func, "
       "Tensor? rank_node_ids=None, float token_tier_local=0., "
       "float token_tier_intra=1., float token_tier_inter=1., "
-      "bool t_fix_use_topk_ref=False) -> ()");
+      "bool t_fix_use_topk_ref=False, bool post_balance=False, "
+      "float post_balance_capacity_factor=1.1, "
+      "int post_balance_num_ranks=0, "
+      "Tensor? post_balance_expert_ranks=None, "
+      "Tensor? post_balance_capacity=None, "
+      "int post_balance_max_candidates=0, "
+      "int post_balance_m_choices=0, "
+      "bool minimize_fanout=False, int fanout_source_rank=0, "
+      "int fanout_num_ranks=0, "
+      "Tensor? post_balance_rank_load_workspace=None, "
+      "Tensor? post_balance_pool_ids_workspace=None, "
+      "Tensor? post_balance_pool_prob_workspace=None) -> ()");
   m.impl("laser_routing", torch::kCUDA, &laser_routing);
 }}
 
@@ -432,15 +443,6 @@ def main() -> None:
     topk_indices = torch.empty((num_tokens, top_k), device="cuda", dtype=index_dtype)
     counts = torch.empty((num_experts,), device="cuda", dtype=torch.float32)
 
-    binding_source = make_binding_source()
-    module_name = module_name_for(binding_source, args.force_rebuild)
-    jit_module, compile_s, build_dir = build_jit_extension(
-        module_name=module_name,
-        binding_source=binding_source,
-        verbose=args.verbose_build,
-    )
-    jit_op = getattr(torch.ops, module_name).laser_routing
-
     def run_kernel(op: Callable[..., None]) -> None:
         counts.zero_()
         op(
@@ -467,10 +469,25 @@ def main() -> None:
             t_fix_use_topk_ref=args.t_fix_reference == "topk",
         )
 
-    def run_jit() -> None:
-        run_kernel(jit_op)
+    runners: dict[str, Callable[[], None]] = {}
+    module_name: str | None = None
+    jit_module: ModuleType | None = None
+    compile_s = 0.0
+    build_dir: Path | None = None
+    if "jit" in requested_backends:
+        binding_source = make_binding_source()
+        module_name = module_name_for(binding_source, args.force_rebuild)
+        jit_module, compile_s, build_dir = build_jit_extension(
+            module_name=module_name,
+            binding_source=binding_source,
+            verbose=args.verbose_build,
+        )
+        jit_op = getattr(torch.ops, module_name).laser_routing
 
-    runners: dict[str, Callable[[], None]] = {"jit": run_jit}
+        def run_jit() -> None:
+            run_kernel(jit_op)
+
+        runners["jit"] = run_jit
 
     if "installed" in requested_backends:
         importlib.import_module("vllm._moe_C")
@@ -573,8 +590,12 @@ def main() -> None:
         },
         "jit_build": {
             "module_name": module_name,
-            "module_file": getattr(jit_module, "__file__", None),
-            "build_dir": str(build_dir),
+            "module_file": (
+                getattr(jit_module, "__file__", None)
+                if jit_module is not None
+                else None
+            ),
+            "build_dir": str(build_dir) if build_dir is not None else None,
             "compile_s": compile_s,
         },
         "results": results,

@@ -184,6 +184,149 @@ def test_laser_routing_matches_reference(
     not current_platform.is_cuda() or not torch.cuda.is_available(),
     reason="This test requires a CUDA platform with an available GPU.",
 )
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "num_experts,top_k,max_candidates,m_choices,t_fix",
+    [
+        (64, 6, 17, 16, 0.0),
+        (64, 6, 32, 22, 0.3),
+        (64, 6, 32, 26, 0.0),
+        (64, 6, 32, 30, 0.3),
+        (128, 8, 32, 26, 0.0),
+        (128, 8, 32, 30, 0.0),
+    ],
+)
+def test_laser_comm_only_wide32_warp_matches_reference(
+    dtype,
+    num_experts,
+    top_k,
+    max_candidates,
+    m_choices,
+    t_fix,
+):
+    """The serving-hot 17<=C<=32 warp path matches LASER semantics."""
+    device = "cuda"
+    num_tokens = 19
+
+    # Strictly separated logits avoid dtype-dependent top-k tie ordering while
+    # row rotations exercise different expert owners within each warp group.
+    base = -0.05 * torch.arange(
+        num_experts, device=device, dtype=torch.float32
+    )
+    gating_output = torch.stack(
+        [base.roll(shifts=row) for row in range(num_tokens)]
+    ).to(dtype)
+    row = torch.arange(num_tokens, device=device, dtype=torch.int64)[:, None]
+    col = torch.arange(num_experts, device=device, dtype=torch.int64)[None, :]
+    subsample_noise = (
+        ((37 * col + 17 * row) % num_experts).float() / num_experts
+    ).to(dtype)
+    loads = torch.zeros(num_experts, device=device, dtype=torch.float32)
+    locality_costs = (
+        torch.arange(num_experts, device=device, dtype=torch.float32) % 4
+    )
+    empty_i = torch.empty(0, device=device, dtype=torch.int32)
+    locality_penalty_scale = 0.01
+
+    ref_weights, ref_ids, _ = laser_routing_reference(
+        gating_output=gating_output,
+        loads=loads,
+        locality_costs=locality_costs,
+        select_noise=gating_output,
+        subsample_noise=subsample_noise,
+        top_k=top_k,
+        max_candidates=max_candidates,
+        m_choices=m_choices,
+        epsilon_high=1.0,
+        t_fix=t_fix,
+        load_scale_factor=0.0,
+        locality_penalty_scale=locality_penalty_scale,
+        is_random_mode=False,
+    )
+
+    topk_weights = torch.empty(
+        (num_tokens, top_k), device=device, dtype=torch.float32
+    )
+    topk_ids = torch.empty(
+        (num_tokens, top_k), device=device, dtype=torch.int32
+    )
+    counts = torch.zeros(num_experts, device=device, dtype=torch.float32)
+
+    def route(subsample):
+        ops.laser_routing(
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            counts=counts,
+            gating_output=gating_output.contiguous(),
+            loads=loads,
+            locality_costs=locality_costs,
+            expert_locality_ranks=empty_i,
+            token_owner_ranks=empty_i,
+            select_noise=gating_output.contiguous(),
+            subsample_noise=subsample.contiguous(),
+            top_k=top_k,
+            max_candidates=max_candidates,
+            m_choices=m_choices,
+            epsilon_high=1.0,
+            t_fix=t_fix,
+            load_scale_factor=0.0,
+            locality_penalty_scale=locality_penalty_scale,
+            is_random_mode=False,
+        )
+
+    route(subsample_noise)
+    weight_atol = 5e-4 if dtype == torch.float32 else 3e-3
+    torch.testing.assert_close(topk_weights, ref_weights, atol=weight_atol, rtol=0)
+    torch.testing.assert_close(topk_ids, ref_ids, atol=0, rtol=0)
+    # COMM_ONLY deliberately avoids the load-accounting atomics.
+    assert torch.count_nonzero(counts).item() == 0
+
+    # Production uses an int64 device counter for generated C->M noise. Its
+    # exact subset is stochastic, but the counter and routing invariants hold.
+    counter = torch.zeros(1, device=device, dtype=torch.int64)
+    route(counter)
+    assert int(counter.item()) == num_tokens
+    assert topk_ids.min().item() >= 0
+    assert topk_ids.max().item() < num_experts
+    assert torch.isfinite(topk_weights).all()
+    for ids in topk_ids.tolist():
+        assert len(set(ids)) == top_k
+
+    if (
+        dtype == torch.float32
+        and num_experts == 64
+        and max_candidates == 32
+        and m_choices == 26
+        and t_fix == 0.0
+    ):
+        # Identical rows isolate the generated C->M noise in the new wide
+        # warp path. The old row-affine XOR cancellation produced one subset
+        # (and therefore one expert tuple) for the entire launch.
+        gating_output.copy_(base.expand(num_tokens, -1))
+        counter.zero_()
+        route(counter)
+        assert int(counter.item()) == num_tokens
+        assert len({tuple(ids) for ids in topk_ids.tolist()}) > 1
+
+        graph = torch.cuda.CUDAGraph()
+        counter.zero_()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(graph):
+            route(counter)
+        graph.replay()
+        first_replay_ids = topk_ids.clone()
+        first_replay_counter = int(counter.item())
+        graph.replay()
+        second_replay_ids = topk_ids.clone()
+        second_replay_counter = int(counter.item())
+        assert second_replay_counter - first_replay_counter == num_tokens
+        assert not torch.equal(first_replay_ids, second_replay_ids)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not torch.cuda.is_available(),
+    reason="This test requires a CUDA platform with an available GPU.",
+)
 @pytest.mark.parametrize("num_experts", [64, 96])
 @pytest.mark.parametrize("epsilon_high", [1.0, 0.6])
 @pytest.mark.parametrize("load_scale_factor", [0.0, 1.25])
@@ -545,3 +688,258 @@ def test_laser_post_balance_constrained_pool_never_overfills_destinations():
     assert int(loads[2:].max().item()) <= cap
     assert int(loads[:2].max().item()) > cap
     assert int(loads.sum().item()) == num_tokens * top_k
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not torch.cuda.is_available(),
+    reason="This test requires a CUDA platform with an available GPU.",
+)
+@pytest.mark.parametrize(
+    (
+        "num_experts,num_ranks,top_k,max_candidates,m_choices,"
+        "generated_noise"
+    ),
+    [
+        (64, 4, 6, 17, 16, False),
+        (64, 4, 6, 32, 22, False),
+        (64, 4, 6, 32, 26, False),
+        (64, 4, 6, 32, 30, False),
+        (128, 8, 8, 33, 32, False),
+        (128, 8, 8, 64, 52, True),
+        (128, 8, 8, 64, 56, False),
+        (128, 8, 8, 64, 60, False),
+    ],
+)
+def test_laser_post_balance_supports_wide_candidate_pools(
+    num_experts,
+    num_ranks,
+    top_k,
+    max_candidates,
+    m_choices,
+    generated_noise,
+):
+    """C=32/64 reconstructs the exact C->M pool and safely rebalances.
+
+    The first top-k experts all map to rank 0, while the remaining experts are
+    striped across the other ranks. Slowly descending logits keep all C
+    candidates above t_fix=0.3. Explicit-noise cases produce exactly experts
+    [0, M); one C=64 case exercises production's generated device-counter
+    noise and validates its set invariants.
+    """
+    device = "cuda"
+    num_tokens = 128
+    capacity_factor = 1.25
+
+    rank_of_expert = torch.empty(
+        num_experts, device=device, dtype=torch.int32
+    )
+    rank_of_expert[:top_k] = 0
+    rank_of_expert[top_k:] = (
+        torch.arange(num_experts - top_k, device=device, dtype=torch.int32)
+        % (num_ranks - 1)
+    ) + 1
+
+    row = -0.005 * torch.arange(
+        num_experts, device=device, dtype=torch.float32
+    )
+    gating = row.expand(num_tokens, -1).contiguous()
+    zeros_e = torch.zeros(num_experts, device=device, dtype=torch.float32)
+    empty_i = torch.empty(0, device=device, dtype=torch.int32)
+    topk_weights = torch.empty(
+        (num_tokens, top_k), device=device, dtype=torch.float32
+    )
+    topk_ids = torch.empty(
+        (num_tokens, top_k), device=device, dtype=torch.int32
+    )
+    rank_load_workspace = torch.empty(
+        num_ranks + 1, device=device, dtype=torch.int32
+    )
+    pool_ids_workspace = torch.empty(
+        num_tokens * m_choices, device=device, dtype=torch.int32
+    )
+    pool_prob_workspace = torch.empty(
+        num_tokens * m_choices, device=device, dtype=torch.float32
+    )
+    subsample_noise = (
+        torch.zeros(1, device=device, dtype=torch.int64)
+        if generated_noise
+        else gating
+    )
+
+    ops.laser_routing(
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        counts=zeros_e,
+        gating_output=gating,
+        loads=zeros_e,
+        locality_costs=zeros_e,
+        expert_locality_ranks=empty_i,
+        token_owner_ranks=empty_i,
+        select_noise=gating,
+        subsample_noise=subsample_noise,
+        top_k=top_k,
+        # epsilon_high=0 makes the first stage an exact plain-top-k reference.
+        max_candidates=top_k,
+        m_choices=top_k,
+        epsilon_high=0.0,
+        t_fix=0.3,
+        load_scale_factor=0.0,
+        locality_penalty_scale=0.0,
+        is_random_mode=False,
+        post_balance=True,
+        post_balance_capacity_factor=capacity_factor,
+        post_balance_num_ranks=num_ranks,
+        post_balance_expert_ranks=rank_of_expert,
+        post_balance_max_candidates=max_candidates,
+        post_balance_m_choices=m_choices,
+        post_balance_rank_load_workspace=rank_load_workspace,
+        post_balance_pool_ids_workspace=pool_ids_workspace,
+        post_balance_pool_prob_workspace=pool_prob_workspace,
+    )
+
+    pools = pool_ids_workspace.view(num_tokens, m_choices)
+    if generated_noise:
+        # The plain-top-k assignment launch and PB derive each reserve one
+        # graph-safe RNG counter slot per row.
+        assert int(subsample_noise.item()) == 2 * num_tokens
+        assert pools.min().item() >= 0
+        assert pools.max().item() < max_candidates
+        pool_rows = pools.tolist()
+        for pool in pool_rows:
+            assert len(set(pool)) == m_choices
+        # Identical logits isolate the generated RNG: the patched row
+        # diffusion must not repeat one eviction pattern across the launch.
+        assert len({tuple(pool) for pool in pool_rows}) > 1
+    else:
+        expected_pool = torch.arange(
+            m_choices, device=device, dtype=torch.int32
+        ).expand(num_tokens, -1)
+        torch.testing.assert_close(pools, expected_pool)
+    assert torch.isfinite(pool_prob_workspace).all()
+    assert (pool_prob_workspace >= 0).all()
+
+    loads = _laser_rank_loads(topk_ids, rank_of_expert, num_ranks)
+    total = num_tokens * top_k
+    cap = math.ceil(capacity_factor * total / num_ranks)
+    assert int(loads.sum().item()) == total
+    assert int(loads[0].item()) <= cap
+    assert int(loads.max().item()) <= cap
+    assert torch.isfinite(topk_weights).all()
+    assert (topk_weights >= 0).all()
+    for ids in topk_ids.tolist():
+        assert len(set(ids)) == top_k
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not torch.cuda.is_available(),
+    reason="This test requires a CUDA platform with an available GPU.",
+)
+def test_laser_post_balance_wide_pool_uses_compact_prefix():
+    """Wide derive stops at the t_fix boundary and emits one sentinel."""
+    device = "cuda"
+    num_tokens = 64
+    num_experts = 128
+    num_ranks = 8
+    top_k = 8
+    max_candidates = 64
+    m_choices = 52
+    qualified = 12
+
+    rank_of_expert = torch.empty(
+        num_experts, device=device, dtype=torch.int32
+    )
+    rank_of_expert[:top_k] = 0
+    rank_of_expert[top_k:] = (
+        torch.arange(num_experts - top_k, device=device, dtype=torch.int32)
+        % (num_ranks - 1)
+    ) + 1
+
+    # The first `qualified` experts are close to top-1. The remaining logits
+    # fall well below t_fix=0.3, so extraction can stop after the first miss.
+    row = torch.full(
+        (num_experts,), -10.0, device=device, dtype=torch.float32
+    )
+    row[:qualified] = -0.005 * torch.arange(
+        qualified, device=device, dtype=torch.float32
+    )
+    gating = row.expand(num_tokens, -1).contiguous()
+    zeros_e = torch.zeros(num_experts, device=device, dtype=torch.float32)
+    empty_i = torch.empty(0, device=device, dtype=torch.int32)
+    topk_weights = torch.empty(
+        (num_tokens, top_k), device=device, dtype=torch.float32
+    )
+    topk_ids = torch.empty(
+        (num_tokens, top_k), device=device, dtype=torch.int32
+    )
+    rank_load_workspace = torch.empty(
+        num_ranks + 1, device=device, dtype=torch.int32
+    )
+    # A recognizable tail proves derive only needs to write the compact
+    # prefix and sentinel; placement must not inspect the stale suffix.
+    stale_id = num_experts + 123
+    pool_ids_workspace = torch.full(
+        (num_tokens * m_choices,),
+        stale_id,
+        device=device,
+        dtype=torch.int32,
+    )
+    pool_prob_workspace = torch.full(
+        (num_tokens * m_choices,),
+        float("nan"),
+        device=device,
+        dtype=torch.float32,
+    )
+
+    ops.laser_routing(
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        counts=zeros_e,
+        gating_output=gating,
+        loads=zeros_e,
+        locality_costs=zeros_e,
+        expert_locality_ranks=empty_i,
+        token_owner_ranks=empty_i,
+        select_noise=gating,
+        subsample_noise=gating,
+        top_k=top_k,
+        max_candidates=top_k,
+        m_choices=top_k,
+        epsilon_high=0.0,
+        t_fix=0.3,
+        load_scale_factor=0.0,
+        locality_penalty_scale=0.0,
+        is_random_mode=False,
+        post_balance=True,
+        post_balance_capacity_factor=1.25,
+        post_balance_num_ranks=num_ranks,
+        post_balance_expert_ranks=rank_of_expert,
+        post_balance_max_candidates=max_candidates,
+        post_balance_m_choices=m_choices,
+        post_balance_rank_load_workspace=rank_load_workspace,
+        post_balance_pool_ids_workspace=pool_ids_workspace,
+        post_balance_pool_prob_workspace=pool_prob_workspace,
+    )
+
+    pools = pool_ids_workspace.view(num_tokens, m_choices)
+    expected = torch.arange(
+        qualified, device=device, dtype=torch.int32
+    ).expand(num_tokens, -1)
+    torch.testing.assert_close(pools[:, :qualified], expected)
+    assert torch.equal(
+        pools[:, qualified],
+        torch.full(
+            (num_tokens,), -1, device=device, dtype=torch.int32
+        ),
+    )
+    assert torch.equal(
+        pools[:, qualified + 1 :],
+        torch.full(
+            (num_tokens, m_choices - qualified - 1),
+            stale_id,
+            device=device,
+            dtype=torch.int32,
+        ),
+    )
+    assert topk_ids.min().item() >= 0
+    assert topk_ids.max().item() < num_experts
+    assert torch.isfinite(topk_weights).all()
