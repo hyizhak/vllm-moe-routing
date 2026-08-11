@@ -7,6 +7,11 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+from vllm.model_executor.layers.fused_moe.deepep_ht_stats_logger import (
+    SendCountStager,
+    get_deepep_ht_stats_logger,
+    is_dummy_forward,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceContiguous,
     TopKWeightAndReduceDelegate,
@@ -59,6 +64,16 @@ class DeepEPHTPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         self.dp_size = dp_size
         self.rank_expert_offset = rank_expert_offset
         self.async_prepare = True
+
+        # Optional token/byte sidecar (VLLM_DEEPEP_HT_STATS_DIR); one
+        # instance exists per (rank, layer), so the ordinal below is a
+        # per-layer dispatch counter. Adds no GPU sync (see the logger
+        # module docstring).
+        self._stats_logger = get_deepep_ht_stats_logger()
+        self._stats_seq = 0
+        self._send_stager = (
+            SendCountStager() if self._stats_logger is not None else None
+        )
 
         # The dispatch function returns a handle that the combine function
         # requires. Under DBO microbatching we must track one handle per
@@ -142,6 +157,13 @@ class DeepEPHTPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
             allocate_on_comm_stream=False,
         )
 
+        if self._send_stager is not None:
+            # async_finish=False above means the current stream has a wait on
+            # the layout kernel, so this non-blocking pinned copy reads
+            # finished data; dispatch below blocks the CPU long past its
+            # completion.
+            self._send_stager.stage(num_tokens_per_rank)
+
         token_data = tokens
         if has_scales:
             token_data = (tokens, token_scales)
@@ -175,6 +197,12 @@ class DeepEPHTPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         a2a_idx = dbo_current_ubatch_id()
         self.handles[a2a_idx] = handle
 
+        if self._stats_logger is not None:
+            self._log_dispatch_stats(
+                tokens, token_scales, rank_topk_ids, token_data,
+                expert_num_tokens_per_expert_list, a2a_idx,
+            )
+
         dbo_switch_to_compute_sync()
 
         return lambda: self._receiver(
@@ -188,6 +216,54 @@ class DeepEPHTPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
             a1_scale,
             quant_config,
         )
+
+    def _log_dispatch_stats(
+        self,
+        tokens: torch.Tensor,
+        token_scales: torch.Tensor | None,
+        rank_topk_ids: torch.Tensor,
+        token_data,
+        expert_num_tokens_per_expert_list: list[int],
+        ubatch_id: int,
+    ) -> None:
+        """Emit one sidecar row; every value is already host-resident."""
+        try:
+            self._stats_seq += 1
+            recv_tokens = token_data[0] if isinstance(token_data, tuple) else token_data
+            send_rows = int(tokens.shape[0])
+            hidden = int(tokens.shape[1])
+            token_bytes = hidden * tokens.element_size()
+            if token_scales is not None and send_rows > 0:
+                token_bytes += (
+                    token_scales.numel() // send_rows
+                ) * token_scales.element_size()
+            per_expert = [int(v) for v in expert_num_tokens_per_expert_list]
+            num_local = max(len(per_expert), 1)
+            send_to_rank = (
+                self._send_stager.read() if self._send_stager is not None else None
+            )
+            recv_rows = int(recv_tokens.shape[0])
+            self._stats_logger.log(
+                {
+                    "seq": self._stats_seq,
+                    "ubatch": ubatch_id,
+                    "layer": getattr(self, "layer_name", None),
+                    "dummy": is_dummy_forward(),
+                    "ep_rank": self.rank_expert_offset // num_local,
+                    "ep_size": self.num_dispatchers_,
+                    "send_rows": send_rows,
+                    "hidden": hidden,
+                    "token_bytes": token_bytes,
+                    "topk": int(rank_topk_ids.shape[1]),
+                    "send_to_rank": send_to_rank,
+                    "recv_rows": recv_rows,
+                    "recv_bytes": recv_rows * token_bytes,
+                    "per_expert": per_expert,
+                }
+            )
+        except Exception:
+            self._stats_logger = None
+            self._send_stager = None
 
     def _receiver(
         self,

@@ -51,12 +51,16 @@ from vllm.distributed.parallel_state import (
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.fused_moe.laser_stats_logger import (
+    get_laser_stats_logger,
+)
 from vllm.model_executor.layers.fused_moe.laser_tuner import (
     get_laser_tuner,
 )
-from vllm.model_executor.layers.fused_moe.phase_timer import (
-    get_moe_phase_timer,
+from vllm.model_executor.layers.fused_moe.phase_annotator import (
+    get_moe_nsys_annotator,
 )
+from vllm.v1.sample.forced_replay import get_forced_token_replay
 from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding
 from vllm.model_executor.model_loader import TensorizerLoader, get_model_loader
 from vllm.model_executor.models.interfaces import (
@@ -344,6 +348,10 @@ class GPUModelRunner(
 
         # Sampler
         self.sampler = Sampler(logprobs_mode=self.model_config.logprobs_mode)
+
+        # Forced-token replay for workload-controlled A/B profiling
+        # (VLLM_FORCED_TOKENS_PATH); None on the normal path.
+        self._forced_token_replay = get_forced_token_replay()
 
         self.eplb_state: EplbState | None = None
         """
@@ -2621,8 +2629,8 @@ class GPUModelRunner(
         Returns:
             Model output tensor
         """
-        timer = get_moe_phase_timer()
-        if timer is None:
+        annotator = get_moe_nsys_annotator()
+        if annotator is None:
             return self.model(
                 input_ids=input_ids,
                 positions=positions,
@@ -2631,14 +2639,13 @@ class GPUModelRunner(
                 **model_kwargs,
             )
 
-        timer.begin_step()
         if input_ids is not None:
             num_tokens = input_ids.shape[0]
         elif inputs_embeds is not None:
             num_tokens = inputs_embeds.shape[0]
         else:
             num_tokens = 0
-        with timer.time("total", None, num_tokens):
+        with annotator.step(num_tokens):
             return self.model(
                 input_ids=input_ids,
                 positions=positions,
@@ -2680,6 +2687,15 @@ class GPUModelRunner(
         laser_tuner = get_laser_tuner()
         if laser_tuner is not None:
             laser_tuner.on_step(
+                num_scheduled_tokens,
+                num_reqs=len(scheduler_output.num_scheduled_tokens),
+            )
+        # LASER stats logger: snapshots the cumulative routing-stat device
+        # counters (filled inside the captured step) and emits timestamped
+        # interval records. Also host code outside any CUDA graph.
+        laser_stats_logger = get_laser_stats_logger()
+        if laser_stats_logger is not None:
+            laser_stats_logger.on_step(
                 num_scheduled_tokens,
                 num_reqs=len(scheduler_output.num_scheduled_tokens),
             )
@@ -2948,6 +2964,19 @@ class GPUModelRunner(
 
         with record_function_or_nullcontext("gpu_model_runner: sample"):
             sampler_output = self._sample(logits, spec_decode_metadata)
+
+        # Workload-controlled replay: overwrite the emitted token ids in
+        # place with the recorded reference tokens. In-place is load-bearing:
+        # the async-scheduling path aliases this exact tensor as
+        # prev_sampled_token_ids, and bookkeeping/output paths read it after
+        # this point. GPU-side gather only; adds no host sync.
+        if (
+            self._forced_token_replay is not None
+            and spec_decode_metadata is None
+        ):
+            self._forced_token_replay.override(
+                self.input_batch, sampler_output.sampled_token_ids
+            )
 
         self.input_batch.prev_sampled_token_ids = None
 

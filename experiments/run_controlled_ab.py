@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Workload-controlled MoE comm/compute A/B experiment driver.
+
+Produces two step-identical nsys traces — baseline top-k router vs. LASER
+comm-only router — under forced-token replay (VLLM_FORCED_TOKENS_PATH), then
+runs the paired interval analysis. Stages:
+
+  prompts       build deterministic per-rank prompt shards (gsm8k)
+  record        baseline free-running run; records emitted token ids
+  replay-base   baseline under replay, nsys-profiled  (measurement A)
+  replay-laser  LASER under replay, nsys-profiled     (measurement B)
+  analyze       paired interval analysis with validity gates
+  all           everything above in order
+
+Both measurement runs replay the SAME recorded tokens with identical engine
+config, so per-step inputs, batch composition, and sequence lengths are
+identical; only expert routing differs. Both pay identical replay overhead.
+
+Design notes (rejected alternatives, for the record): a synthetic decode
+driver with arbitrary token ids would give the same control but unrealistic
+routing input distributions — acceptable fallback only if the replay hook
+proved intrusive (it adds one masked GPU gather per step). Replaying
+recorded *routing decisions* would control the wrong variable: each router
+must make its own choices — that IS the treatment.
+
+Example:
+  python run_controlled_ab.py --run-dir controlled-ab/deepseek-gsm8k --stage all
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from utils.laser_common import (  # noqa: E402
+    MODEL_ROUTING_CONFIGS,
+    build_server_laser_config,
+)
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+WORKER = SCRIPT_DIR / "controlled_ab_worker.py"
+ANALYZER = SCRIPT_DIR / "analyze_time_breakdown.py"
+
+# Match the sweep harness (run_m_sweep.wrap_with_nsys) so traces are
+# comparable with the existing pipeline.
+NSYS_ARGS = [
+    "nsys",
+    "profile",
+    "--trace=cuda,nvtx",
+    "--sample=none",
+    "--cpuctxsw=none",
+    "--backtrace=none",
+    "--cuda-event-trace=false",
+    "--cuda-flush-interval=0",
+    "--flush-on-cudaprofilerstop=false",
+    "--cuda-graph-trace=node:host-only",
+    "--capture-range=cudaProfilerApi",
+    "--capture-range-end=repeat",
+    "--wait=all",
+    "--export=sqlite",
+    "--force-overwrite=true",
+]
+
+STAGE_DIRS = {
+    "record": "record",
+    "replay-base": "replay_base",
+    "replay-laser": "replay_laser",
+}
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--stage",
+        choices=("prompts", "record", "replay-base", "replay-laser",
+                 "analyze", "all"),
+        default="all",
+    )
+    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--model", default="deepseek",
+                        help="Key into MODEL_ROUTING_CONFIGS.")
+    parser.add_argument("--dp-size", type=int, default=2)
+    parser.add_argument("--prompts-per-rank", type=int, default=32)
+    parser.add_argument("--warmup-per-rank", type=int, default=4)
+    parser.add_argument("--max-tokens", type=int, default=256)
+    parser.add_argument("--max-num-seqs", type=int, default=32)
+    parser.add_argument("--laser-max-candidates", type=int, default=None)
+    parser.add_argument("--laser-m-choices", type=int, default=None,
+                        help="Default: first entry of the model's "
+                        "candidate_m_values (e.g. deepseek -> 22).")
+    parser.add_argument("--t-fix", type=float, default=None)
+    parser.add_argument("--master-port-base", type=int, default=13245)
+    parser.add_argument("--no-nsys", action="store_true",
+                        help="Run measurement stages without nsys (debug).")
+    parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
+    return parser.parse_args()
+
+
+def model_config(args: argparse.Namespace) -> dict:
+    cfg = MODEL_ROUTING_CONFIGS.get(args.model)
+    if cfg is None:
+        raise SystemExit(f"Unknown model key {args.model!r}; choose from "
+                         f"{sorted(MODEL_ROUTING_CONFIGS)}")
+    return cfg
+
+
+def laser_config_json(args: argparse.Namespace) -> str:
+    cfg = model_config(args)
+    common = cfg["laser_common_params"]
+    stage_params = cfg["laser_stage_params"]["early"]
+    laser = build_server_laser_config(
+        max_candidates=args.laser_max_candidates or common["max_candidates"],
+        m_choices=args.laser_m_choices or cfg["candidate_m_values"][0],
+        epsilon_high=stage_params.get("epsilon_high", 1.0),
+        t_fix=args.t_fix if args.t_fix is not None
+        else stage_params.get("t_fix", 0.3),
+        mode="comm-only",
+        chunk_size=common.get("chunk_size"),
+    )
+    return json.dumps(laser)
+
+
+def build_prompts(args: argparse.Namespace) -> None:
+    """Deterministic per-rank prompt shards from cached gsm8k."""
+    from datasets import load_dataset
+
+    per_rank = args.warmup_per_rank + args.prompts_per_rank
+    needed = per_rank * args.dp_size
+    dataset = load_dataset("openai/gsm8k", "main", split="train")
+    questions = [row["question"] for row in dataset.select(range(needed))]
+    args.run_dir.mkdir(parents=True, exist_ok=True)
+    for rank in range(args.dp_size):
+        shard = questions[rank * per_rank:(rank + 1) * per_rank]
+        payload = {
+            "warmup": [f"Question: {q}\nAnswer:" for q in
+                       shard[:args.warmup_per_rank]],
+            "main": [f"Question: {q}\nAnswer:" for q in
+                     shard[args.warmup_per_rank:]],
+        }
+        path = args.run_dir / f"prompts.rank{rank}.json"
+        path.write_text(json.dumps(payload, indent=1), encoding="utf-8")
+        print(f"[driver] wrote {path} "
+              f"({len(payload['warmup'])} warmup, {len(payload['main'])} main)")
+
+
+def spawn_workers(
+    args: argparse.Namespace,
+    stage: str,
+    *,
+    laser: bool,
+    profile: bool,
+    forced: bool,
+    port_offset: int,
+) -> list[Path]:
+    out_dir = args.run_dir / STAGE_DIRS[stage]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg = model_config(args)
+    worker_stage = "record" if stage == "record" else "replay"
+
+    processes = []
+    log_paths = []
+    for rank in range(args.dp_size):
+        env = dict(os.environ)
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+        # EngineCore must be spawned (fork+exec), not forked: nsys does not
+        # trace fork-without-exec children, so a forked EngineCore renders
+        # the whole capture empty. (vllm serve gets spawn implicitly because
+        # its API server initializes CUDA first.)
+        env["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+        if profile:
+            env["VLLM_MOE_NSYS_PROFILE"] = "1"
+            env["VLLM_TORCH_CUDA_PROFILE"] = "1"
+            env["VLLM_DEEPEP_HT_STATS_DIR"] = str(out_dir / "ht_sidecar")
+        if forced:
+            env["VLLM_FORCED_TOKENS_PATH"] = str(
+                args.run_dir / f"recorded_tokens.rank{rank}.json"
+            )
+        command = [
+            sys.executable, str(WORKER),
+            "--rank", str(rank),
+            "--dp-size", str(args.dp_size),
+            "--master-port", str(args.master_port_base + port_offset),
+            "--stage", worker_stage,
+            "--run-dir", str(args.run_dir),
+            "--out-dir", str(out_dir),
+            "--model-path", cfg["model_path"],
+            "--max-tokens", str(args.max_tokens),
+            "--max-num-seqs", str(args.max_num_seqs),
+        ]
+        if laser:
+            command += ["--laser-config-json", laser_config_json(args)]
+        if profile:
+            command.append("--profile")
+        log_path = out_dir / f"worker{rank}.log"
+        log_paths.append(log_path)
+        log = log_path.open("w", encoding="utf-8")
+        print(f"[driver] rank {rank}: {shlex.join(command[:6])} ... "
+              f"-> {log_path}")
+        processes.append((subprocess.Popen(
+            command, env=env, stdout=log, stderr=subprocess.STDOUT
+        ), log))
+
+    failures = 0
+    for rank, (process, log) in enumerate(processes):
+        rc = process.wait()
+        log.close()
+        if rc != 0:
+            failures += 1
+            print(f"[driver] rank {rank} exited rc={rc}; tail of log:")
+            print("\n".join(
+                log_paths[rank].read_text(encoding="utf-8").splitlines()[-25:]
+            ))
+    if failures:
+        raise SystemExit(f"{stage}: {failures} worker(s) failed")
+    return log_paths
+
+
+def write_run_meta(args: argparse.Namespace, stage: str,
+                   log_paths: list[Path]) -> None:
+    """Determinism checklist: aggregate worker metadata + log scans."""
+    out_dir = args.run_dir / STAGE_DIRS[stage]
+    preemptions = 0
+    cudagraph_lines: list[str] = []
+    for path in log_paths:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        preemptions += len(re.findall(r"[Pp]reempt", text))
+        cudagraph_lines += re.findall(r"cudagraph_mode[^,\n]*", text)[:2]
+    workers = {}
+    for rank in range(args.dp_size):
+        meta_path = out_dir / f"worker_meta.rank{rank}.json"
+        if meta_path.exists():
+            workers[rank] = json.loads(meta_path.read_text(encoding="utf-8"))
+    replay_mismatches = sum(
+        w.get("replay_check", {}).get("mismatched_requests", 0)
+        for w in workers.values()
+    )
+    meta = {
+        "stage": stage,
+        "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+        "preemptions": preemptions,
+        "replay_mismatched_requests": replay_mismatches,
+        "cudagraph_mode_log_lines": cudagraph_lines[:4],
+        "workers": workers,
+    }
+    path = out_dir / "run_meta.json"
+    path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    print(f"[driver] {stage}: preemption log hits={preemptions}, "
+          f"replay mismatches={replay_mismatches} -> {path}")
+
+
+def run_stage(args: argparse.Namespace, stage: str) -> None:
+    laser = stage == "replay-laser"
+    profile = stage != "record"
+    forced = stage != "record"
+    if profile and not args.no_nsys and not args.inner:
+        # Re-exec this stage under one nsys session so both DP worker
+        # processes share a timebase (required for cross-rank skew).
+        out_dir = args.run_dir / STAGE_DIRS[stage]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        command = [
+            *NSYS_ARGS,
+            f"--output={out_dir / 'trace'}",
+            sys.executable, str(Path(__file__).resolve()),
+            "--stage", stage,
+            "--run-dir", str(args.run_dir),
+            "--model", args.model,
+            "--dp-size", str(args.dp_size),
+            "--prompts-per-rank", str(args.prompts_per_rank),
+            "--warmup-per-rank", str(args.warmup_per_rank),
+            "--max-tokens", str(args.max_tokens),
+            "--max-num-seqs", str(args.max_num_seqs),
+            "--master-port-base", str(args.master_port_base),
+            "--inner",
+        ]
+        if args.laser_max_candidates:
+            command += ["--laser-max-candidates", str(args.laser_max_candidates)]
+        if args.laser_m_choices:
+            command += ["--laser-m-choices", str(args.laser_m_choices)]
+        if args.t_fix is not None:
+            command += ["--t-fix", str(args.t_fix)]
+        print(f"[driver] nsys wrap: {shlex.join(command[:3])} ...")
+        subprocess.run(command, check=True)
+        return
+    port_offset = {"record": 0, "replay-base": 1, "replay-laser": 2}[stage]
+    logs = spawn_workers(
+        args, stage, laser=laser, profile=profile, forced=forced,
+        port_offset=port_offset,
+    )
+    write_run_meta(args, stage, logs)
+
+
+def find_trace(out_dir: Path) -> Path:
+    candidates = sorted(out_dir.glob("trace*.sqlite")) or sorted(
+        out_dir.glob("trace*.nsys-rep")
+    )
+    if not candidates:
+        raise SystemExit(f"No nsys trace found under {out_dir}")
+    return candidates[-1]
+
+
+def run_analysis(args: argparse.Namespace) -> None:
+    base_dir = args.run_dir / STAGE_DIRS["replay-base"]
+    laser_dir = args.run_dir / STAGE_DIRS["replay-laser"]
+    out_dir = args.run_dir / "analysis"
+    command = [
+        sys.executable, str(ANALYZER),
+        f"A={find_trace(base_dir)}",
+        f"B={find_trace(laser_dir)}",
+        "--paired",
+        "--paired-json", str(out_dir / "paired.json"),
+        "--sidecar", f"A={base_dir / 'ht_sidecar'}",
+        "--sidecar", f"B={laser_dir / 'ht_sidecar'}",
+        "--run-meta", f"A={base_dir / 'run_meta.json'}",
+        "--run-meta", f"B={laser_dir / 'run_meta.json'}",
+        "--intervals-outdir", str(out_dir),
+        "--json-output", str(out_dir / "summary.json"),
+        "--output", str(out_dir / "summary.txt"),
+    ]
+    print(f"[driver] analyze: {shlex.join(command)}")
+    subprocess.run(command, check=True)
+
+
+def main() -> None:
+    args = parse_args()
+    args.run_dir = args.run_dir.resolve()
+    stages = ([args.stage] if args.stage != "all" else
+              ["prompts", "record", "replay-base", "replay-laser", "analyze"])
+    for stage in stages:
+        print(f"\n[driver] ===== stage: {stage} =====")
+        if stage == "prompts":
+            build_prompts(args)
+        elif stage == "analyze":
+            run_analysis(args)
+        else:
+            run_stage(args, stage)
+
+
+if __name__ == "__main__":
+    main()

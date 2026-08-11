@@ -16,8 +16,8 @@ from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
-from vllm.model_executor.layers.fused_moe.phase_timer import (
-    get_moe_phase_timer,
+from vllm.model_executor.layers.fused_moe.phase_annotator import (
+    get_moe_nsys_annotator,
 )
 from vllm.model_executor.layers.fused_moe.utils import (
     _resize_cache,
@@ -801,8 +801,13 @@ class FusedMoEModularKernel(torch.nn.Module):
         self.shared_experts = shared_experts
         self.shared_experts_stream = shared_experts_stream
         self.layer_name = layer_name
-        self._moe_phase_timer = get_moe_phase_timer()
-        self._dbo_timing_warned = False
+        # Expose the layer identity to the prepare/finalize backend (one
+        # instance per layer) for per-layer sidecar logging, e.g.
+        # deepep_ht_stats_logger.
+        if layer_name is not None:
+            prepare_finalize.layer_name = layer_name
+        self._moe_nsys_annotator = get_moe_nsys_annotator()
+        self._dbo_nsys_warned = False
 
         self._post_init_setup()
         assert (
@@ -1369,15 +1374,15 @@ class FusedMoEModularKernel(torch.nn.Module):
         else:
             output = torch.zeros_like(hidden_states)
 
-        timer = self._moe_phase_timer
-        if timer is not None and dbo_enabled():
-            if not self._dbo_timing_warned:
+        annotator = self._moe_nsys_annotator
+        if annotator is not None and dbo_enabled():
+            if not self._dbo_nsys_warned:
                 logger.warning(
-                    "MoE phase timing is disabled under dual batch overlap; "
-                    "phase brackets would not surround the collectives."
+                    "MoE Nsight phase annotations are disabled under dual "
+                    "batch overlap; ranges would not surround the collectives."
                 )
-                self._dbo_timing_warned = True
-            timer = None
+                self._dbo_nsys_warned = True
+            annotator = None
 
         use_shared_experts_stream, hidden_states_clone = (
             self._maybe_setup_shared_experts_stream(hidden_states)
@@ -1500,10 +1505,10 @@ class FusedMoEModularKernel(torch.nn.Module):
                 assert output_chunk is not None
 
                 with (
-                    timer.time(
-                        "dispatch", self.layer_name, hidden_states_chunk.size(0)
+                    annotator.phase(
+                        "dispatch", self.layer_name
                     )
-                    if timer is not None
+                    if annotator is not None
                     else _NULL_CTX
                 ):
                     (
@@ -1522,10 +1527,10 @@ class FusedMoEModularKernel(torch.nn.Module):
                     )
 
                 with (
-                    timer.time(
-                        "compute", self.layer_name, hidden_states_chunk.size(0)
+                    annotator.phase(
+                        "compute", self.layer_name
                     )
-                    if timer is not None
+                    if annotator is not None
                     else _NULL_CTX
                 ):
                     fused_out = self._fused_experts(
@@ -1545,10 +1550,10 @@ class FusedMoEModularKernel(torch.nn.Module):
                     )
 
                 with (
-                    timer.time(
-                        "combine", self.layer_name, hidden_states_chunk.size(0)
+                    annotator.phase(
+                        "combine", self.layer_name
                     )
-                    if timer is not None
+                    if annotator is not None
                     else _NULL_CTX
                 ):
                     finalized = self._finalize(
@@ -1584,8 +1589,8 @@ class FusedMoEModularKernel(torch.nn.Module):
             return torch.cat(shared_output_chunks, dim=0), output
 
         with (
-            timer.time("dispatch", self.layer_name, hidden_states.size(0))
-            if timer is not None
+            annotator.phase("dispatch", self.layer_name)
+            if annotator is not None
             else _NULL_CTX
         ):
             a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = (
@@ -1600,8 +1605,8 @@ class FusedMoEModularKernel(torch.nn.Module):
             )
 
         with (
-            timer.time("compute", self.layer_name, hidden_states.size(0))
-            if timer is not None
+            annotator.phase("compute", self.layer_name)
+            if annotator is not None
             else _NULL_CTX
         ):
             fused_out = self._fused_experts(
@@ -1621,8 +1626,8 @@ class FusedMoEModularKernel(torch.nn.Module):
             )
 
         with (
-            timer.time("combine", self.layer_name, hidden_states.size(0))
-            if timer is not None
+            annotator.phase("combine", self.layer_name)
+            if annotator is not None
             else _NULL_CTX
         ):
             return self._finalize(

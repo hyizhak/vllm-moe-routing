@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Per-DP-rank worker for the workload-controlled MoE A/B experiment.
+
+Launched (one process per DP rank) by run_controlled_ab.py, following the
+external-DP pattern of examples/offline_inference/data_parallel.py: DP group
+membership comes from VLLM_DP_* environment variables set by the driver, and
+each rank owns a fixed prompt shard read from the run directory — so the
+request -> rank assignment is deterministic by construction.
+
+Stages:
+  record  — free-running baseline router; writes every request's emitted
+            token ids to recorded_tokens.rank{R}.json.
+  replay  — the driver sets VLLM_FORCED_TOKENS_PATH to the recording; the
+            replay hook in vllm forces emitted tokens, so both routers see
+            identical inputs at every step. Verifies emitted == recorded.
+
+The measured window (main batch) is bracketed with torch.cuda.profiler
+start/stop so nsys (--capture-range=cudaProfilerApi) captures exactly the
+warm, steady phase; warmup requests run before the window.
+
+Determinism knobs (enforced here, logged to worker_meta):
+  temperature=0, fixed seed, ignore_eos=True with fixed max_tokens,
+  enforce_eager=True, prefix caching off, fixed max_num_seqs, all prompts
+  submitted upfront in file order.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rank", type=int, required=True)
+    parser.add_argument("--dp-size", type=int, default=2)
+    parser.add_argument("--master-ip", default="127.0.0.1")
+    parser.add_argument("--master-port", type=int, required=True)
+    parser.add_argument("--stage", choices=("record", "replay"), required=True)
+    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True,
+                        help="Stage directory for this run's outputs.")
+    parser.add_argument("--model-path", required=True)
+    parser.add_argument("--laser-config-json", default=None,
+                        help="JSON for additional_config['laser_configs']; "
+                        "absent = baseline top-k router.")
+    parser.add_argument("--max-tokens", type=int, default=256)
+    parser.add_argument("--warmup-max-tokens", type=int, default=8)
+    parser.add_argument("--max-num-seqs", type=int, default=32)
+    parser.add_argument("--max-model-len", type=int, default=2048)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.85)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--profile", action="store_true",
+                        help="Bracket the main batch with cudaProfiler "
+                        "start/stop for the nsys capture range.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+
+    # DP group membership must be in the environment before vllm is imported.
+    os.environ["VLLM_DP_RANK"] = str(args.rank)
+    os.environ["VLLM_DP_RANK_LOCAL"] = str(args.rank)
+    os.environ["VLLM_DP_SIZE"] = str(args.dp_size)
+    os.environ["VLLM_DP_MASTER_IP"] = args.master_ip
+    os.environ["VLLM_DP_MASTER_PORT"] = str(args.master_port)
+
+    import torch
+    import vllm
+    from vllm import LLM, SamplingParams
+
+    prompts_path = args.run_dir / f"prompts.rank{args.rank}.json"
+    prompts = json.loads(prompts_path.read_text(encoding="utf-8"))
+    warmup_prompts: list[str] = prompts["warmup"]
+    main_prompts: list[str] = prompts["main"]
+    prompts_sha = hashlib.sha256(
+        prompts_path.read_bytes()
+    ).hexdigest()
+
+    engine_kwargs: dict = dict(
+        model=args.model_path,
+        trust_remote_code=True,
+        enable_expert_parallel=True,
+        all2all_backend="deepep_high_throughput",
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        max_num_seqs=args.max_num_seqs,
+        max_model_len=args.max_model_len,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        seed=args.seed,
+    )
+    if args.laser_config_json:
+        engine_kwargs["additional_config"] = {
+            "laser_configs": json.loads(args.laser_config_json)
+        }
+
+    llm = LLM(**engine_kwargs)
+
+    greedy = dict(temperature=0.0, ignore_eos=True)
+    warmup_params = SamplingParams(max_tokens=args.warmup_max_tokens, **greedy)
+    main_params = SamplingParams(max_tokens=args.max_tokens, **greedy)
+
+    print(f"[worker{args.rank}] warmup: {len(warmup_prompts)} prompts",
+          flush=True)
+    warmup_outputs = llm.generate(warmup_prompts, warmup_params)
+
+    print(f"[worker{args.rank}] main: {len(main_prompts)} prompts "
+          f"(profile={args.profile})", flush=True)
+    if args.profile:
+        # Requires VLLM_TORCH_CUDA_PROFILE=1 (set by the driver): forwards
+        # to cudaProfilerStart INSIDE the EngineCore process, where the GPU
+        # work lives — this is what opens the nsys capture range.
+        llm.start_profile()
+    main_outputs = llm.generate(main_prompts, main_params)
+    if args.profile:
+        llm.stop_profile()
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    recorded: dict[str, list[int]] = {}
+    for output in (*warmup_outputs, *main_outputs):
+        recorded[output.request_id] = list(output.outputs[0].token_ids)
+
+    if args.stage == "record":
+        payload = {
+            "version": 1,
+            "model": args.model_path,
+            "dp_rank": args.rank,
+            "prompts_sha256": prompts_sha,
+            "requests": recorded,
+        }
+        out = args.run_dir / f"recorded_tokens.rank{args.rank}.json"
+        out.write_text(json.dumps(payload), encoding="utf-8")
+        print(f"[worker{args.rank}] recorded {len(recorded)} requests -> {out}",
+              flush=True)
+        check = {"stage": "record", "mismatched_requests": 0}
+    else:
+        reference_path = Path(os.environ["VLLM_FORCED_TOKENS_PATH"])
+        reference = json.loads(reference_path.read_text(encoding="utf-8"))
+        if reference.get("prompts_sha256") not in (None, prompts_sha):
+            print(f"[worker{args.rank}] FATAL: prompt file hash differs from "
+                  "the recording run", flush=True)
+            return 2
+        mismatches = 0
+        lengths = 0
+        for request_id, tokens in reference["requests"].items():
+            got = recorded.get(request_id)
+            if got is None or list(map(int, got)) != list(map(int, tokens)):
+                mismatches += 1
+                if got is not None and len(got) != len(tokens):
+                    lengths += 1
+        check = {
+            "stage": "replay",
+            "reference": str(reference_path),
+            "reference_requests": len(reference["requests"]),
+            "mismatched_requests": mismatches,
+            "length_mismatches": lengths,
+        }
+        print(f"[worker{args.rank}] replay fidelity: "
+              f"{mismatches} mismatched requests "
+              f"of {len(reference['requests'])}", flush=True)
+
+    # Engine/config snapshot for the determinism checklist.
+    meta: dict = {
+        "rank": args.rank,
+        "stage": args.stage,
+        "vllm_version": getattr(vllm, "__version__", "?"),
+        "torch_version": torch.__version__,
+        "model": args.model_path,
+        "laser": bool(args.laser_config_json),
+        "prompts_sha256": prompts_sha,
+        "sampling": {
+            "temperature": 0.0,
+            "ignore_eos": True,
+            "max_tokens": args.max_tokens,
+            "warmup_max_tokens": args.warmup_max_tokens,
+            "seed": args.seed,
+        },
+        "engine": {
+            "enforce_eager": True,
+            "enable_prefix_caching": False,
+            "max_num_seqs": args.max_num_seqs,
+            "max_model_len": args.max_model_len,
+            "gpu_memory_utilization": args.gpu_memory_utilization,
+            "all2all_backend": "deepep_high_throughput",
+            "dp_size": args.dp_size,
+        },
+        "replay_check": check,
+        "n_warmup": len(warmup_prompts),
+        "n_main": len(main_prompts),
+    }
+    try:
+        vcfg = llm.llm_engine.vllm_config
+        meta["resolved"] = {
+            "cudagraph_mode": str(vcfg.compilation_config.cudagraph_mode),
+            "data_parallel_size": vcfg.parallel_config.data_parallel_size,
+            "enable_expert_parallel": (
+                vcfg.parallel_config.enable_expert_parallel
+            ),
+            "all2all_backend": str(
+                getattr(vcfg.parallel_config, "all2all_backend", "?")
+            ),
+            "max_num_batched_tokens": (
+                vcfg.scheduler_config.max_num_batched_tokens
+            ),
+        }
+    except Exception as exc:  # engine internals moved; not fatal
+        meta["resolved"] = {"error": repr(exc)}
+
+    meta_path = args.out_dir / f"worker_meta.rank{args.rank}.json"
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    print(f"[worker{args.rank}] meta -> {meta_path}", flush=True)
+    return 0 if check["mismatched_requests"] == 0 else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
