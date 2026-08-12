@@ -351,15 +351,26 @@ def test_strategy_arms_parse_and_validate() -> None:
                 {"ema_lambda": 0.0},
                 {"ema_lambda": 1.0},
                 {"ema_lambda": 0.0, "post_balance_factor": 1.25},
+                {"ema_lambda": 0.0, "locality_scale": 0.0},
+                {"ema_lambda": 1.0, "load_decay": 0.5},
             ]
         }
     )
-    # Normalized to (ema_lambda, factor_or_None) tuples.
-    assert cfg.strategy_arms == ((0.0, None), (1.0, None), (0.0, 1.25))
+    # Normalized to (ema_lambda, factor_or_None, scale, decay_or_None).
+    assert cfg.strategy_arms == (
+        (0.0, None, 1.0, None),
+        (1.0, None, 1.0, None),
+        (0.0, 1.25, 1.0, None),
+        (0.0, None, 0.0, None),
+        (1.0, None, 1.0, 0.5),
+    )
 
     for bad in (
         [{"post_balance_factor": 0.5}],              # factor < 1.0
         [{"ema_lambda": -1.0}],                      # lambda < 0
+        [{"locality_scale": -0.5}],                  # scale < 0
+        [{"load_decay": 1.0}],                       # decay not in [0, 1)
+        [{"load_decay": -0.1}],                      # decay < 0
         [{"unknown": 1}],                            # unknown key
         [],                                          # empty
         [{"ema_lambda": 0.0}, {"ema_lambda": 0.0}],  # duplicate
@@ -394,6 +405,106 @@ def test_strategy_arms_apply_sets_ema_and_capacity() -> None:
     tuner._apply(1)
     assert layer.applied[-1] == 0.0
     assert layer.capacities[-1] == 1.25
+
+
+class _FakeRichLayer(_FakePBLayer):
+    """Layer that also accepts locality-scale and EMA-decay arm targets."""
+
+    _laser_locality_scale_tuned = True
+    _laser_ema_decay_tuned = True
+    _laser_config_ema_decay = 0.9
+    laser_locality_enabled = True
+
+    def __init__(self, continuous: bool = True) -> None:
+        super().__init__(continuous=continuous)
+        self.scales: list[float] = []
+        self.decays: list[float] = []
+
+    def _laser_set_locality_scale(self, value: float) -> None:
+        self.scales.append(float(value))
+
+    def _laser_set_ema_decay(self, value: float) -> None:
+        self.decays.append(float(value))
+
+
+def test_rich_arms_apply_scale_and_decay() -> None:
+    cfg = LaserTunerConfig.from_dict(
+        {
+            "strategy_arms": [
+                {"ema_lambda": 1.0},                          # config decay
+                {"ema_lambda": 1.0, "load_decay": 0.5},
+                {"ema_lambda": 0.0, "locality_scale": 0.0},
+                {"ema_lambda": 0.0, "locality_scale": 2.0,
+                 "post_balance_factor": 1.25},
+            ],
+            "sync_tp": False,
+        }
+    )
+    tuner = LaserTuner(cfg, clock=_FakeClock())
+    assert tuner.tunes_locality_scale and tuner.tunes_ema_decay
+    layer = _FakeRichLayer()
+    tuner.register_layer(layer)
+
+    tuner._apply(0)
+    # Arm without an explicit decay runs the layer's config decay, so a
+    # previous arm's override can never leak.
+    assert layer.decays[-1] == 0.9
+    assert layer.scales[-1] == 1.0
+
+    tuner._apply(1)
+    assert layer.decays[-1] == 0.5
+
+    tuner._apply(2)
+    assert layer.scales[-1] == 0.0
+    assert layer.decays[-1] == 0.9
+
+    tuner._apply(3)
+    assert layer.scales[-1] == 2.0
+    assert layer.capacities[-1] == 1.25
+
+    labels = [tuner._arm_label(i) for i in range(4)]
+    assert labels == [
+        "l1/pb_off",
+        "l1/pb_off/d0.5",
+        "l0/pb_off/ls0",
+        "l0/pb1.25/ls2",
+    ]
+
+
+def test_rich_arm_deactivation_restores_scale_and_decay() -> None:
+    cfg = LaserTunerConfig.from_dict(
+        {
+            "strategy_arms": [
+                {"ema_lambda": 0.0, "locality_scale": 2.0},
+                {"ema_lambda": 1.0, "load_decay": 0.5},
+            ],
+            "sync_tp": False,
+        }
+    )
+    tuner = LaserTuner(cfg, clock=_FakeClock())
+    layer = _FakeRichLayer()
+    tuner.register_layer(layer)
+    tuner._apply(1)
+    tuner._deactivate("test")
+    assert layer.scales[-1] == 1.0
+    assert layer.decays[-1] == 0.9  # config decay
+
+
+def test_scale_only_arms_register_locality_layer_without_continuous() -> None:
+    cfg = LaserTunerConfig.from_dict(
+        {
+            "strategy_arms": [
+                {"ema_lambda": 0.0},
+                {"ema_lambda": 0.0, "locality_scale": 0.0},
+            ],
+            "sync_tp": False,
+        }
+    )
+    tuner = LaserTuner(cfg, clock=_FakeClock())
+    assert not tuner.tunes_post_balance
+    layer = _FakeRichLayer(continuous=False)
+    tuner.register_layer(layer)
+    assert tuner._layers  # locality-enabled layer registered via scale arms
 
 
 def test_legacy_arms_do_not_touch_post_balance() -> None:

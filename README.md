@@ -315,6 +315,28 @@ Add these keys alongside `laser_configs` inside `additional_config`.
 }
 ```
 
+### Monitored tuner runs (timestamped routing stats + timeline figure)
+
+`experiments/run_tuner_monitored.py` launches a tuner-mode server and captures the whole
+run as time-aligned JSONL streams, then renders a stacked timeline figure
+(`experiments/plot_tuner_timeline.py`): applied arm per DP rank, throughput, TTFT /
+inter-token latency, queue depth, EP-rank load imbalance, remote-assignment fraction,
+and mean token fan-out, with arm switches shaded behind every panel.
+
+```bash
+python experiments/run_tuner_monitored.py --model deepseek \
+    --data-parallel-size 8 --arrival-rates 40 80 40 --request-duration 120
+# -> experiments/tuner_monitor_runs/<stamp>-deepseek/tuner_timeline.png
+```
+
+The routing stats come from `laser_configs.log_routing_stats` +
+`additional_config.laser_stats_log` — cumulative float64 device counters derived from
+the FINAL routed `topk_ids` (graph-safe tensor ops), sampled between engine steps with
+wall-clock timestamps. Unlike `log_metrics`, this does **not** disable the comm-only
+single-launch fast path (which post-balancing and the tuner's arms require), so the
+monitored run exercises exactly the production routing path. Load phases run
+back-to-back against one server, so tuner posteriors persist across load shifts.
+
 ## Notes
 
 - This repository is based on vLLM; LASER integrates directly into the fused MoE execution path (CUDA/Triton with Python fallback).

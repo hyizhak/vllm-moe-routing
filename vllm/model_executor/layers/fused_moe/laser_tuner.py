@@ -113,10 +113,23 @@ class _StrategyArm:
     `post_balance_capacity` feeds laser_post_balance_capacity. A None capacity
     means "leave post-balancing untouched" (legacy lambda-only arm); +inf means
     post-balancing is enabled-but-off for this arm; a finite value >= 1 is a
-    live capacity factor."""
+    live capacity factor.
+
+    `locality_scale` multiplies the comm-cost buffers (laser_comm_base_costs /
+    laser_locality_costs) relative to their config baseline: 1.0 = untouched,
+    0.0 = comm term off. Only meaningful under comm_cost_continuous, where the
+    comm term is summed with the load term before quantization — in ordinal
+    tier mode any positive scale is order-preserving and behaves like 1.0.
+
+    `load_decay` overrides the cross-step load-EMA decay for the arm (device
+    buffer, like lambda); None leaves the config decay untouched. Only bites
+    when some arm also sets a positive lambda (otherwise the EMA is never
+    read)."""
 
     ema_lambda: float
     post_balance_capacity: float | None
+    locality_scale: float = 1.0
+    load_decay: float | None = None
 
 
 @dataclass
@@ -128,14 +141,21 @@ class LaserTunerConfig:
     # load_ema_weight values to tune over. Keep 0.0 (comm-only baseline)
     # in the set so the tuner can always fall back to it.
     arms: tuple[float, ...] = (0.0, 0.5, 1.0, 2.0, 4.0)
-    # Strategy arms: when set, OVERRIDES `arms` and tunes over combinations of
-    # (ema_lambda, post_balance_factor) rather than lambda alone, so the bandit
-    # can pick among comm-only / EMA / post-balance strategies per context.
-    # Each entry is {"ema_lambda": float >= 0 (default 0), "post_balance_factor":
-    # float >= 1 or omitted}: an omitted factor = post-balancing OFF for that
-    # arm, a value = post-balancing at that capacity. Stored normalized as
-    # (ema_lambda, factor_or_None) tuples.
-    strategy_arms: tuple[tuple[float, float | None], ...] | None = None
+    # Strategy arms: when set, OVERRIDES `arms` and tunes over combinations
+    # of (ema_lambda, post_balance_factor, locality_scale, load_decay)
+    # rather than lambda alone, so the bandit can pick among comm-only /
+    # EMA / post-balance / comm-weighting strategies per context. Each
+    # entry is a dict with optional keys:
+    #   ema_lambda          float >= 0, default 0
+    #   post_balance_factor float >= 1, omitted = post-balancing OFF
+    #   locality_scale      float >= 0, default 1.0 (comm term multiplier;
+    #                       meaningful under comm_cost_continuous)
+    #   load_decay          float in [0, 1), omitted = config decay
+    # Stored normalized as (lambda, factor_or_None, scale, decay_or_None)
+    # tuples.
+    strategy_arms: (
+        tuple[tuple[float, float | None, float, float | None], ...] | None
+    ) = None
     # Steps per epoch: the arm is held fixed for this many engine steps.
     interval_steps: int = 64
     # Steps to leave the config's own load_ema_weight untouched before
@@ -198,19 +218,24 @@ class LaserTunerConfig:
                     "arm's ema_lambda, so a separate arms list would be "
                     "silently ignored"
                 )
-            parsed: list[tuple[float, float | None]] = []
+            arm_keys = {
+                "ema_lambda",
+                "post_balance_factor",
+                "locality_scale",
+                "load_decay",
+            }
+            parsed: list[tuple[float, float | None, float, float | None]] = []
             for entry in kwargs["strategy_arms"]:
                 if not isinstance(entry, dict):
                     raise ValueError(
-                        "laser_tuner.strategy_arms entries must be dicts with "
-                        f"'ema_lambda'/'post_balance_factor', got {entry!r}"
+                        "laser_tuner.strategy_arms entries must be dicts "
+                        f"with keys {sorted(arm_keys)}, got {entry!r}"
                     )
-                unknown_keys = set(entry) - {"ema_lambda", "post_balance_factor"}
+                unknown_keys = set(entry) - arm_keys
                 if unknown_keys:
                     raise ValueError(
                         "laser_tuner.strategy_arms entry has unknown keys "
-                        f"{sorted(unknown_keys)}; valid: ema_lambda, "
-                        "post_balance_factor"
+                        f"{sorted(unknown_keys)}; valid: {sorted(arm_keys)}"
                     )
                 lam = float(entry.get("ema_lambda", 0.0))
                 if lam < 0.0:
@@ -225,7 +250,21 @@ class LaserTunerConfig:
                             "strategy_arms post_balance_factor must be >= 1.0, "
                             f"got {factor}"
                         )
-                parsed.append((lam, factor))
+                scale = float(entry.get("locality_scale", 1.0))
+                if scale < 0.0:
+                    raise ValueError(
+                        f"strategy_arms locality_scale must be >= 0, got "
+                        f"{scale}"
+                    )
+                decay = entry.get("load_decay", None)
+                if decay is not None:
+                    decay = float(decay)
+                    if not 0.0 <= decay < 1.0:
+                        raise ValueError(
+                            "strategy_arms load_decay must be in [0, 1), "
+                            f"got {decay}"
+                        )
+                parsed.append((lam, factor, scale, decay))
             if not parsed:
                 raise ValueError("laser_tuner.strategy_arms must be non-empty")
             if len(set(parsed)) != len(parsed):
@@ -337,8 +376,10 @@ class LaserTuner:
                     post_balance_capacity=(
                         factor if factor is not None else float("inf")
                     ),
+                    locality_scale=scale,
+                    load_decay=decay,
                 )
-                for (lam, factor) in config.strategy_arms
+                for (lam, factor, scale, decay) in config.strategy_arms
             ]
         else:
             self._arms = [
@@ -358,6 +399,15 @@ class LaserTuner:
         # (e.g. pb-off vs pb-on arbitration) never read the EMA term, so
         # layers can skip the per-step EMA update + cost assembly.
         self._tunes_lambda = any(a.ema_lambda > 0.0 for a in self._arms)
+        # True iff some arm rescales the comm-cost term / overrides the EMA
+        # decay; layers only rebase cost buffers or take the buffer-driven
+        # decay path when the corresponding dimension is actually tuned.
+        self._tunes_locality_scale = any(
+            a.locality_scale != 1.0 for a in self._arms
+        )
+        self._tunes_ema_decay = any(
+            a.load_decay is not None for a in self._arms
+        )
         self._round_robin = list(range(self._num_arms)) * int(
             config.round_robin_rounds
         )
@@ -395,6 +445,19 @@ class LaserTuner:
         EMA update + integrated cost assembly in the captured step."""
         return self._tunes_lambda
 
+    @property
+    def tunes_locality_scale(self) -> bool:
+        """Whether any arm rescales the comm-cost term (locality_scale !=
+        1.0). Layers snapshot their cost-buffer baselines only when this
+        holds."""
+        return self._tunes_locality_scale
+
+    @property
+    def tunes_ema_decay(self) -> bool:
+        """Whether any arm overrides the load-EMA decay. Layers switch the
+        EMA update to the buffer-driven decay path only when this holds."""
+        return self._tunes_ema_decay
+
     def register_layer(self, layer) -> None:
         """Called by each LASER layer at init. A layer is tunable if its cost
         is continuous (so lambda arms bite) OR the tuner tunes post-balancing
@@ -410,7 +473,12 @@ class LaserTuner:
             return
         continuous = bool(getattr(layer, "_laser_comm_cost_continuous", False))
         pb_capable = bool(getattr(layer, "_laser_post_balance_capable", False))
-        if not (continuous or (self._tunes_post_balance and pb_capable)):
+        locality_on = bool(getattr(layer, "laser_locality_enabled", False))
+        if not (
+            continuous
+            or (self._tunes_post_balance and pb_capable)
+            or (self._tunes_locality_scale and locality_on)
+        ):
             return
         try:
             parallel = getattr(
@@ -483,6 +551,14 @@ class LaserTuner:
                     layer._laser_set_ema_weight(float(resolve()))
                 if getattr(layer, "_laser_post_balance_tuned", False):
                     layer._laser_set_post_balance_capacity(float("inf"))
+                if getattr(layer, "_laser_locality_scale_tuned", False):
+                    layer._laser_set_locality_scale(1.0)
+                if getattr(layer, "_laser_ema_decay_tuned", False):
+                    layer._laser_set_ema_decay(
+                        float(
+                            getattr(layer, "_laser_config_ema_decay", 0.9)
+                        )
+                    )
             except Exception:
                 logger.warning(
                     "LASER tuner: failed to restore a layer's baseline "
@@ -711,6 +787,20 @@ class LaserTuner:
                 layer._laser_set_post_balance_capacity(
                     arm.post_balance_capacity
                 )
+            if self._tunes_locality_scale and getattr(
+                layer, "_laser_locality_scale_tuned", False
+            ):
+                layer._laser_set_locality_scale(arm.locality_scale)
+            if self._tunes_ema_decay and getattr(
+                layer, "_laser_ema_decay_tuned", False
+            ):
+                # Arms without an explicit decay run the config decay, so
+                # a decay override never leaks across arms.
+                layer._laser_set_ema_decay(
+                    arm.load_decay
+                    if arm.load_decay is not None
+                    else float(getattr(layer, "_laser_config_ema_decay", 0.9))
+                )
             alive.append(ref)
         self._layers = alive
         if not alive:
@@ -732,11 +822,17 @@ class LaserTuner:
 
     def _arm_label(self, arm_idx: int) -> str:
         arm = self._arms[arm_idx]
-        if arm.post_balance_capacity is None:
-            return f"l{arm.ema_lambda:g}"
-        if not math.isfinite(arm.post_balance_capacity):
-            return f"l{arm.ema_lambda:g}/pb_off"
-        return f"l{arm.ema_lambda:g}/pb{arm.post_balance_capacity:g}"
+        label = f"l{arm.ema_lambda:g}"
+        if arm.post_balance_capacity is not None:
+            if math.isfinite(arm.post_balance_capacity):
+                label += f"/pb{arm.post_balance_capacity:g}"
+            else:
+                label += "/pb_off"
+        if arm.locality_scale != 1.0:
+            label += f"/ls{arm.locality_scale:g}"
+        if arm.load_decay is not None:
+            label += f"/d{arm.load_decay:g}"
+        return label
 
     def _log_epoch(self) -> None:
         if not self.config.log_file:
@@ -753,6 +849,9 @@ class LaserTuner:
             except Exception:
                 pass
         record = {
+            # Wall clock so epoch decisions can be time-aligned with the
+            # stats logger, /metrics samples, and the benchmark client.
+            "t": time.time(),
             "step": self._step,
             "epoch": self._epoch,
             "arm": self._applied_arm,

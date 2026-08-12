@@ -2220,6 +2220,11 @@ class LaserRoutingMixin:
     _laser_cost_quantum = 0.0625
     _laser_ema_weight = 0.0
     _laser_ema_decay = 0.9
+    _laser_config_ema_decay = 0.9
+    _laser_ema_decay_tuned = False
+    _laser_ema_decay_buf_ref = None
+    _laser_locality_scale = 1.0
+    _laser_locality_scale_tuned = False
     _laser_ema_enabled = False
     _laser_expert_ep_ranks_ref = None
     _laser_comm_base_costs_ref = None
@@ -2733,6 +2738,25 @@ class LaserRoutingMixin:
                 persistent=False,
             )
         self._laser_post_balance_capacity_ref = None
+        # EMA decay in device memory (mirrors laser_ema_weight) so the
+        # tuner's load_decay arms retarget it without re-capture; only read
+        # by the EMA update when decay is actually tuned (see
+        # _laser_update_load_ema).
+        decay_value = float(getattr(self.laser_config, "load_decay", 0.9))
+        if hasattr(self, "laser_ema_decay"):
+            self.laser_ema_decay.fill_(decay_value)
+        else:
+            self.register_buffer(
+                "laser_ema_decay",
+                torch.full(
+                    (1,),
+                    decay_value,
+                    dtype=torch.float32,
+                    device=self.laser_locality_costs.device,
+                ),
+                persistent=False,
+            )
+        self._laser_ema_decay_buf_ref = None
 
         enable_locality = self._laser_locality_requested()
         use_all2all_kernels = self._laser_use_all2all_kernels()
@@ -2774,6 +2798,14 @@ class LaserRoutingMixin:
             if quantum > 0.0:
                 self.laser_locality_costs.copy_(self.laser_comm_base_costs)
                 self.laser_locality_costs.div_(quantum).round_()
+
+        # Baselines for the tuner's locality_scale arms: pristine copies of
+        # the freshly refreshed cost buffers. Reapply the current scale so
+        # a mid-run refresh (e.g. an expert-map update) keeps the active
+        # arm's rescaling instead of silently reverting it.
+        self._laser_snapshot_locality_bases()
+        if self._laser_locality_scale != 1.0:
+            self._laser_apply_locality_scale()
 
         self._laser_rebuild_routing_plan()
 
@@ -3014,6 +3046,12 @@ class LaserRoutingMixin:
                 f"load_decay must be in [0, 1), got {ema_decay}"
             )
         self._laser_ema_decay = ema_decay
+        # Pristine config decay: what tuner decay arms without an explicit
+        # override run, and what deactivation restores.
+        self._laser_config_ema_decay = ema_decay
+        decay_buf = getattr(self, "laser_ema_decay", None)
+        if decay_buf is not None:
+            decay_buf.fill_(ema_decay)
         # An active tuner with a positive-lambda arm may raise lambda from
         # 0 at any epoch, so the assembly + EMA-update ops must be part of
         # the (captured) step whenever such an arm could tune this layer —
@@ -3236,6 +3274,24 @@ class LaserRoutingMixin:
             if hasattr(self, "laser_post_balance_capacity"):
                 self.laser_post_balance_capacity.fill_(float("inf"))
             self._laser_post_balance_capacity_ref = None
+        # locality_scale arms rewrite the cost buffers from their snapshots;
+        # meaningful whenever the comm term is active (genuinely reweighting
+        # under comm_cost_continuous; only scale-0-vs-positive in ordinal
+        # tier mode — see _laser_set_locality_scale).
+        self._laser_locality_scale_tuned = (
+            pb_tuner is not None
+            and pb_tuner.is_active
+            and getattr(pb_tuner, "tunes_locality_scale", False)
+            and bool(self.laser_locality_enabled)
+        )
+        # load_decay arms take the buffer-driven EMA-update path; inert
+        # unless the EMA term is in the captured step at all.
+        self._laser_ema_decay_tuned = (
+            pb_tuner is not None
+            and pb_tuner.is_active
+            and getattr(pb_tuner, "tunes_ema_decay", False)
+            and self._laser_ema_enabled
+        )
 
     def _laser_use_token_locality(self) -> bool:
         return self._laser_token_locality_possible
@@ -3471,6 +3527,84 @@ class LaserRoutingMixin:
         if buffer is not None:
             buffer.fill_(value)
 
+    def _laser_set_locality_scale(self, value: float) -> None:
+        """Runtime comm-term scale update (tuner locality_scale arms):
+        rewrites the live cost buffers from their pristine baselines, so
+        captured CUDA graphs read the rescaled costs at replay. Must be
+        called outside graph capture/replay. Under comm_cost_continuous
+        the raw comm base is rescaled BEFORE quantization, genuinely
+        reweighting comm vs load; in ordinal tier mode any positive scale
+        is order-preserving (cost lexicographically dominates score), so
+        only 0.0 (comm term off) behaves differently from 1.0."""
+        value = float(value)
+        if value < 0.0:
+            raise ValueError(f"locality_scale must be >= 0, got {value}")
+        self._laser_locality_scale = value
+        self._laser_apply_locality_scale()
+
+    def _laser_apply_locality_scale(self) -> None:
+        """Rebuild the live cost buffers = baseline x current scale. No-op
+        until _laser_snapshot_locality_bases has run (refresh time)."""
+        scale = float(self._laser_locality_scale)
+        comm = getattr(self, "laser_comm_base_costs", None)
+        comm_base = getattr(self, "laser_comm_base_costs_base", None)
+        if comm is not None and comm_base is not None:
+            comm.copy_(comm_base)
+            if scale != 1.0:
+                comm.mul_(scale)
+        costs = getattr(self, "laser_locality_costs", None)
+        costs_base = getattr(self, "laser_locality_costs_base", None)
+        if costs is None or costs_base is None:
+            return
+        if (
+            self._laser_comm_cost_continuous
+            and comm is not None
+            and comm_base is not None
+            and self._laser_cost_quantum > 0.0
+        ):
+            # Mirror _refresh_laser_locality_state's static-bucket
+            # derivation from the (rescaled) raw base.
+            costs.copy_(comm)
+            costs.div_(self._laser_cost_quantum).round_()
+        else:
+            costs.copy_(costs_base)
+            if scale != 1.0:
+                costs.mul_(scale)
+
+    def _laser_snapshot_locality_bases(self) -> None:
+        """Pristine copies of the cost buffers, the baselines that
+        locality_scale arms rescale from. Registered (non-persistent) so
+        they follow module device moves."""
+        for live_name, base_name in (
+            ("laser_locality_costs", "laser_locality_costs_base"),
+            ("laser_comm_base_costs", "laser_comm_base_costs_base"),
+        ):
+            live = getattr(self, live_name, None)
+            if live is None:
+                continue
+            base = getattr(self, base_name, None)
+            if base is not None and base.shape == live.shape:
+                base.copy_(live)
+            else:
+                self.register_buffer(
+                    base_name,
+                    live.detach().clone(),
+                    persistent=False,
+                )
+
+    def _laser_set_ema_decay(self, value: float) -> None:
+        """Runtime load-EMA decay update (tuner load_decay arms). Writes
+        the device buffer the buffer-driven EMA update — including inside
+        captured CUDA graphs — reads at execution time. Must be called
+        outside graph capture/replay."""
+        value = float(value)
+        if not 0.0 <= value < 1.0:
+            raise ValueError(f"load_decay must be in [0, 1), got {value}")
+        self._laser_ema_decay = value
+        buffer = getattr(self, "laser_ema_decay", None)
+        if buffer is not None:
+            buffer.fill_(value)
+
     def _laser_update_load_ema(
         self,
         topk_ids: torch.Tensor,
@@ -3511,9 +3645,28 @@ class LaserRoutingMixin:
         ).narrow(0, 0, num_assignments)
         ones.fill_(1.0)
         counts.scatter_add_(0, flat_ids, ones)
-        decay = self._laser_ema_decay
-        alpha = (1.0 - decay) * num_experts / max(num_assignments, 1)
-        ema.mul_(decay).add_(counts, alpha=alpha)
+        if self._laser_ema_decay_tuned:
+            # Buffer-driven decay (tuner load_decay arms): captured graphs
+            # read the live value at replay, exactly like laser_ema_weight.
+            # ema = d*ema + ((1-d) * E / assignments) * counts, with d from
+            # the device buffer.
+            decay_buf = self._laser_ema_decay_buf_ref
+            if decay_buf is None or decay_buf.device != device:
+                decay_buf = self._laser_runtime_buffer(
+                    "laser_ema_decay",
+                    device,
+                )
+                self._laser_ema_decay_buf_ref = decay_buf
+            ema.mul_(decay_buf)
+            ema.addcmul_(
+                counts,
+                1.0 - decay_buf,
+                value=num_experts / max(num_assignments, 1),
+            )
+        else:
+            decay = self._laser_ema_decay
+            alpha = (1.0 - decay) * num_experts / max(num_assignments, 1)
+            ema.mul_(decay).add_(counts, alpha=alpha)
 
     def _laser_update_routing_stats(
         self,
