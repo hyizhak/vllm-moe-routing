@@ -279,6 +279,8 @@ def build_generation_laser_config(
     enable_comm: bool = False,
     comm_cost_only: bool = False,
     locality_bias: float = 5.0,
+    ema_load: bool = False,
+    load_decay: float | None = None,
 ) -> dict[str, Any]:
     stage_params = deepcopy(model_cfg["laser_stage_params"])
     common_params = model_cfg["laser_common_params"]
@@ -303,6 +305,11 @@ def build_generation_laser_config(
             "locality_bias": locality_bias,
             "comm_cost_only": comm_cost_only,
         })
+
+    if ema_load:
+        config["load_ema_only"] = True
+    if load_decay is not None:
+        config["load_decay"] = load_decay
 
     return config
 
@@ -482,6 +489,49 @@ def first_existing_path(paths: list[str]) -> str | None:
         if os.path.exists(path):
             return path
     return None
+
+
+def oracle_score_json_path(
+    model: str,
+    oracle_mode: str,
+    score_dir: str = "../lm-eval/",
+) -> str | None:
+    """Find the newest all-expert oracle result for a model and mode."""
+    result_mode = {"local": "local", "load": "balanced"}.get(oracle_mode)
+    if result_mode is None:
+        raise ValueError(
+            f"Unknown oracle mode '{oracle_mode}'; expected 'local' or 'load'"
+        )
+
+    for result_root in sorted(
+        Path(score_dir).glob("oracle-runs-*"),
+        reverse=True,
+    ):
+        result_path = (
+            result_root
+            / f"{model}-{result_mode}-all-expert-results"
+            / "results_all_tasks.json"
+        )
+        if result_path.exists():
+            return str(result_path)
+    return None
+
+
+def load_oracle_scores(
+    model: str,
+    dataset_key: str,
+    score_dir: str = "../lm-eval/",
+) -> dict[str, float | None]:
+    """Load local and load-oracle scores for one model/task pair."""
+    scores: dict[str, float | None] = {}
+    for oracle_mode in ("local", "load"):
+        result_path = oracle_score_json_path(model, oracle_mode, score_dir)
+        scores[oracle_mode] = (
+            load_score_from_json(result_path, dataset_key)
+            if result_path is not None
+            else None
+        )
+    return scores
 
 
 def score_json_path_for_setting(

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import atexit
 import os
+from collections import deque
 from collections.abc import Callable
 
 import deep_ep
@@ -10,6 +12,11 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+from vllm.model_executor.layers.fused_moe.deepep_stats_logger import (
+    StagedVectorRing,
+    get_deepep_stats_logger,
+    is_dummy_forward,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
 )
@@ -130,6 +137,29 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         # time. This setting is handled by post_init_setup.
         self.use_ue8m0_dispatch = False
 
+        # Optional token/byte sidecar (VLLM_DEEPEP_STATS_DIR); same row
+        # schema as the HT path. LL never blocks the host, so every
+        # GPU-resident quantity (send counts computed from topk_ids, the
+        # recv expert_num_tokens tensor) is staged through a pinned ring
+        # and rows are drained on later prepare calls / at exit once their
+        # copy events have completed — no sync is ever added to the
+        # measurement path, and both A/B replays pay the identical cost.
+        self._stats_logger = get_deepep_stats_logger()
+        self._stats_seq = 0
+        # One ring per staged field so slot shapes are stable and the
+        # pinned buffers are reused instead of re-page-locked every row.
+        self._stats_rings = (
+            {
+                "send_to_rank": StagedVectorRing(16),
+                "send_per_expert": StagedVectorRing(16),
+                "per_expert": StagedVectorRing(16),
+            }
+            if self._stats_logger is not None
+            else None
+        )
+        self._stats_pending: deque = deque()
+        self._stats_atexit_registered = False
+
     def post_init_setup(self, fused_experts: mk.FusedMoEPermuteExpertsUnpermute):
         if not fused_experts.supports_packed_ue8m0_act_scales():
             # Early exit.
@@ -232,6 +262,170 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
     def supports_async(self) -> bool:
         return True
 
+    # ------------------------------------------------------------------
+    # Token/byte sidecar (VLLM_DEEPEP_STATS_DIR): LL variant of the HT
+    # logging in deepep_ht_prepare_finalize. Zero-sync — see the stats
+    # logger module docstring and StagedVectorRing.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _stats_send_counts(
+        topk_ids: torch.Tensor,
+        num_experts: int,
+        num_local: int,
+        ep_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """GPU-side send stats from the dispatched (physical) topk ids:
+        per-global-expert assignment counts, and deduplicated
+        per-destination-rank token copies (a token counts once per rank
+        however many of its experts live there). Invalid (< 0) slots fall
+        into an overflow bucket that is sliced away."""
+        flat = topk_ids.reshape(-1)
+        safe = torch.where(
+            flat >= 0, flat, torch.full_like(flat, num_experts)
+        )
+        send_per_expert = torch.zeros(
+            num_experts + 1, dtype=torch.int32, device=topk_ids.device
+        )
+        send_per_expert.scatter_add_(
+            0, safe, torch.ones_like(safe, dtype=torch.int32)
+        )
+        # num_experts // num_local == ep_size, so invalid slots land in
+        # the extra one-hot column.
+        rank_ids = (safe // num_local).view(topk_ids.shape)
+        onehot = torch.zeros(
+            topk_ids.size(0),
+            ep_size + 1,
+            dtype=torch.int32,
+            device=topk_ids.device,
+        )
+        onehot.scatter_(1, rank_ids, 1)
+        send_to_rank = onehot[:, :ep_size].sum(dim=0, dtype=torch.int32)
+        return send_per_expert[:num_experts], send_to_rank
+
+    def _stats_begin_row(
+        self,
+        a1: torch.Tensor,
+        dispatch_topk_ids: torch.Tensor,
+        num_experts: int,
+    ) -> dict | None:
+        """Queue a pending sidecar row for this dispatch. Host-known fields
+        are recorded now; GPU-resident vectors are staged and read on later
+        prepare calls (or at exit) once their copy events completed."""
+        if self._stats_logger is None:
+            return None
+        try:
+            self._drain_stats()
+            ep_size = int(
+                getattr(self.buffer, "group_size", self.num_dispatchers_)
+            )
+            num_local = max(num_experts // max(ep_size, 1), 1)
+            send_per_expert, send_to_rank = self._stats_send_counts(
+                dispatch_topk_ids, num_experts, num_local, ep_size
+            )
+            self._stats_seq += 1
+            hidden = int(a1.size(1))
+            if self.use_fp8_dispatch:
+                # fp8 payload + one fp32 scale per 128-element block.
+                token_bytes = hidden + (
+                    hidden // DEEPEP_QUANT_BLOCK_SIZE
+                ) * 4
+            else:
+                token_bytes = hidden * a1.element_size()
+            row = {
+                "fields": {
+                    "seq": self._stats_seq,
+                    "ubatch": dbo_current_ubatch_id(),
+                    "layer": getattr(self, "layer_name", None),
+                    "dummy": is_dummy_forward(),
+                    "ep_rank": int(getattr(self.buffer, "rank", 0)),
+                    "ep_size": ep_size,
+                    "send_rows": int(a1.size(0)),
+                    "hidden": hidden,
+                    "token_bytes": token_bytes,
+                    "topk": int(dispatch_topk_ids.size(1)),
+                },
+                "send_to_rank": self._stats_rings["send_to_rank"].stage(
+                    send_to_rank
+                ),
+                "send_per_expert": self._stats_rings[
+                    "send_per_expert"
+                ].stage(send_per_expert),
+                "per_expert": None,  # attached in _receiver after recv
+            }
+            self._stats_pending.append(row)
+            if len(self._stats_pending) > 32:
+                # Emergency bound; a stuck row logs with None vectors.
+                self._materialize_stats_row(self._stats_pending.popleft())
+            if not self._stats_atexit_registered:
+                self._stats_atexit_registered = True
+                atexit.register(self._drain_stats, wait=True)
+            return row
+        except Exception:
+            logger.warning(
+                "DeepEP LL stats sidecar failed; disabling.", exc_info=True
+            )
+            self._stats_logger = None
+            return None
+
+    def _stats_attach_recv(
+        self, row: dict | None, expert_num_tokens: torch.Tensor
+    ) -> None:
+        if row is None or self._stats_logger is None:
+            return
+        try:
+            values = expert_num_tokens
+            if values.dtype != torch.int32:
+                values = values.to(torch.int32)
+            row["per_expert"] = self._stats_rings["per_expert"].stage(values)
+        except Exception:
+            logger.warning(
+                "DeepEP LL stats sidecar failed; disabling.", exc_info=True
+            )
+            self._stats_logger = None
+
+    def _materialize_stats_row(self, row: dict, wait: bool = False) -> None:
+        fields = dict(row["fields"])
+        for key in ("send_to_rank", "send_per_expert", "per_expert"):
+            handle = row[key]
+            fields[key] = handle.read(wait=wait) if handle is not None else None
+        per_expert = fields["per_expert"]
+        recv_rows = sum(per_expert) if per_expert is not None else None
+        fields["recv_rows"] = recv_rows
+        fields["recv_bytes"] = (
+            recv_rows * fields["token_bytes"] if recv_rows is not None else None
+        )
+        self._stats_logger.log(fields)
+
+    def _drain_stats(self, wait: bool = False) -> None:
+        """Log every pending row whose staged copies have completed; with
+        ``wait=True`` (teardown only) block on the remaining events."""
+        if self._stats_logger is None:
+            self._stats_pending.clear()
+            return
+        try:
+            while self._stats_pending:
+                row = self._stats_pending[0]
+                if not wait:
+                    ready = row["per_expert"] is not None and all(
+                        row[key] is None or row[key].read() is not None
+                        for key in (
+                            "send_to_rank",
+                            "send_per_expert",
+                            "per_expert",
+                        )
+                    )
+                    if not ready:
+                        return  # keep rows ordered by seq
+                self._stats_pending.popleft()
+                self._materialize_stats_row(row, wait=wait)
+        except Exception:
+            logger.warning(
+                "DeepEP LL stats sidecar failed; disabling.", exc_info=True
+            )
+            self._stats_logger = None
+            self._stats_pending.clear()
+
     def prepare_async(
         self,
         a1: torch.Tensor,
@@ -297,6 +491,10 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
             # recv already completed inline on the current stream
             hook = lambda: None  # noqa: E731
 
+        # After the dispatch is enqueued so the tiny count kernels never
+        # delay its launch.
+        stats_row = self._stats_begin_row(a1, dispatch_topk_ids, num_experts)
+
         return (
             hook,
             lambda: self._receiver(
@@ -305,6 +503,7 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
                 quant_config.a1_scale,
                 a1.dtype,
                 quant_config,
+                stats_row,
             ),
         )
 
@@ -315,7 +514,12 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         a1_scale: torch.Tensor | None,
         a1_dtype: torch.dtype,
         quant_config: FusedMoEQuantConfig,
+        stats_row: dict | None = None,
     ) -> mk.PrepareResultType:
+        # The mk framework invokes the receiver after the recv hook, so
+        # expert_num_tokens is safe to stage from here.
+        self._stats_attach_recv(stats_row, expert_num_tokens)
+
         expert_x, expert_x_scale = self._do_quant(expert_x, a1_dtype, quant_config)
 
         expert_tokens_meta = mk.ExpertTokensMetadata(

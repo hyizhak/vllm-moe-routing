@@ -84,8 +84,6 @@ class Llama4MoE(nn.Module):
         vllm_config: VllmConfig,
         prefix: str = "",
         laser_config: LaserConfig | None = None,
-        enable_logging: bool = False,
-        log_file: str = "laser_moe_log.txt",
     ):
         super().__init__()
 
@@ -135,16 +133,6 @@ class Llama4MoE(nn.Module):
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
 
         self.laser_config = laser_config
-        self.enable_logging = enable_logging
-
-        if enable_logging:
-            import re
-
-            layer_match = re.search(r"\.layers\.(\d+)\.", prefix)
-            self.layer_idx = int(layer_match.group(1)) if layer_match else -1
-            self.log_file = log_file
-            with open(self.log_file, "w") as f:
-                f.write("")
 
         experts_cls = SharedLaserMoE if self.laser_config else SharedFusedMoE
         expert_kwargs = {}
@@ -193,126 +181,6 @@ class Llama4MoE(nn.Module):
             experts_out = self.experts.maybe_all_reduce_tensor_model_parallel(
                 experts_out
             )
-
-        if (
-            self.enable_logging
-            and hasattr(self.experts, "laser_MV")
-            and hasattr(self.experts, "laser_I_L")
-        ):
-            try:
-                import json
-                import os
-
-                log_entry = {
-                    "layer": self.layer_idx,
-                    "mv": self.experts.laser_MV.item(),
-                    "il": self.experts.laser_I_L.item(),
-                }
-
-                laser_cfg = getattr(self.experts, "laser_config", None)
-                if laser_cfg is not None:
-                    log_entry.update({
-                        "laser_enable_locality": bool(
-                            getattr(
-                                self.experts, "laser_locality_enabled", False
-                            )
-                        ),
-                        "laser_comm_cost_only": bool(
-                            getattr(laser_cfg, "comm_cost_only", False)
-                        ),
-                    })
-
-                remote_assignments = getattr(
-                    self.experts, "laser_remote_assignments", None
-                )
-                total_assignments = getattr(
-                    self.experts, "laser_total_assignments", None
-                )
-                remote_fraction = getattr(
-                    self.experts, "laser_remote_fraction", None
-                )
-                if (
-                    remote_assignments is not None
-                    and total_assignments is not None
-                    and remote_fraction is not None
-                ):
-                    log_entry.update({
-                        "laser_remote_assignments": float(
-                            remote_assignments.item()
-                        ),
-                        "laser_total_assignments": float(
-                            total_assignments.item()
-                        ),
-                        "laser_remote_fraction": float(remote_fraction.item()),
-                    })
-
-                gpu_node_counts = getattr(
-                    self.experts, "laser_gpu_node_assignment_counts", None
-                )
-                gpu_node_fractions = getattr(
-                    self.experts, "laser_gpu_node_assignment_fractions", None
-                )
-                if gpu_node_counts is not None and gpu_node_fractions is not None:
-                    log_entry.update({
-                        "gpu_node_rank": int(getattr(self.experts, "ep_rank", 0)),
-                        "gpu_node_count": int(getattr(self.experts, "ep_size", 1)),
-                        "gpu_node_assignment_counts": (
-                            gpu_node_counts.detach().float().cpu().tolist()
-                        ),
-                        "gpu_node_assignment_fractions": (
-                            gpu_node_fractions.detach().float().cpu().tolist()
-                        ),
-                        "expert_placement_strategy": getattr(
-                            self.experts,
-                            "expert_placement_strategy",
-                            "linear",
-                        ),
-                    })
-
-                candidate_counts = getattr(self.experts, "laser_candidate_counts", None)
-                if candidate_counts is not None:
-                    pair_counts = getattr(self.experts, "laser_pair_counts", None)
-                    candidate_tokens = getattr(
-                        self.experts, "laser_candidate_tokens", None
-                    )
-                    if pair_counts is not None and candidate_tokens is not None:
-                        candidate_counts_cpu = (
-                            candidate_counts.detach().float().cpu().tolist()
-                        )
-                        pair_counts_cpu = pair_counts.detach().float().cpu()
-                        num_experts = pair_counts_cpu.shape[0]
-                        triu = torch.triu_indices(
-                            num_experts, num_experts, offset=1
-                        )
-                        pair_upper = pair_counts_cpu[
-                            triu[0], triu[1]
-                        ].tolist()
-                        candidate_tokens_val = int(candidate_tokens.item())
-                        log_entry.update({
-                            "candidate_tokens": candidate_tokens_val,
-                            "candidate_counts": candidate_counts_cpu,
-                            "pair_counts_upper": pair_upper,
-                            "num_experts": num_experts,
-                            "pair_index_format": "triu_row_major",
-                            "candidate_pool_kind": getattr(
-                                self.experts, "laser_candidate_pool_kind", None
-                            ),
-                        })
-                        candidate_pool_size_sum = getattr(
-                            self.experts, "laser_candidate_pool_size_sum", None
-                        )
-                        if candidate_pool_size_sum is not None:
-                            pool_size_mean = float(
-                                candidate_pool_size_sum.item()
-                            ) / max(candidate_tokens_val, 1)
-                            log_entry["candidate_pool_size_mean"] = pool_size_mean
-
-                with open(self.log_file, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(log_entry) + "\n")
-                    f.flush()
-                    os.fsync(f.fileno())
-            except Exception:
-                pass
 
         return experts_out
 
@@ -471,8 +339,6 @@ class Llama4DecoderLayer(nn.Module):
         prefix: str = "",
         config: Llama4TextConfig | None = None,
         laser_config: LaserConfig | None = None,
-        enable_logging: bool = False,
-        log_file: str = "laser_moe_log.txt",
     ) -> None:
         super().__init__()
 
@@ -506,8 +372,6 @@ class Llama4DecoderLayer(nn.Module):
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.feed_forward",
                 laser_config=laser_config,
-                enable_logging=enable_logging,
-                log_file=log_file,
             )
         else:
             self.feed_forward = LlamaMLP(
@@ -552,8 +416,6 @@ class Llama4Model(LlamaModel):
         prefix: str = "",
         layer_type: type[Llama4DecoderLayer] = Llama4DecoderLayer,
     ):
-        self.enable_laser_logging = False
-        self.laser_log_file = None
         config = vllm_config.model_config.hf_config
 
         if "laser_configs" in vllm_config.additional_config:
@@ -562,12 +424,6 @@ class Llama4Model(LlamaModel):
             if not isinstance(raw, dict):
                 raise ValueError("laser_configs must be a dict of name -> config_dict")
 
-            self.enable_laser_logging = vllm_config.additional_config.get(
-                "enable_laser_logging", False
-            )
-            self.laser_log_file = vllm_config.additional_config.get(
-                "laser_log_file", "laser_moe_log.jsonl"
-            )
 
             specific_configs = {}
             shared_params = {}
@@ -589,9 +445,6 @@ class Llama4Model(LlamaModel):
                     raise TypeError(
                         f"Error initializing LaserConfig for '{name}': {e}"
                     )
-
-                if self.enable_laser_logging:
-                    laser_configs[name].log_metrics = True
 
             assert len(laser_configs) == 3, (
                 "Expected 3 LASER configs for early, middle, and final layers."
@@ -623,8 +476,6 @@ class Llama4Model(LlamaModel):
                 vllm_config=vllm_config,
                 prefix=prefix,
                 laser_config=get_layer_config(prefix),
-                enable_logging=self.enable_laser_logging,
-                log_file=self.laser_log_file or "laser_moe_log.txt",
             )
 
         self.num_experts = vllm_config.model_config.hf_config.num_local_experts

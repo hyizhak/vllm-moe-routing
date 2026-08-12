@@ -93,8 +93,6 @@ class MixtralMoE(nn.Module):
         prefix: str = "",
         enable_eplb: bool = False,
         laser_config: LaserConfig | None = None,
-        enable_logging: bool = False,
-        log_file: str = "laser_moe_log.txt",
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -130,16 +128,7 @@ class MixtralMoE(nn.Module):
         )
 
         self.laser_config = laser_config
-        self.enable_logging = enable_logging
 
-        if enable_logging:
-            import re
-            layer_match = re.search(r"\.layers\.(\d+)\.", prefix)
-            self.layer_idx = int(layer_match.group(1)) if layer_match else -1
-            self.log_file = log_file
-            with open(self.log_file, "w") as f: 
-                f.write("")
-            
         if self.laser_config:
             self.experts = LaserMoE(
                 num_experts=num_experts,
@@ -176,184 +165,13 @@ class MixtralMoE(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # NOTE: hidden_states can have either 1D or 2D shape.
-        orig_shape = hidden_states.shape
+        is_1d_input = hidden_states.dim() == 1
         hidden_states = hidden_states.view(-1, self.hidden_size)
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
         final_hidden_states = self.experts(hidden_states, router_logits)
 
-        if self.enable_logging and hasattr(self.experts, "laser_MV") and hasattr(self.experts, "laser_I_L"):
-            try:
-                import json
-                import os
-                # Move tensors to CPU and get python float values
-                # Note: .item() causes a GPU-CPU sync which impacts performance
-                mv_val = self.experts.laser_MV.item()
-                il_val = self.experts.laser_I_L.item()
-
-                log_entry = {
-                    # "timestamp": time.time(),
-                    "layer": self.layer_idx,
-                    "mv": mv_val,
-                    "il": il_val,
-                    # "pid": os.getpid()
-                }
-
-                laser_cfg = getattr(self.experts, "laser_config", None)
-                if laser_cfg is not None:
-                    log_entry.update({
-                        "laser_enable_locality": bool(
-                            getattr(
-                                self.experts, "laser_locality_enabled", False
-                            )
-                        ),
-                        "laser_comm_cost_only": bool(
-                            getattr(laser_cfg, "comm_cost_only", False)
-                        ),
-                    })
-
-                remote_assignments = getattr(
-                    self.experts, "laser_remote_assignments", None
-                )
-                total_assignments = getattr(
-                    self.experts, "laser_total_assignments", None
-                )
-                remote_fraction = getattr(
-                    self.experts, "laser_remote_fraction", None
-                )
-                if (
-                    remote_assignments is not None
-                    and total_assignments is not None
-                    and remote_fraction is not None
-                ):
-                    log_entry.update({
-                        "laser_remote_assignments": float(remote_assignments.item()),
-                        "laser_total_assignments": float(total_assignments.item()),
-                        "laser_remote_fraction": float(remote_fraction.item()),
-                    })
-
-                gpu_node_counts = getattr(
-                    self.experts, "laser_gpu_node_assignment_counts", None
-                )
-                gpu_node_fractions = getattr(
-                    self.experts, "laser_gpu_node_assignment_fractions", None
-                )
-                if gpu_node_counts is not None and gpu_node_fractions is not None:
-                    log_entry.update({
-                        "gpu_node_rank": int(getattr(self.experts, "ep_rank", 0)),
-                        "gpu_node_count": int(getattr(self.experts, "ep_size", 1)),
-                        "gpu_node_assignment_counts": (
-                            gpu_node_counts.detach().float().cpu().tolist()
-                        ),
-                        "gpu_node_assignment_fractions": (
-                            gpu_node_fractions.detach().float().cpu().tolist()
-                        ),
-                        "expert_placement_strategy": getattr(
-                            self.experts,
-                            "expert_placement_strategy",
-                            "linear",
-                        ),
-                    })
-
-                pre_gpu_node_counts = getattr(
-                    self.experts,
-                    "laser_pre_balance_gpu_node_assignment_counts",
-                    None,
-                )
-                pre_gpu_node_fractions = getattr(
-                    self.experts,
-                    "laser_pre_balance_gpu_node_assignment_fractions",
-                    None,
-                )
-                redirected_assignments = getattr(
-                    self.experts,
-                    "laser_post_balance_redirected_assignments",
-                    None,
-                )
-                num_prefill_tokens = getattr(
-                    self.experts, "laser_num_prefill_tokens", None
-                )
-                num_decode_tokens = getattr(
-                    self.experts, "laser_num_decode_tokens", None
-                )
-                if (
-                    pre_gpu_node_counts is not None
-                    and pre_gpu_node_fractions is not None
-                    and redirected_assignments is not None
-                ):
-                    prefill_count = (
-                        int(num_prefill_tokens.item())
-                        if num_prefill_tokens is not None
-                        else -1
-                    )
-                    decode_count = (
-                        int(num_decode_tokens.item())
-                        if num_decode_tokens is not None
-                        else -1
-                    )
-                    if prefill_count > 0 and decode_count > 0:
-                        routing_phase = "mixed"
-                    elif prefill_count > 0:
-                        routing_phase = "prefill"
-                    elif decode_count > 0:
-                        routing_phase = "decode"
-                    else:
-                        routing_phase = "unknown"
-                    log_entry.update({
-                        "routing_phase": routing_phase,
-                        "num_prefill_tokens": prefill_count,
-                        "num_decode_tokens": decode_count,
-                        "pre_balance_gpu_node_assignment_counts": (
-                            pre_gpu_node_counts.detach().float().cpu().tolist()
-                        ),
-                        "pre_balance_gpu_node_assignment_fractions": (
-                            pre_gpu_node_fractions.detach().float().cpu().tolist()
-                        ),
-                        "post_balance_redirected_assignments": int(
-                            redirected_assignments.item()
-                        ),
-                    })
-
-                candidate_counts = getattr(self.experts, "laser_candidate_counts", None)
-                if candidate_counts is not None:
-                    pair_counts = getattr(self.experts, "laser_pair_counts", None)
-                    candidate_tokens = getattr(self.experts, "laser_candidate_tokens", None)
-                    if pair_counts is not None and candidate_tokens is not None:
-                        candidate_counts_cpu = candidate_counts.detach().float().cpu().tolist()
-                        pair_counts_cpu = pair_counts.detach().float().cpu()
-                        num_experts = pair_counts_cpu.shape[0]
-                        triu = torch.triu_indices(num_experts, num_experts, offset=1)
-                        pair_upper = pair_counts_cpu[triu[0], triu[1]].tolist()
-                        candidate_tokens_val = int(candidate_tokens.item())
-                        log_entry.update({
-                            "candidate_tokens": candidate_tokens_val,
-                            "candidate_counts": candidate_counts_cpu,
-                            "pair_counts_upper": pair_upper,
-                            "num_experts": num_experts,
-                            "pair_index_format": "triu_row_major",
-                            "candidate_pool_kind": getattr(
-                                self.experts, "laser_candidate_pool_kind", None
-                            ),
-                        })
-                        candidate_pool_size_sum = getattr(
-                            self.experts, "laser_candidate_pool_size_sum", None
-                        )
-                        if candidate_pool_size_sum is not None:
-                            pool_size_mean = float(candidate_pool_size_sum.item()) / max(
-                                candidate_tokens_val, 1
-                            )
-                            log_entry["candidate_pool_size_mean"] = pool_size_mean
-
-                # Append to JSONL file
-                with open(self.log_file, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(log_entry) + "\n")
-                    f.flush()
-                    os.fsync(f.fileno())
-            except Exception:
-                # Silently ignore errors to prevent crashing the inference
-                pass
-
-        return final_hidden_states.view(orig_shape)
+        return final_hidden_states.view(-1) if is_1d_input else final_hidden_states
 
 
 class MixtralAttention(nn.Module):
@@ -447,8 +265,6 @@ class MixtralDecoderLayer(nn.Module):
         prefix: str = "",
         enable_eplb: bool = False,
         laser_config: LaserConfig | None = None,
-        enable_logging: bool = False,
-        log_file: str = "laser_moe_log.txt",
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -471,8 +287,6 @@ class MixtralDecoderLayer(nn.Module):
             prefix=f"{prefix}.block_sparse_moe",
             enable_eplb=enable_eplb,
             laser_config=laser_config,
-            enable_logging=enable_logging,
-            log_file=log_file,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -527,8 +341,6 @@ class MixtralModel(nn.Module):
         self.enable_eplb = parallel_config.enable_eplb
         self.num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
 
-        self.enable_laser_logging = False
-        self.laser_log_file = None
 
         # parse LASER config groups if any
         if "laser_configs" in vllm_config.additional_config:
@@ -537,8 +349,6 @@ class MixtralModel(nn.Module):
             if not isinstance(raw, dict):
                 raise ValueError("laser_configs must be a dict of name → config_dict")
 
-            self.enable_laser_logging = vllm_config.additional_config.get("enable_laser_logging", False)
-            self.laser_log_file = vllm_config.additional_config.get("laser_log_file", "laser_moe_log.jsonl")
 
             specific_configs = {}
             shared_params = {}
@@ -559,9 +369,6 @@ class MixtralModel(nn.Module):
                 except TypeError as e:
                     raise TypeError(f"Error initializing LaserConfig for '{name}': {e}")
                 
-                if self.enable_laser_logging:
-                    laser_configs[name].log_metrics = True
-
             assert len(laser_configs) == 3, "Expected 3 LASER configs for early, middle, and final layers."
 
             self.laser_configs = laser_configs
@@ -591,8 +398,6 @@ class MixtralModel(nn.Module):
                 prefix=prefix,
                 enable_eplb=self.enable_eplb,
                 laser_config=get_layer_config(prefix),
-                enable_logging=self.enable_laser_logging,
-                log_file=self.laser_log_file,
             ),
             prefix=f"{prefix}.layers",
         )

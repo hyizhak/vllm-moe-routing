@@ -1,7 +1,5 @@
 import argparse
-import glob
 import itertools
-import json
 import os
 from typing import Optional
 
@@ -13,22 +11,25 @@ import seaborn as sns
 from utils.laser_common import (
     DATASET_CHOICES,
     MODEL_NUM_LAYERS,
+    THROUGHPUT_MODEL_LASER_CM,
     first_existing_path as _first_existing_path,
-    infer_step_records,
+    load_oracle_scores,
     load_score_from_json as _load_score_from_json,
     threshold_tag as _tfix_tag,
 )
+from utils.ht_sidecar_source import ProfilingSidecarSource
 from utils.plot_style import (
     BASELINE_COLOR,
     IAGG_LINEWIDTH,
     IAGG_MARKERSIZE,
     LARGE_RCPARAMS,
-    LASER_COLOR,
+    LASER_COMM_COLOR,
     LEGEND_BORDERAXESPAD,
     LEGEND_COLUMNSPACING,
     LEGEND_HANDLELENGTH,
     LEGEND_HANDLETEXTPAD,
     LEGEND_PLOT_FIGSIZE,
+    LOADONLY_COLOR,
     MARKER_EDGECOLOR,
     MARKER_EDGEWIDTH,
     MV_LINESTYLES,
@@ -38,13 +39,25 @@ from utils.plot_style import (
     PLOT_FIGSIZE,
     SCORE_LINEWIDTH,
     SCORE_MARKERSIZE,
+    routing_variant_colors,
     set_plot_style,
 )
 
 
-LOG_DIR = "balancing_log"
+# Data source: DeepEP HT profiling sidecars (the balancing-log model
+# instrumentation was removed). PLOT_DIR is overridden from the CLI.
 PLOT_DIR = "plots"
 SCORE_DIR = "../lm-eval"
+
+RF_EXCLUDED_D_VALUES = {
+    "mixtral": frozenset({8}),
+    "deepseek": frozenset({64}),
+}
+
+RF_LAYER_D_VALUES = {
+    "qwen": frozenset({22, 26, 30}),
+}
+
 
 def _set_plot_style():
     set_plot_style(plt, sns=sns, rc_params=LARGE_RCPARAMS)
@@ -52,57 +65,6 @@ def _set_plot_style():
 
 def _set_mv_layer_plot_style():
     _set_plot_style()
-
-
-def _infer_step_from_layer_reset(records: list[dict]) -> list[dict]:
-    return infer_step_records(records)
-
-
-def _load_records(
-    path: str,
-    warmup_steps: int,
-    max_step_frac: float,
-    layer: Optional[int],
-) -> list[dict]:
-    if not os.path.exists(path):
-        return []
-
-    records = []
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-
-    step_records = _infer_step_from_layer_reset(records)
-    if step_records:
-        max_step = max(record.get("step", 0) for record in step_records)
-        step_cutoff = int(max_step * max_step_frac)
-        records = [
-            record
-            for record in step_records
-            if record.get("step", 0) > warmup_steps
-            and record.get("step", 0) <= step_cutoff
-        ]
-
-    if layer is not None:
-        records = [record for record in records if record.get("layer") == layer]
-
-    return records
-
-
-def _mode_prefix(model: str, dataset: str, mode: str) -> str:
-    if mode == "topk":
-        return f"{model}-{dataset}-topk"
-    if mode == "comm-only":
-        return f"{model}-{dataset}-laser-comm-only-"
-    if mode == "comm":
-        return f"{model}-{dataset}-laser-comm-"
-    return f"{model}-{dataset}-laser-"
 
 
 def _spec_tag(spec: dict) -> str:
@@ -116,15 +78,15 @@ def _default_prefix(spec: dict) -> str:
     return f"{spec['model']}_{spec['dataset']}_{_spec_tag(spec)}"
 
 
-def _spec_label(spec: dict, include_mode: bool) -> str:
+def _spec_label(spec: dict) -> str:
     if spec["mode"] == "topk":
         return "Top-k baseline"
 
-    prefix = "LASER"
-    if include_mode and spec["mode"] == "comm-only":
-        prefix = "LASER comm"
-    elif include_mode and spec["mode"] == "comm":
-        prefix = "LASER comm"
+    prefix = (
+        "LASER-Comm"
+        if spec["mode"] in ("comm", "comm-only")
+        else "LASER-Load"
+    )
 
     return f"{prefix} (d={spec['m']})"
 
@@ -136,7 +98,7 @@ def _baseline_score_path(model: str) -> str | None:
     ])
 
 
-def _tfix_score_path(spec: dict, tfix: float = 0.3) -> str | None:
+def _tfix_score_path(spec: dict, tfix: float = 0.4) -> str | None:
     if spec["mode"] == "topk" or spec["c"] is None or spec["m"] is None:
         return None
 
@@ -161,233 +123,52 @@ def _tfix_score_path(spec: dict, tfix: float = 0.3) -> str | None:
     ])
 
 
-def _spec_from_path(
-    path: str,
-    model: str,
-    dataset: str,
-    mode: str,
-) -> Optional[dict]:
-    basename = os.path.basename(path)
-    suffix = "_moe_chunked_log.jsonl"
+def _discover_run_specs(
+    args: argparse.Namespace,
+) -> tuple[ProfilingSidecarSource, list[dict]]:
+    """topk + per-m comm-only specs for one profiling cell.
 
-    if mode == "topk":
-        expected = f"{model}-{dataset}-topk{suffix}"
-        if basename != expected:
-            return None
-        return {
-            "path": path,
-            "model": model,
-            "dataset": dataset,
-            "mode": mode,
-            "c": None,
-            "m": None,
-        }
+    The profiling LASER replays are comm-only runs at the model's serving
+    candidate count, so the spec's mode is fixed; c labels the run and
+    drives the lm-eval score lookup.
+    """
+    source = ProfilingSidecarSource(
+        args.profiling_root,
+        args.model,
+        args.dataset,
+        args.batch,
+        args.direction,
+    )
+    specs: list[dict] = []
+    if not source.m_values:
+        return source, specs
 
-    prefix = _mode_prefix(model, dataset, mode)
-    if not basename.startswith(prefix) or not basename.endswith(suffix):
-        return None
-
-    tail = basename[len(prefix):-len(suffix)]
-    parts = tail.split("-")
-    if len(parts) != 2:
-        return None
-    try:
-        c_val = int(parts[0])
-        m_val = int(parts[1])
-    except ValueError:
-        return None
-
-    return {
-        "path": path,
-        "model": model,
-        "dataset": dataset,
-        "mode": mode,
-        "c": c_val,
-        "m": m_val,
-    }
-
-
-def _discover_log_specs(args: argparse.Namespace) -> list[dict]:
-    if args.log_file:
-        return [{
-            "path": args.log_file,
+    base_stage = f"replay_base{source.suffix}"
+    specs.append({
+        "source": source,
+        "path": str(source.m_dirs[source.m_values[0]] / base_stage
+                    / "ht_sidecar"),
+        "model": args.model,
+        "dataset": args.dataset,
+        "mode": "topk",
+        "c": None,
+        "m": None,
+    })
+    excluded = RF_EXCLUDED_D_VALUES.get(args.model, ())
+    laser_stage = f"replay_laser{source.suffix}"
+    for m in source.m_values:
+        if m in excluded:
+            continue
+        specs.append({
+            "source": source,
+            "path": str(source.m_dirs[m] / laser_stage / "ht_sidecar"),
             "model": args.model,
             "dataset": args.dataset,
-            "mode": args.mode,
-            "c": None,
-            "m": None,
-        }]
-
-    if not args.model or not args.dataset:
-        raise ValueError("--model and --dataset are required when --log-file is not set")
-
-    modes = ["topk", "laser", "comm", "comm-only"] if args.mode == "all" else [
-        "topk",
-        args.mode,
-    ]
-    specs = []
-    seen_paths = set()
-    for mode in modes:
-        if mode == "topk":
-            candidates = [os.path.join(
-                LOG_DIR,
-                f"{args.model}-{args.dataset}-topk_moe_chunked_log.jsonl",
-            )]
-        else:
-            candidates = glob.glob(
-                os.path.join(
-                    LOG_DIR,
-                    f"{_mode_prefix(args.model, args.dataset, mode)}*"
-                    "_moe_chunked_log.jsonl",
-                )
-            )
-
-        for path in candidates:
-            if not os.path.exists(path):
-                continue
-            if path in seen_paths:
-                continue
-            spec = _spec_from_path(path, args.model, args.dataset, mode)
-            if spec is None:
-                continue
-            specs.append(spec)
-            seen_paths.add(path)
-
-    mode_order = {"topk": 0, "laser": 1, "comm": 2, "comm-only": 3}
-    return sorted(
-        specs,
-        key=lambda spec: (
-            mode_order.get(spec["mode"], 99),
-            -1 if spec["c"] is None else spec["c"],
-            -1 if spec["m"] is None else spec["m"],
-            spec["path"],
-        ),
-    )
-
-
-def _gini(values: np.ndarray) -> float:
-    vals = np.asarray(values, dtype=np.float64).flatten()
-    vals = vals[vals >= 0]
-    if vals.size == 0:
-        return 0.0
-    mean = float(vals.mean())
-    if mean == 0.0:
-        return 0.0
-    sorted_vals = np.sort(vals)
-    n = sorted_vals.size
-    index = np.arange(1, n + 1, dtype=np.float64)
-    return float(
-        (2.0 * np.sum(index * sorted_vals) / (n * np.sum(sorted_vals)))
-        - (n + 1.0) / n
-    )
-
-
-def _records_to_distribution_df(records: list[dict]) -> pd.DataFrame:
-    rows = []
-    for record in records:
-        counts = record.get("gpu_node_assignment_counts")
-        if counts is None:
-            counts = record.get("laser_gpu_node_assignment_counts")
-        if counts is None:
-            continue
-
-        counts = [float(value) for value in counts]
-        total = sum(counts)
-        node_count = int(record.get("gpu_node_count", len(counts)))
-        for node_idx, count in enumerate(counts):
-            rows.append({
-                "step": int(record.get("step", 0)),
-                "layer": int(record.get("layer", -1)),
-                "logger_gpu_node": int(record.get("gpu_node_rank", -1)),
-                "gpu_node": node_idx,
-                "gpu_node_count": node_count,
-                "assignments": count,
-                "fraction": count / max(total, 1.0),
-                "laser_remote_fraction": record.get("laser_remote_fraction"),
-                "laser_comm_cost_only": bool(
-                    record.get("laser_comm_cost_only", False)
-                ),
-                "laser_enable_locality": bool(
-                    record.get("laser_enable_locality", False)
-                ),
-                "expert_placement_strategy": record.get(
-                    "expert_placement_strategy",
-                    "linear",
-                ),
-            })
-
-    return pd.DataFrame(rows)
-
-
-def _records_to_layer_comm_df(records: list[dict]) -> pd.DataFrame:
-    rows = []
-    for record in records:
-        counts = record.get("gpu_node_assignment_counts")
-        if counts is None:
-            counts = record.get("laser_gpu_node_assignment_counts")
-        counts = [float(value) for value in counts] if counts is not None else []
-
-        src_rank = int(record.get("gpu_node_rank", -1))
-        remote_assignments = record.get("laser_remote_assignments")
-        if remote_assignments is None:
-            if counts and 0 <= src_rank < len(counts):
-                remote_assignments = sum(counts) - counts[src_rank]
-            elif counts:
-                remote_assignments = sum(counts)
-            else:
-                continue
-
-        total_assignments = record.get("laser_total_assignments")
-        if total_assignments is None:
-            total_assignments = sum(counts)
-
-        rows.append({
-            "step": int(record.get("step", 0)),
-            "layer": int(record.get("layer", -1)),
-            "src_rank": src_rank,
-            "tokens_sent": float(remote_assignments),
-            "total_assignments": float(total_assignments),
+            "mode": "comm-only",
+            "c": args.c,
+            "m": m,
         })
-
-    if not rows:
-        return pd.DataFrame(
-            columns=[
-                "step",
-                "layer",
-                "tokens_sent",
-                "total_assignments",
-                "remote_fraction",
-            ]
-        )
-
-    per_src = (
-        pd.DataFrame(rows)
-        .groupby(["step", "layer", "src_rank"], as_index=False)
-        .mean(numeric_only=True)
-    )
-    layer_comm = (
-        per_src.groupby(["step", "layer"], as_index=False)[
-            ["tokens_sent", "total_assignments"]
-        ]
-        .sum()
-        .sort_values(["step", "layer"])
-    )
-    layer_comm["remote_fraction"] = (
-        layer_comm["tokens_sent"] / layer_comm["total_assignments"].clip(lower=1.0)
-    )
-    return layer_comm
-
-
-def _layer_comm_mean_df(layer_comm_df: pd.DataFrame) -> pd.DataFrame:
-    if layer_comm_df.empty:
-        return pd.DataFrame()
-    return (
-        layer_comm_df.groupby("layer", as_index=False)[
-            ["tokens_sent", "total_assignments", "remote_fraction"]
-        ]
-        .mean()
-        .sort_values("layer")
-    )
+    return source, specs
 
 
 def _infer_num_layers(df: pd.DataFrame, model: Optional[str]) -> int:
@@ -490,14 +271,19 @@ def _plot_remote_fraction_summary_vs_layer(
     _set_mv_layer_plot_style()
 
     fig, ax = plt.subplots(1, 1, figsize=PLOT_FIGSIZE, layout="tight")
-    colors = plt.cm.tab10(np.linspace(0, 1, 10))
+    laser_specs = [
+        spec for spec, _ in series_by_run if spec["mode"] != "topk"
+    ]
+    colors = routing_variant_colors(
+        series_by_run[0][0]["model"],
+        [spec["m"] for spec in laser_specs],
+    )
     markers = itertools.cycle(MV_MARKERS)
     linestyles = itertools.cycle(MV_LINESTYLES)
-    include_mode = len({spec["mode"] for spec, _ in series_by_run}) > 1
     laser_idx = 0
 
     for spec, series in series_by_run:
-        label = _spec_label(spec, include_mode)
+        label = _spec_label(spec)
         if spec["mode"] == "topk":
             style = {
                 "color": BASELINE_COLOR,
@@ -519,7 +305,7 @@ def _plot_remote_fraction_summary_vs_layer(
             )
         else:
             style = {
-                "color": colors[laser_idx % len(colors)],
+                "color": colors[laser_idx],
                 "marker": next(markers),
                 "linestyle": next(linestyles),
             }
@@ -620,13 +406,13 @@ def _has_finite_value(values: list[float] | None) -> bool:
     return bool(np.isfinite(arr).any())
 
 
-def _summary_mean_remote_fraction(summary: dict | None) -> float | None:
+def _summary_p50_remote_fraction(summary: dict | None) -> float | None:
     if summary is None:
         return None
     remote_fraction = summary.get("remote_fraction")
     if remote_fraction is None or remote_fraction.empty:
         return None
-    return float(remote_fraction.mean())
+    return float(remote_fraction.quantile(0.50))
 
 
 def _summary_p95_remote_fraction(summary: dict | None) -> float | None:
@@ -647,9 +433,9 @@ def _plot_remote_fraction_vs_d(
         return False
 
     x_pos, x_labels = _build_d_axis(d_summaries)
-    topk_remote = _summary_mean_remote_fraction(topk_summary)
+    topk_remote = _summary_p50_remote_fraction(topk_summary)
     laser_remote = [
-        _summary_mean_remote_fraction(summary)
+        _summary_p50_remote_fraction(summary)
         for summary in d_summaries
     ]
     topk_remote_p95 = _summary_p95_remote_fraction(topk_summary)
@@ -705,27 +491,27 @@ def _plot_remote_fraction_vs_d(
         ax.plot(
             x_pos,
             las_remote,
-            c=LASER_COLOR,
+            c=LASER_COMM_COLOR,
             marker="o",
             markersize=IAGG_MARKERSIZE,
             linewidth=IAGG_LINEWIDTH,
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="LASER comm P50",
+            label="LASER-Comm P50",
         )
 
     if _has_finite_value(las_remote_p95):
         ax.plot(
             x_pos,
             las_remote_p95,
-            c=LASER_COLOR,
+            c=LASER_COMM_COLOR,
             marker="D",
             markersize=IAGG_MARKERSIZE,
             linewidth=IAGG_LINEWIDTH,
             linestyle="--",
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="LASER comm P95",
+            label="LASER-Comm P95",
         )
 
     ax.set_ylabel("Remote fraction")
@@ -742,11 +528,11 @@ def _plot_remote_fraction_vs_d(
     print("Remote fraction vs d values:")
     if van_remote is not None:
         print("Vanilla:", van_remote)
-    print("LASER:", las_remote)
+    print("LASER-Comm:", las_remote)
     print("P95 remote fraction vs d values:")
     if van_remote_p95 is not None:
         print("Vanilla P95:", van_remote_p95)
-    print("LASER P95:", las_remote_p95)
+    print("LASER-Comm P95:", las_remote_p95)
     return True
 
 
@@ -755,7 +541,7 @@ def _plot_score_vs_d(
     dataset_key: str,
     out_path: str,
     *,
-    tfix: float = 0.3,
+    tfix: float = 0.4,
 ) -> bool:
     topk_summary, d_summaries = _d_axis_summaries(run_summaries)
     if not d_summaries:
@@ -806,13 +592,27 @@ def _plot_score_vs_d(
         ax.plot(
             x_pos,
             las_score,
-            c=LASER_COLOR,
+            c=LASER_COMM_COLOR,
             marker="o",
             markersize=SCORE_MARKERSIZE,
             linewidth=SCORE_LINEWIDTH,
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
-            label="LASER comm",
+            label="LASER-Comm",
+        )
+
+    local_oracle_score = load_oracle_scores(
+        model,
+        dataset_key,
+        score_dir=SCORE_DIR,
+    )["local"]
+    if local_oracle_score is not None:
+        ax.axhline(
+            local_oracle_score,
+            color=LOADONLY_COLOR,
+            linestyle=":",
+            linewidth=IAGG_LINEWIDTH,
+            label="Local-only",
         )
 
     ax.set_ylabel("Score")
@@ -829,7 +629,9 @@ def _plot_score_vs_d(
     print(f"Score vs d values (t={tfix:g}):")
     if van_score is not None:
         print("Vanilla:", van_score)
-    print("LASER:", las_score)
+    print("LASER-Comm:", las_score)
+    if local_oracle_score is not None:
+        print(f"Local-only score: {local_oracle_score:.6f}")
     return True
 
 
@@ -878,31 +680,31 @@ def _save_global_legend_only() -> str:
     h_remote_laser, = ax.plot(
         [],
         [],
-        c=LASER_COLOR,
+        c=LASER_COMM_COLOR,
         marker="o",
         markersize=IAGG_MARKERSIZE,
         linewidth=IAGG_LINEWIDTH,
         markeredgewidth=MARKER_EDGEWIDTH,
         markeredgecolor=MARKER_EDGECOLOR,
-        label="LASER comm",
+        label="LASER-Comm",
     )
     handles.append(h_remote_laser)
-    labels.append("LASER comm")
+    labels.append("LASER-Comm")
 
     h_remote_laser_p95, = ax.plot(
         [],
         [],
-        c=LASER_COLOR,
+        c=LASER_COMM_COLOR,
         marker="D",
         markersize=IAGG_MARKERSIZE,
         linewidth=IAGG_LINEWIDTH,
         linestyle="--",
         markeredgewidth=MARKER_EDGEWIDTH,
         markeredgecolor=MARKER_EDGECOLOR,
-        label="LASER comm P95",
+        label="LASER-Comm P95",
     )
     handles.append(h_remote_laser_p95)
-    labels.append("LASER comm P95")
+    labels.append("LASER-Comm P95")
 
     h_score_van, = ax.plot(
         [],
@@ -921,16 +723,16 @@ def _save_global_legend_only() -> str:
     h_score_laser, = ax.plot(
         [],
         [],
-        c=LASER_COLOR,
+        c=LASER_COMM_COLOR,
         marker="o",
         markersize=SCORE_MARKERSIZE,
         linewidth=SCORE_LINEWIDTH,
         markeredgewidth=MARKER_EDGEWIDTH,
         markeredgecolor=MARKER_EDGECOLOR,
-        label="Score: LASER comm",
+        label="Score: LASER-Comm",
     )
     handles.append(h_score_laser)
-    labels.append("Score: LASER comm")
+    labels.append("Score: LASER-Comm")
 
     ax.legend(
         handles,
@@ -952,107 +754,46 @@ def _save_global_legend_only() -> str:
     return out_path
 
 
-def _plot_overall_bar(df: pd.DataFrame, out_path: str, title: Optional[str]):
-    total_by_node = df.groupby("gpu_node", as_index=False)["assignments"].sum()
-    total_assignments = total_by_node["assignments"].sum()
-    total_by_node["fraction"] = total_by_node["assignments"] / max(
-        total_assignments,
-        1.0,
-    )
-
-    fig, ax = plt.subplots(1, 1, figsize=PLOT_FIGSIZE, layout="tight")
-    sns.barplot(
-        data=total_by_node,
-        x="gpu_node",
-        y="fraction",
-        color="#2E86AB",
-        edgecolor="white",
-        ax=ax,
-    )
-    ax.set_xlabel("GPU node")
-    ax.set_ylabel("Assignment fraction")
-    ax.set_ylim(0.0, max(1.0, total_by_node["fraction"].max() * 1.15))
-    if title:
-        ax.set_title(title)
-    sns.despine(fig)
-    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.02)
-    plt.close(fig)
-
-
-def _plot_layer_heatmap(df: pd.DataFrame, out_path: str, title: Optional[str]):
-    layer_node = (
-        df.groupby(["layer", "gpu_node"], as_index=False)["assignments"].sum()
-    )
-    layer_totals = layer_node.groupby("layer")["assignments"].transform("sum")
-    layer_node["fraction"] = layer_node["assignments"] / layer_totals.clip(lower=1.0)
-    matrix = layer_node.pivot(
-        index="layer",
-        columns="gpu_node",
-        values="fraction",
-    ).fillna(0.0)
-
-    fig, ax = plt.subplots(1, 1, figsize=PLOT_FIGSIZE, layout="tight")
-    sns.heatmap(
-        matrix,
-        cmap="viridis",
-        vmin=0.0,
-        vmax=max(float(matrix.max().max()), 1.0 / max(matrix.shape[1], 1)),
-        cbar_kws={"label": "Assignment fraction"},
-        linewidths=0.2,
-        linecolor="#E0E0E0",
-        ax=ax,
-    )
-    ax.set_xlabel("GPU node")
-    ax.set_ylabel("Layer")
-    if title:
-        ax.set_title(title)
-    plt.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.02)
-    plt.close(fig)
-
-
 def _process_log_spec(
     spec: dict,
     args: argparse.Namespace,
 ) -> Optional[dict]:
-    log_path = spec["path"]
-    records = _load_records(
-        log_path,
-        warmup_steps=args.warmup_steps,
-        max_step_frac=args.max_step_frac,
-        layer=args.layer,
+    source: ProfilingSidecarSource = spec["source"]
+    frame = (
+        source.topk_frame()
+        if spec["mode"] == "topk"
+        else source.laser_frame(spec["m"])
     )
-    if not records:
-        print(f"Skipping {log_path}: no records found after filtering.")
+    if args.layer is not None and not frame.empty:
+        frame = frame[frame["layer"] == args.layer]
+    if frame.empty:
+        print(f"Skipping {spec['path']}: no usable sidecar rows.")
         return None
 
-    df = _records_to_distribution_df(records)
-    if df.empty:
-        print(
-            f"Skipping {log_path}: no GPU-node distribution fields found. "
-            "Re-run logging with the updated comm-aware LASER code."
-        )
-        return None
-
-    layer_comm_df = _records_to_layer_comm_df(records)
-
-    total_by_node = df.groupby("gpu_node")["assignments"].sum().sort_index()
-    total_assignments = float(total_by_node.sum())
-    fractions = total_by_node / max(total_assignments, 1.0)
+    layer_comm_df = (
+        frame[[
+            "step",
+            "layer",
+            "tokens_sent",
+            "total_assignments",
+            "remote_fraction",
+        ]]
+        .sort_values(["step", "layer"])
+        .reset_index(drop=True)
+    )
     remote_fraction = pd.to_numeric(
         layer_comm_df["remote_fraction"],
         errors="coerce",
     ).dropna()
-    remote_tokens = layer_comm_df["tokens_sent"].sum()
 
     summary = {
         "spec": spec,
-        "df": df,
+        "frame": frame,
         "layer_comm_df": layer_comm_df,
-        "total_by_node": total_by_node,
-        "total_assignments": total_assignments,
-        "fractions": fractions,
+        "total_assignments": float(frame["total_assignments"].sum()),
         "remote_fraction": remote_fraction,
-        "remote_tokens": float(remote_tokens),
+        "remote_tokens": float(frame["tokens_sent"].sum()),
+        "rf_kind": "/".join(sorted(frame["rf_kind"].unique())),
     }
     return summary
 
@@ -1060,11 +801,12 @@ def _process_log_spec(
 def _print_run_summary(summary: dict) -> None:
     spec = summary["spec"]
     print("=== Comm distribution summary ===")
-    print(f"Run: {_spec_label(spec, include_mode=True)}")
-    print(f"Log file: {spec['path']}")
+    print(f"Run: {_spec_label(spec)}")
+    print(f"Sidecar: {spec['path']}")
+    print(f"(step, layer) samples: {len(summary['layer_comm_df'])}")
+    print(f"RF kind: {summary['rf_kind']} "
+          "(assignment = exact; copy = deduplicated cross-rank token copies)")
     print(f"Total assignments: {summary['total_assignments']:.0f}")
-    print(f"GPU nodes: {len(summary['total_by_node'])}")
-    print(f"Distribution gini: {_gini(summary['fractions'].to_numpy()):.4f}")
     remote_fraction = summary["remote_fraction"]
     if not remote_fraction.empty:
         print(
@@ -1073,9 +815,6 @@ def _print_run_summary(summary: dict) -> None:
             f"p95={remote_fraction.quantile(0.95):.4f}"
         )
     print(f"Total inter-rank tokens: {summary['remote_tokens']:.0f}")
-    print("Assignment fractions by GPU node:")
-    for node_idx, frac in summary["fractions"].items():
-        print(f"  {int(node_idx)}: {frac:.4f}")
     print()
 
 
@@ -1083,20 +822,16 @@ def _combined_output_prefix(args: argparse.Namespace, run_summaries: list[dict])
     if args.output_prefix is not None:
         return args.output_prefix
 
-    if args.log_file and len(run_summaries) == 1:
-        return os.path.splitext(os.path.basename(run_summaries[0]["spec"]["path"]))[0]
-
-    mode_tag = args.mode.replace("-", "_")
-    return f"{args.model}_{args.dataset}_{mode_tag}"
+    return f"{args.model}_{args.dataset}_bs{args.batch}_comm_only"
 
 
 def _process_dataset(args: argparse.Namespace, allow_missing: bool = False) -> bool:
-    log_specs = _discover_log_specs(args)
+    source, log_specs = _discover_run_specs(args)
     if not log_specs:
         message = (
-            f"No matching communication logs found for "
-            f"{args.model}/{args.dataset}. Pass --log-file for a single file, "
-            "or use --model/--dataset with optional --mode."
+            f"No profiling sidecars found for {source.describe()} — expected "
+            f"run dirs {args.model}-{args.dataset}-bs{args.batch}-m* under "
+            f"{args.profiling_root}."
         )
         if allow_missing:
             print(f"Skipping {args.dataset}: {message}")
@@ -1123,10 +858,21 @@ def _process_dataset(args: argparse.Namespace, allow_missing: bool = False) -> b
         PLOT_DIR,
         f"{combined_prefix}_mean_remote_fraction_vs_layer.pdf",
     )
+    layer_d_values = RF_LAYER_D_VALUES.get(args.model)
+    layer_summaries = (
+        [
+            summary
+            for summary in run_summaries
+            if summary["spec"]["mode"] == "topk"
+            or summary["spec"]["m"] in layer_d_values
+        ]
+        if layer_d_values is not None
+        else run_summaries
+    )
     combined_saved = _plot_remote_fraction_summary_vs_layer(
-        run_summaries,
+        layer_summaries,
         combined_path,
-        _infer_num_layers(run_summaries[0]["df"], args.model),
+        _infer_num_layers(run_summaries[0]["frame"], args.model),
     )
     if combined_saved:
         print("=== Combined multi-m remote-fraction layer plot ===")
@@ -1164,59 +910,75 @@ def _process_dataset(args: argparse.Namespace, allow_missing: bool = False) -> b
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Process LASER communication-aware GPU-node distribution logs."
+        description=(
+            "Plot remote-fraction / score figures from the DeepEP HT "
+            "profiling sidecars (topk replay_base vs comm-only "
+            "replay_laser per m)."
+        )
     )
-    parser.add_argument("--log-file", type=str, default=None, help="Path to JSONL log file.")
-    parser.add_argument("--model", type=str, default=None, help="Model name.")
+    parser.add_argument("--model", type=str, required=True, help="Model name.")
     parser.add_argument(
         "--dataset",
         type=str,
-        default=None,
+        required=True,
         help="Dataset key, or 'all' to process every standard dataset.",
     )
     parser.add_argument(
-        "--mode",
-        choices=["laser", "comm", "comm-only", "topk", "all"],
-        default="comm-only",
-        help=(
-            "LASER log family to plot alongside the Top-k baseline. "
-            "All matching m values are plotted."
-        ),
+        "--profiling-root",
+        type=str,
+        default="full-results/profiling",
+        help="Controlled-A/B profiling root holding the HT sidecars.",
+    )
+    parser.add_argument(
+        "--batch",
+        type=int,
+        default=256,
+        help="Per-rank replay batch size selecting the profiling cell "
+        "(and its decode steps). Default 256: il is inflated by "
+        "small-count noise at low batch, and large batch is the "
+        "bandwidth-bound serving regime.",
+    )
+    parser.add_argument(
+        "--direction",
+        choices=("fwd", "rev"),
+        default="fwd",
+        help="Replay direction: forward (replay_base/replay_laser) or "
+        "reversed (_r) runs.",
+    )
+    parser.add_argument(
+        "--c",
+        type=int,
+        default=None,
+        help="C value for labels and lm-eval score lookups "
+        "(default: the model's serving candidate count).",
     )
     parser.add_argument("--layer", type=int, default=None, help="Filter to a layer.")
-    parser.add_argument("--warmup-steps", type=int, default=5, help="Drop warmup steps.")
-    parser.add_argument(
-        "--max-step-frac",
-        type=float,
-        default=0.6,
-        help="Use only the first fraction of steps.",
-    )
     parser.add_argument(
         "--output-prefix",
         type=str,
         default=None,
-        help="Prefix for saved plot and CSV filenames.",
+        help="Prefix for saved plot filenames.",
     )
     parser.add_argument(
-        "--include-local-rank-traffic",
-        action="store_true",
-        help=(
-            "Deprecated; ignored because this script now plots mean remote "
-            "fraction instead of token counts."
-        ),
+        "--outdir",
+        type=str,
+        default=None,
+        help="Figure output dir (default: <profiling-root>/figures).",
     )
     return parser.parse_args()
 
 
 def main() -> None:
+    global PLOT_DIR
+
     args = parse_args()
+    if args.c is None:
+        args.c = THROUGHPUT_MODEL_LASER_CM[args.model]["c"]
+    PLOT_DIR = args.outdir or os.path.join(args.profiling_root, "figures")
     os.makedirs(PLOT_DIR, exist_ok=True)
     _set_plot_style()
 
     if args.dataset == "all":
-        if args.log_file:
-            raise SystemExit("--dataset all cannot be used with --log-file.")
-
         generated = 0
         for dataset in DATASET_CHOICES:
             dataset_args = argparse.Namespace(**vars(args))

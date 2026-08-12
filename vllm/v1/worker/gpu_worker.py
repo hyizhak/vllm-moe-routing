@@ -4,6 +4,7 @@
 
 import gc
 import os
+import time
 from contextlib import AbstractContextManager, nullcontext
 from types import NoneType
 from typing import TYPE_CHECKING, Any, cast
@@ -13,7 +14,7 @@ import torch.distributed
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import (
     ensure_model_parallel_initialized,
     init_distributed_environment,
@@ -412,8 +413,48 @@ class Worker(WorkerBase):
         kernel_warmup(self)
 
         cuda_graph_memory_bytes = 0
-        if not self.model_config.enforce_eager:
-            cuda_graph_memory_bytes = self.model_runner.capture_model()
+        capture_nsys_graph_metadata = (
+            not self.model_config.enforce_eager
+            and self.vllm_config.compilation_config.cudagraph_mode
+            != CUDAGraphMode.NONE
+            and os.environ.get("VLLM_MOE_NSYS_CAPTURE_GRAPHS") == "1"
+            and isinstance(self.profiler, CudaProfilerWrapper)
+        )
+        keep_nsys_capture_running = (
+            capture_nsys_graph_metadata
+            and os.environ.get("VLLM_MOE_NSYS_CONTINUOUS_CAPTURE") == "1"
+        )
+        profile_start_ms = 0.0
+        profile_stop_ms = 0.0
+        if capture_nsys_graph_metadata:
+            profile_start_time = time.perf_counter()
+            self.profiler.start()
+            profile_start_ms = (
+                time.perf_counter() - profile_start_time
+            ) * 1000
+        try:
+            if not self.model_config.enforce_eager:
+                cuda_graph_memory_bytes = self.model_runner.capture_model()
+        finally:
+            if capture_nsys_graph_metadata and not keep_nsys_capture_running:
+                profile_stop_time = time.perf_counter()
+                self.profiler.stop()
+                profile_stop_ms = (
+                    time.perf_counter() - profile_stop_time
+                ) * 1000
+                logger.info(
+                    "Nsight CUDA-graph metadata capture control overhead: "
+                    "start %.3f ms, stop %.3f ms",
+                    profile_start_ms,
+                    profile_stop_ms,
+                )
+            elif keep_nsys_capture_running:
+                logger.info(
+                    "Nsight CUDA-graph capture started in %.3f ms and remains "
+                    "active through the diagnostic request phase; the "
+                    "profiling controller will end it.",
+                    profile_start_ms,
+                )
 
         if self.cache_config.kv_cache_memory_bytes is None and hasattr(
             self, "peak_activation_memory"

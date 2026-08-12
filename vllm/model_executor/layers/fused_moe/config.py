@@ -963,6 +963,17 @@ class LaserConfig:
             (each rank observes its own tokens).
         mode (LaserMode): The LASER mode to use, either TOP or RANDOM.
         log_metrics (bool): Whether to compute and log LASER metrics.
+            NOTE: disables the comm-only single-launch CUDA fast path, so
+            it changes the code path being measured. For monitoring runs
+            that must stay on the production path use log_routing_stats.
+        log_routing_stats (bool): Compute lightweight per-step routing
+            statistics (per-expert load imbalance, per-EP-rank assignment
+            counts, remote-assignment fraction, mean per-token EP-rank
+            fan-out) from the FINAL topk_ids into persistent device
+            buffers (laser_stats_*). Pure tensor ops: CUDA-graph-safe and
+            does NOT disable the single-launch fast path, unlike
+            log_metrics. The buffers are sampled between engine steps by
+            the laser stats logger (additional_config["laser_stats_log"]).
         load_scale_factor (float): A large constant used to construct the sort key to ensure load balancing takes precedence over score.
         enable_locality (bool | None): Whether to add a comm-locality
             penalty when all-to-all expert parallel kernels are active.
@@ -1093,6 +1104,7 @@ class LaserConfig:
     load_decay: float = 0.9
     mode: LaserMode = LaserMode.TOP
     log_metrics: bool = False
+    log_routing_stats: bool = False
     load_scale_factor: float = 1e6
     noise_multiplier: float = 0.0
     enable_locality: Optional[bool] = None

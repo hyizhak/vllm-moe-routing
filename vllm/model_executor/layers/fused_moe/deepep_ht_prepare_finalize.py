@@ -7,9 +7,9 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
-from vllm.model_executor.layers.fused_moe.deepep_ht_stats_logger import (
+from vllm.model_executor.layers.fused_moe.deepep_stats_logger import (
     SendCountStager,
-    get_deepep_ht_stats_logger,
+    get_deepep_stats_logger,
     is_dummy_forward,
 )
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
@@ -69,9 +69,15 @@ class DeepEPHTPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         # instance exists per (rank, layer), so the ordinal below is a
         # per-layer dispatch counter. Adds no GPU sync (see the logger
         # module docstring).
-        self._stats_logger = get_deepep_ht_stats_logger()
+        self._stats_logger = get_deepep_stats_logger()
         self._stats_seq = 0
         self._send_stager = (
+            SendCountStager() if self._stats_logger is not None else None
+        )
+        # Send-side per-expert assignment counts: enables exact
+        # assignment-level remote-fraction (RF) and expert-imbalance (I_L)
+        # extraction from the sidecar, replacing the balancing-log logging.
+        self._expert_stager = (
             SendCountStager() if self._stats_logger is not None else None
         )
 
@@ -159,10 +165,12 @@ class DeepEPHTPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
 
         if self._send_stager is not None:
             # async_finish=False above means the current stream has a wait on
-            # the layout kernel, so this non-blocking pinned copy reads
-            # finished data; dispatch below blocks the CPU long past its
+            # the layout kernel, so these non-blocking pinned copies read
+            # finished data; dispatch below blocks the CPU long past their
             # completion.
             self._send_stager.stage(num_tokens_per_rank)
+        if self._expert_stager is not None:
+            self._expert_stager.stage(dispatch_expert_num_tokens)
 
         token_data = tokens
         if has_scales:
@@ -242,6 +250,10 @@ class DeepEPHTPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
             send_to_rank = (
                 self._send_stager.read() if self._send_stager is not None else None
             )
+            send_per_expert = (
+                self._expert_stager.read()
+                if self._expert_stager is not None else None
+            )
             recv_rows = int(recv_tokens.shape[0])
             self._stats_logger.log(
                 {
@@ -256,6 +268,7 @@ class DeepEPHTPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
                     "token_bytes": token_bytes,
                     "topk": int(rank_topk_ids.shape[1]),
                     "send_to_rank": send_to_rank,
+                    "send_per_expert": send_per_expert,
                     "recv_rows": recv_rows,
                     "recv_bytes": recv_rows * token_bytes,
                     "per_expert": per_expert,

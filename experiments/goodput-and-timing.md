@@ -59,67 +59,129 @@ its lowest arrival rate (printed when it runs).
 
 ### What it measures and how
 
-CUDA events bracket the three MoE phases of every layer forward —
-DeepEP/PPLX runs are bracketed inside `FusedMoEModularKernel`, and the
-allgather_reducescatter (naive DP) path is bracketed around
-`get_ep_group().dispatch` / `quant_method.apply` / `combine` — plus one
-"total" bracket around each whole model forward. Events are harvested
-lazily (no sync in the step) and written to per-rank jsonl files. From
-those you get: comm share of MoE time, comm share of step time
-(decode/prefill split), per-layer comm totals, and the Amdahl ceiling
-table (`max speedup = 1/(1 − c·z)` for traffic reduction z).
+Lightweight NVTX ranges identify the three MoE phases of every layer forward
+and each whole model forward. Nsight Systems projects eager launches directly.
+For CUDA graphs, a short startup capture associates the same phase ranges with
+the graph-node IDs created inside them; node-level tracing then joins those IDs
+to measured graph replays. Profiling itself does not change CUDA graph mode;
+the normal platform compatibility checks still apply (notably, DP+EP DeepEP HT
+is forced eager). The vLLM process no longer creates timing events,
+synchronizes, drains an event ring, or writes a JSON row for every phase.
+
+The analyzer reports communication share of MoE GPU time, communication share
+of the projected model-forward GPU span (decode/prefill split), per-layer
+communication totals, and the Amdahl ceiling
+(`max speedup = 1/(1 − c·z)`). It also reads Nsight's
+`PROFILER_OVERHEAD` records and reports both overhead inside the measured
+trace span and all recorded profiler work. An unprofiled A/B run is still the
+authoritative measurement of end-to-end slowdown.
 
 ### Captured automatically by `log_laser.py`
 
-`log_laser.py` runs now record the time breakdown **by default** alongside
-the balancing logs (generation there is already `enforce_eager`, so phase
-coverage is complete). Per experiment you get, next to
-`balancing_log/<run>_moe_chunked_log.jsonl`:
+`log_laser.py` runs capture an Nsight report **by default** (generation there
+is already `enforce_eager`, so phase coverage is complete). The driver
+re-launches itself under `nsys`, gates capture around `LLM.generate`, and
+writes:
 
-- `balancing_log/<run>_moe_timing[.dp<D>].rank<R>.jsonl` — raw per-phase rows
-- `balancing_log/<run>_moe_timing_summary.txt` — the analyzer report
-  (comm shares + Amdahl table; headline lines are also echoed to stdout)
+- `balancing_log/<model>-<dataset>_moe_time_breakdown*.nsys-rep`
+- `balancing_log/<model>-<dataset>_moe_time_breakdown*.sqlite`
+- matching `_summary.txt` and `_summary.json` analyzer outputs
 
-Opt out with `--no-moe-timing`. To re-analyze later:
-`python analyze_time_breakdown.py --log-prefix balancing_log/<run>_moe_timing`.
+Nsight adds `.1`, `.2`, ... when one launch contains multiple capture windows.
+The analyzer automatically uses a metadata-only first report to decode graph
+nodes and omits it from timing summaries.
+
+Opt out with `--no-nsys-profile` (`--no-moe-timing` is retained as an alias),
+or choose an output stem with `--nsys-output`. To re-analyze later:
+
+```bash
+python analyze_time_breakdown.py \
+    balancing_log/deepseek-gsm8k_moe_time_breakdown*.nsys-rep --per-layer
+```
 
 ### For serving runs — the old log scripts are NOT enough
 
 `enable_laser_logging` / `laser_moe_log.jsonl` / the balancing logs are a
 separate channel and contain no timing. The breakdown needs:
 
-1. **The timing env toggle** on the server. Either directly:
+1. **Use the serving harness** (recommended):
 
    ```bash
-   VLLM_MOE_PHASE_TIMING=1 VLLM_MOE_PHASE_TIMING_FILE=/tmp/moe_timing \
-       vllm serve ... -O.cudagraph_mode=NONE
+   python run_m_sweep.py ... --nsys-profile
    ```
 
-   or through the harness (sets the env per server run, one file stem per
-   sweep setting):
+   It prepends the low-overhead Nsight settings (`cuda,nvtx` only; CPU
+   sampling, context-switch tracing, backtraces, CUDA-event tracing, and
+   periodic flushes off), enables vLLM's CUDA-profiler endpoint, requests CUDA
+   graph tracing at node granularity, exports SQLite, and runs the analyzer
+   after server shutdown.
+
+   Profiling is disposable by default. The harness runs at most 64 diagnostic
+   requests (configurable with `--nsys-profile-prompts`, with injection also
+   bounded by `--nsys-capture-seconds`), leaves collection active until all
+   requests drain, terminates that server, then waits for Nsight export. A
+   profiled CUDA context is never reused for a serving measurement. Use a
+   separate unprofiled run for throughput, latency, and goodput. The diagnostic
+   benchmark JSON records the request count and profiler-control latency; the
+   capture manifest records that the server was disposable, whether it was
+   reused, total profiled-server wall time, and shutdown/export time.
+
+   Every variant result directory receives
+   `moe_time_breakdown*.{nsys-rep,sqlite}` and summary files. Use
+   `--nsys-output-dir DIR` to centralize them. `--no-nsys-disposable` is only
+   for explicit profiler-lifecycle debugging.
+
+   The equivalent manual server/client flow is:
 
    ```bash
-   python run_m_sweep.py ... --moe-timing-file /tmp/moe_timing \
-       --cudagraph-mode none
+   VLLM_TORCH_CUDA_PROFILE=1 VLLM_MOE_NSYS_PROFILE=1 \
+   VLLM_WORKER_MULTIPROC_METHOD=spawn \
+   nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
+       --backtrace=none --cuda-event-trace=false --cuda-flush-interval=0 \
+       --flush-on-cudaprofilerstop=false \
+       --cuda-graph-trace=node:host-only \
+       --capture-range=cudaProfilerApi --capture-range-end=repeat \
+       --wait=all --export=sqlite --force-overwrite=true \
+       --output=/tmp/moe_time_breakdown vllm serve ...
+
+   python utils/benchmark_serving.py ... --profile --profile-disposable
+   # After the diagnostic requests drain, terminate the server and let nsys
+   # finish/export. Do not use this process for an unprofiled serving run.
    ```
 
-2. **Eager mode** (`cudagraph NONE`) for full phase coverage: captured
-   decode graphs never execute the Python brackets, so with graphs on you
-   only get step totals, no per-phase rows. (Step totals remain valid
-   either way.) Because of the eager overhead, do timing in a dedicated
-   run, not in the paper throughput runs — with the env unset the timer
-   costs nothing.
+2. **CUDA graphs are preserved where the serving backend supports them**:
+   phase ranges execute once while vLLM constructs its normal graphs. The
+   analyzer maps graph-node creation IDs to node-level replay activity, so it
+   does not need Python phase ranges during each replay.
+   `VLLM_MOE_NSYS_CAPTURE_GRAPHS=1` gates the short startup metadata capture.
+   With `VLLM_MOE_NSYS_PROFILE` unset, the MoE annotation hot path is disabled.
+
+   DeepEP high-throughput with DP/EP is the exception. Sustained unprofiled
+   serving reproduced an asynchronous illegal memory access with PIECEWISE
+   graphs, and a synchronization immediately after replay localized it to a
+   graph piece rather than to Nsight, logits, or sampling. vLLM therefore
+   forces `CUDAGraphMode.NONE` for this backend. A requested PIECEWISE/FULL
+   mode is not treated as a prestarted graph capture by the profiler harness.
+   Use another all-to-all backend for graph-enabled profiling.
+
+   Node-level graph tracing is inherently more expensive than graph-level
+   tracing. The analyzer reports Nsight's in-window `PROFILER_OVERHEAD` while
+   capture finalization is logged separately. Neither number substitutes for
+   an independent unprofiled A/B run: shutdown/export latency is not request
+   overhead, and the diagnostic workload itself runs under tracing.
 
 3. **The analyzer**:
 
    ```bash
-   python analyze_time_breakdown.py --log-prefix /tmp/moe_timing \
+   python analyze_time_breakdown.py /tmp/moe_time_breakdown*.nsys-rep \
        --traffic-reduction 0.3 --per-layer
    ```
 
    `--decode-token-threshold` (default 1024) classifies steps as decode
    when `num_tokens` ≤ threshold; set it just above your per-rank
-   concurrency. Warmup/dummy-batch rows are excluded automatically.
+   concurrency. Graph-construction-only ranges do not form projected serving
+   steps. `--skip-first-steps` remains available if an analysis should discard
+   early diagnostic steps.
 
 ### Reference numbers from this box (2×A100, DP2/EP2 AgRs, deepseek-moe, gsm8k ar=2)
 

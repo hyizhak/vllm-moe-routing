@@ -1,12 +1,12 @@
 import argparse
 import gc
-import glob
 import json
 import os
 import multiprocessing
 import subprocess
 import sys
 import time
+from pathlib import Path
 from queue import Empty
 from typing import Any
 
@@ -18,15 +18,38 @@ from utils.laser_common import (
     DATASET_SPECS,
     MODEL_ROUTING_CONFIGS as MODEL_CONFIGS,
     build_generation_laser_config as build_laser_config,
-    dataset_choices,
     select_model_config,
+    threshold_tag,
 )
 
 # ================= Global Configuration =================
 
-MAX_NUM_PROMPTS = 1000
+MAX_NUM_PROMPTS = int(os.environ.get("VLLM_LASER_MAX_NUM_PROMPTS", "1000"))
+MAX_OUTPUT_TOKENS = int(
+    os.environ.get("VLLM_LASER_MAX_OUTPUT_TOKENS", "256")
+)
 TENSOR_PARALLEL_SIZE = 1
 DEFAULT_ALL2ALL_BACKEND = "allgather_reducescatter"
+
+# Keep exploratory trace-only workloads local to this driver.  The shared
+# DATASET_CHOICES list is also consumed by paper plotting scripts that expect a
+# complete result matrix for every entry, which is not true while these newer
+# workloads are being captured.
+TRACE_DATASET_SPECS = {
+    **DATASET_SPECS,
+    "math500": {
+        "name": "HuggingFaceH4/MATH-500",
+        "config": None,
+        "split": "test",
+        "kind": "math",
+    },
+    "sharegpt": {
+        "name": "liyucheng/sharegpt-500",
+        "config": None,
+        "split": "train",
+        "kind": "sharegpt",
+    },
+}
 
 # ================= Prompt Formatting Helpers =================
 
@@ -85,7 +108,7 @@ def format_hf_mcq_prompt(entry: dict[str, Any]) -> str:
 # ================= Data Loading =================
 
 def load_prompts(dataset_key: str, limit: int | None = None) -> list[str]:
-    spec = DATASET_SPECS[dataset_key]
+    spec = TRACE_DATASET_SPECS[dataset_key]
     name, cfg, split, kind = spec["name"], spec["config"], spec["split"], spec["kind"]
 
     print(f"Loading dataset '{name}' (config='{cfg}', split='{split}') ...")
@@ -99,9 +122,31 @@ def load_prompts(dataset_key: str, limit: int | None = None) -> list[str]:
         if kind == "gsm8k":
             question = entry["question"]
             prompts.append(format_gsm8k_prompt(question))
+        elif kind == "math":
+            prompts.append(format_gsm8k_prompt(entry["problem"]))
         elif kind == "code":
             prompt = entry["prompt"]
             prompts.append(format_humaneval_prompt(prompt))
+        elif kind == "sharegpt":
+            turns = []
+            for turn in entry.get("chat", []):
+                if isinstance(turn, dict):
+                    role = turn.get("from") or turn.get("role") or "user"
+                    text = turn.get("value") or turn.get("content") or ""
+                elif isinstance(turn, (list, tuple)) and len(turn) >= 2:
+                    role, text = turn[0], turn[1]
+                else:
+                    continue
+                role = (
+                    "User"
+                    if str(role).lower() in {"human", "user"}
+                    else "Assistant"
+                )
+                text = str(text).strip()
+                if text:
+                    turns.append(f"{role}: {text}")
+            if turns:
+                prompts.append("\n\n".join(turns) + "\n\nAssistant:")
         else:
             # MCQ family
             if dataset_key.startswith("arc_") or dataset_key == "mmlu":
@@ -177,13 +222,6 @@ def run_generation_worker(prompts: list[str],
         os.environ["VLLM_DP_SIZE"] = str(dp_size)
         os.environ["VLLM_DP_MASTER_IP"] = dp_master_ip
         os.environ["VLLM_DP_MASTER_PORT"] = str(dp_master_port)
-        # Each DP worker spawns its own engine; disambiguate the MoE phase
-        # timing files before the engine process inherits the environment.
-        if os.environ.get("VLLM_MOE_PHASE_TIMING") == "1":
-            os.environ["VLLM_MOE_PHASE_TIMING_FILE"] = (
-                os.environ.get("VLLM_MOE_PHASE_TIMING_FILE", "moe_phase_timing")
-                + f".dp{dp_rank}"
-            )
 
     rank_prompts = (
         split_prompts_for_dp_rank(prompts, dp_rank, dp_size)
@@ -200,14 +238,30 @@ def run_generation_worker(prompts: list[str],
     sampling_params = SamplingParams(
         temperature=0.7,
         top_p=0.95,
-        max_tokens=256,
+        max_tokens=MAX_OUTPUT_TOKENS,
     )
 
-    outputs = llm.generate(rank_prompts, sampling_params)
+    profile_generation = os.environ.get("VLLM_MOE_NSYS_PROFILE") == "1"
+    if profile_generation:
+        profile_start = time.perf_counter()
+        llm.start_profile()
+        print(
+            f"DP rank {dp_rank}/{dp_size} profiler start API: "
+            f"{(time.perf_counter() - profile_start) * 1000:.3f} ms"
+        )
+    try:
+        outputs = llm.generate(rank_prompts, sampling_params)
+    finally:
+        if profile_generation:
+            profile_stop = time.perf_counter()
+            llm.stop_profile()
+            print(
+                f"DP rank {dp_rank}/{dp_size} profiler stop API: "
+                f"{(time.perf_counter() - profile_stop) * 1000:.3f} ms"
+            )
     total_tokens = sum(len(o.outputs[0].token_ids) for o in outputs)
 
-    # Shut the engine down promptly so its atexit handlers flush the MoE
-    # phase-timing jsonl before the caller analyzes it.
+    # Shut the engine down promptly before the next isolated experiment.
     del llm
     gc.collect()
 
@@ -291,19 +345,28 @@ def run_single_experiment(model_name: str,
                           pure_topk: bool = False,
                           enable_comm: bool = False,
                           comm_cost_only: bool = False,
+                          ema_load: bool = False,
                           locality_bias: float = 5.0,
+                          load_decay: float | None = None,
                           data_parallel_size: int = 1,
                           enable_expert_parallel: bool = False,
                           all2all_backend: str | None = None,
-                          moe_timing: bool = True) -> None:
+                          nsys_profile: bool = True,
+                          legacy_padded_logging: bool = False,
+                          log_dir: str = "balancing_log",
+                          t_fix: float | None = None) -> None:
     if pure_topk:
         mode_str = "TOPK (epsilon_high=0)"
+    elif ema_load:
+        mode_str = f"LASER-EMA-LOAD (m_choices={m_choices})"
     elif comm_cost_only:
         mode_str = f"LASER-COMM-ONLY (m_choices={m_choices})"
     elif enable_comm:
         mode_str = f"LASER-COMM (m_choices={m_choices})"
     else:
         mode_str = f"LASER (m_choices={m_choices})"
+    if t_fix is not None and not pure_topk:
+        mode_str += f", t_fix={t_fix:g}"
 
     print("\n" + "=" * 60)
     print(f"Starting experiment: model='{model_name}', dataset='{dataset_key}', mode: {mode_str}")
@@ -318,8 +381,12 @@ def run_single_experiment(model_name: str,
     prompts = load_prompts(dataset_key=dataset_key, limit=MAX_NUM_PROMPTS)
 
     # 2) Build LASER configuration and additional_config
-    log_dir = "balancing_log"
     os.makedirs(log_dir, exist_ok=True)
+
+    if legacy_padded_logging:
+        os.environ["VLLM_LASER_LEGACY_PADDED_LOGGING"] = "1"
+    else:
+        os.environ.pop("VLLM_LASER_LEGACY_PADDED_LOGGING", None)
 
     laser_config = build_laser_config(
         model_cfg,
@@ -328,25 +395,44 @@ def run_single_experiment(model_name: str,
         enable_comm=enable_comm,
         comm_cost_only=comm_cost_only,
         locality_bias=locality_bias,
+        ema_load=ema_load,
+        load_decay=load_decay,
     )
+    if t_fix is not None:
+        for stage in ("early", "middle", "final"):
+            laser_config[stage]["t_fix"] = t_fix
     additional_config = dict(model_cfg.get("additional_config_base", {}))
+    t_fix_suffix = (
+        f"-tfix-{threshold_tag(t_fix)}"
+        if t_fix is not None and not pure_topk
+        else ""
+    )
 
     if pure_topk:
         log_filename = f"{model_name}-{dataset_key}-topk_moe_chunked_log.jsonl"
+    elif ema_load:
+        log_filename = (
+            f"{model_name}-{dataset_key}-laser-ema-load-"
+            f"{laser_config['max_candidates']}-{m_choices}{t_fix_suffix}"
+            "_moe_chunked_log.jsonl"
+        )
     elif comm_cost_only:
         log_filename = (
             f"{model_name}-{dataset_key}-laser-comm-only-"
-            f"{laser_config['max_candidates']}-{m_choices}_moe_chunked_log.jsonl"
+            f"{laser_config['max_candidates']}-{m_choices}{t_fix_suffix}"
+            "_moe_chunked_log.jsonl"
         )
     elif enable_comm:
         log_filename = (
             f"{model_name}-{dataset_key}-laser-comm-"
-            f"{laser_config['max_candidates']}-{m_choices}_moe_chunked_log.jsonl"
+            f"{laser_config['max_candidates']}-{m_choices}{t_fix_suffix}"
+            "_moe_chunked_log.jsonl"
         )
     else:
         log_filename = (
             f"{model_name}-{dataset_key}-laser-"
-            f"{laser_config['max_candidates']}-{m_choices}_moe_chunked_log.jsonl"
+            f"{laser_config['max_candidates']}-{m_choices}{t_fix_suffix}"
+            "_moe_chunked_log.jsonl"
         )
 
     additional_config.update({
@@ -359,22 +445,11 @@ def run_single_experiment(model_name: str,
     if os.path.exists(log_file):
         os.remove(log_file)
 
-    # MoE phase time breakdown alongside the balancing log. Generation here
-    # runs with enforce_eager=True, so dispatch/compute/combine coverage is
-    # complete. The env vars are inherited by the engine (and DP worker)
-    # processes; run_generation_worker adds a .dp<rank> suffix per worker.
-    timing_stem = None
-    if moe_timing:
-        timing_stem = os.path.join(
-            log_dir,
-            log_filename.replace("_moe_chunked_log.jsonl", "_moe_timing"),
-        )
-        for stale in glob.glob(timing_stem + "*"):
-            os.remove(stale)
-        os.environ["VLLM_MOE_PHASE_TIMING"] = "1"
-        os.environ["VLLM_MOE_PHASE_TIMING_FILE"] = timing_stem
-    else:
-        os.environ.pop("VLLM_MOE_PHASE_TIMING", None)
+    if nsys_profile:
+        # These are inherited by spawned engine/DP processes. Nsight capture
+        # itself is gated tightly around llm.generate in each worker.
+        os.environ["VLLM_TORCH_CUDA_PROFILE"] = "1"
+        os.environ["VLLM_MOE_NSYS_PROFILE"] = "1"
 
     # 3) Initialize vLLM and run generation
     try:
@@ -409,39 +484,120 @@ def run_single_experiment(model_name: str,
         print(f"DEBUG: Total generated tokens: {total_tokens}")
         print(f"DEBUG: Average tokens per prompt: {total_tokens / total_outputs:.2f}")
 
-        if timing_stem:
-            summarize_time_breakdown(timing_stem)
-
     except Exception as e:
         print(f"[ERROR] Failed: model='{model_name}', dataset='{dataset_key}', mode: {mode_str}: {e}")
         raise
 
 
-def summarize_time_breakdown(timing_stem: str) -> None:
-    """Run analyze_time_breakdown.py on this experiment's timing logs and
-    save the report next to them."""
-    if not glob.glob(timing_stem + "*.jsonl"):
-        print(f"[WARN] No MoE timing logs found at {timing_stem}*.jsonl")
-        return
-    analyzer = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "analyze_time_breakdown.py"
+def _nsys_output_stem(args: argparse.Namespace) -> Path:
+    if args.nsys_output is None:
+        stem = Path(args.log_dir) / (
+            f"{args.model}-{args.dataset}_moe_time_breakdown"
+        )
+    else:
+        output = str(args.nsys_output)
+        for suffix in (".nsys-rep", ".sqlite"):
+            if output.endswith(suffix):
+                output = output[: -len(suffix)]
+                break
+        stem = Path(output)
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    return stem.resolve()
+
+
+def run_under_nsys(args: argparse.Namespace) -> int:
+    """Relaunch this driver under a low-overhead, capture-windowed trace."""
+    stem = _nsys_output_stem(args)
+    command = [
+        "nsys",
+        "profile",
+        "--trace=cuda,nvtx",
+        "--sample=none",
+        "--cpuctxsw=none",
+        "--backtrace=none",
+        "--cuda-event-trace=false",
+        "--cuda-flush-interval=0",
+        "--trace-fork-before-exec=true",
+        "--cuda-graph-trace=node:host-only",
+        "--capture-range=cudaProfilerApi",
+        "--capture-range-end=repeat",
+        "--wait=all",
+        "--export=sqlite",
+        "--force-overwrite=true",
+        f"--output={stem}",
+        sys.executable,
+        str(Path(__file__).resolve()),
+        *sys.argv[1:],
+        "--nsys-child",
+    ]
+    env = dict(os.environ)
+    env["VLLM_TORCH_CUDA_PROFILE"] = "1"
+    env["VLLM_MOE_NSYS_PROFILE"] = "1"
+    env["VLLM_MOE_NSYS_CAPTURE_GRAPHS"] = "1"
+    env.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    print(f"[nsys] capturing: {' '.join(command)}", flush=True)
+    capture_start_wall = time.time()
+    capture_start = time.perf_counter()
+    result = subprocess.run(command, env=env, check=False)
+    capture_process_seconds = time.perf_counter() - capture_start
+    if result.returncode != 0:
+        print(f"[nsys] capture failed with exit code {result.returncode}")
+        return result.returncode
+
+    report_candidates: list[tuple[int, Path]] = []
+    base_report = Path(f"{stem}.nsys-rep")
+    if base_report.exists():
+        report_candidates.append((0, base_report))
+    prefix = f"{stem.name}."
+    suffix = ".nsys-rep"
+    for path in stem.parent.glob(f"{stem.name}.*.nsys-rep"):
+        index = path.name[len(prefix) : -len(suffix)]
+        if index.isdigit():
+            report_candidates.append((int(index), path))
+    report_paths = [
+        path
+        for _, path in sorted(report_candidates)
+        if path.stat().st_mtime >= capture_start_wall - 1.0
+    ]
+    if not report_paths:
+        print(f"[nsys] no reports were created for output stem: {stem}")
+        return 1
+
+    summary_path = Path(f"{stem}_summary.txt")
+    summary_json_path = Path(f"{stem}_summary.json")
+    analyzer = Path(__file__).resolve().with_name("analyze_time_breakdown.py")
+    analyze_command = [
+        sys.executable,
+        str(analyzer),
+        *(str(path) for path in report_paths),
+        "--per-layer",
+        "--output",
+        str(summary_path),
+        "--json-output",
+        str(summary_json_path),
+    ]
+    print(f"[nsys] analyzing: {' '.join(analyze_command)}", flush=True)
+    analysis_result = subprocess.run(analyze_command, check=False)
+
+    metadata_path = Path(f"{stem}_capture_metadata.json")
+    metadata_path.write_text(
+        json.dumps(
+            {
+                "reports": [str(path) for path in report_paths],
+                "summary": str(summary_path),
+                "summary_json": str(summary_json_path),
+                "nsys_process_and_export_seconds": capture_process_seconds,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
     )
-    result = subprocess.run(
-        [sys.executable, analyzer, "--log-prefix", timing_stem, "--per-layer"],
-        capture_output=True,
-        text=True,
-        check=False,
+    print(
+        f"[nsys] reports: {len(report_paths)}; process/export wall time "
+        f"{capture_process_seconds:.3f}s"
     )
-    summary_path = timing_stem + "_summary.txt"
-    with open(summary_path, "w", encoding="utf-8") as f:
-        f.write(result.stdout)
-        if result.returncode != 0:
-            f.write("\n[analyze_time_breakdown stderr]\n" + result.stderr)
-    print(f"MoE time breakdown summary: {summary_path}")
-    # Echo the headline shares so they land in the experiment stdout too.
-    for line in result.stdout.splitlines():
-        if "comm share" in line or "steps with model_forward" in line:
-            print(f"  {line.strip()}")
+    return analysis_result.returncode
 
 
 # ================= CLI / Main =================
@@ -464,8 +620,11 @@ def parse_args() -> argparse.Namespace:
         "--dataset",
         type=str,
         required=True,
-        choices=dataset_choices(include_all=True),
-        help="Which dataset to run: gsm8k, arc_easy, arc_challenge, mmlu, humaneval.",
+        choices=[*TRACE_DATASET_SPECS, "all"],
+        help=(
+            "Which dataset to run: gsm8k, arc_easy, arc_challenge, mmlu, "
+            "humaneval, math500, or sharegpt."
+        ),
     )
     parser.add_argument(
         "--comm",
@@ -478,10 +637,24 @@ def parse_args() -> argparse.Namespace:
         help="Ignore dynamic load cost and use communication locality cost only.",
     )
     parser.add_argument(
+        "--ema-load",
+        action="store_true",
+        help=(
+            "Use pure cross-step EMA load balancing: load_ema_only=true, "
+            "single-launch routing, no comm term, no chunked dynamic load."
+        ),
+    )
+    parser.add_argument(
         "--locality-bias",
         type=float,
         default=5.0,
         help="Remote-expert communication penalty used by comm-aware LASER.",
+    )
+    parser.add_argument(
+        "--load-decay",
+        type=float,
+        default=None,
+        help="Optional load_decay override for EMA-load logging.",
     )
     parser.add_argument(
         "--data-parallel-size",
@@ -507,13 +680,42 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--no-nsys-profile",
         "--no-moe-timing",
+        dest="no_nsys_profile",
         action="store_true",
         help=(
-            "Disable the MoE dispatch/compute/combine time breakdown that "
-            "is captured alongside the balancing logs by default "
-            "(balancing_log/<run>_moe_timing.*.jsonl + _summary.txt)."
+            "Disable the default capture-windowed Nsight Systems MoE time "
+            "breakdown. --no-moe-timing is retained as a compatibility alias."
         ),
+    )
+    parser.add_argument(
+        "--nsys-output",
+        type=Path,
+        default=None,
+        help=(
+            "Nsight output stem. Defaults to "
+            "LOG_DIR/<model>-<dataset>_moe_time_breakdown."
+        ),
+    )
+    parser.add_argument(
+        "--nsys-child",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--legacy-padded-logging",
+        action="store_true",
+        help=(
+            "Reproduce the older RF measurement by logging the full padded "
+            "routing tensor instead of scheduled active rows."
+        ),
+    )
+    parser.add_argument(
+        "--log-dir",
+        type=str,
+        default="balancing_log",
+        help="Directory for routing and optional MoE timing logs.",
     )
     parser.add_argument(
         "--skip-topk",
@@ -532,19 +734,72 @@ def parse_args() -> argparse.Namespace:
             "configured candidate_m_values."
         ),
     )
+    parser.add_argument(
+        "--t-fix-values",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated t_fix values to sweep. Each value is applied to "
+            "all LASER stages and included in the trace filename."
+        ),
+    )
+    parser.add_argument(
+        "--max-num-prompts",
+        type=int,
+        default=MAX_NUM_PROMPTS,
+        help="Maximum prompts to capture (default: 1000).",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=MAX_OUTPUT_TOKENS,
+        help="Maximum generated tokens per prompt (default: 256).",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    if not args.nsys_child and not args.no_nsys_profile:
+        raise SystemExit(run_under_nsys(args))
+    if args.max_num_prompts <= 0:
+        raise ValueError("--max-num-prompts must be positive")
+    if args.max_tokens <= 0:
+        raise ValueError("--max-tokens must be positive")
+    # multiprocessing uses spawn below, so publish the bounded exploratory
+    # capture settings before creating any child process.
+    global MAX_NUM_PROMPTS, MAX_OUTPUT_TOKENS
+    MAX_NUM_PROMPTS = args.max_num_prompts
+    MAX_OUTPUT_TOKENS = args.max_tokens
+    os.environ["VLLM_LASER_MAX_NUM_PROMPTS"] = str(MAX_NUM_PROMPTS)
+    os.environ["VLLM_LASER_MAX_OUTPUT_TOKENS"] = str(MAX_OUTPUT_TOKENS)
     model_name = args.model
+    if args.ema_load and (args.comm or args.comm_cost_only):
+        raise ValueError("--ema-load cannot be combined with --comm or --comm-cost-only")
+    if args.load_decay is not None and not 0.0 <= args.load_decay < 1.0:
+        raise ValueError("--load-decay must be in [0, 1)")
+    t_fix_values: list[float | None] = [None]
+    if args.t_fix_values is not None:
+        try:
+            parsed_t_fix_values = [
+                float(value.strip())
+                for value in args.t_fix_values.split(",")
+                if value.strip()
+            ]
+        except ValueError as exc:
+            raise ValueError("--t-fix-values must contain numbers") from exc
+        if not parsed_t_fix_values:
+            raise ValueError("--t-fix-values cannot be empty")
+        if any(not 0.0 <= value <= 1.0 for value in parsed_t_fix_values):
+            raise ValueError("--t-fix-values entries must be in [0, 1]")
+        t_fix_values = list(dict.fromkeys(parsed_t_fix_values))
     enable_comm = args.comm or args.comm_cost_only
     data_parallel_size = args.data_parallel_size
     enable_expert_parallel = args.enable_expert_parallel
-    if enable_comm:
+    if enable_comm or args.ema_load:
         if data_parallel_size is None:
             data_parallel_size = 2
-        if data_parallel_size < 2:
+        if enable_comm and data_parallel_size < 2:
             raise ValueError(
                 "Comm-aware LASER logging requires data_parallel_size >= 2 "
                 "so DP+EP all-to-all locality is active."
@@ -569,7 +824,7 @@ def main() -> None:
     )
 
     if args.dataset == "all":
-        target_datasets = list(DATASET_SPECS.keys())
+        target_datasets = list(TRACE_DATASET_SPECS.keys())
     else:
         target_datasets = [args.dataset]
 
@@ -577,8 +832,11 @@ def main() -> None:
 
         if model_name not in MODEL_CONFIGS:
             raise ValueError(f"Unknown model '{model_name}'. Available: {list(MODEL_CONFIGS.keys())}")
-        if dataset_key not in DATASET_SPECS:
-            raise ValueError(f"Unknown dataset '{dataset_key}'. Available: {list(DATASET_SPECS.keys())}")
+        if dataset_key not in TRACE_DATASET_SPECS:
+            raise ValueError(
+                f"Unknown dataset '{dataset_key}'. Available: "
+                f"{list(TRACE_DATASET_SPECS.keys())}"
+            )
 
         model_cfg = select_model_config(model_name, dataset_key)
         m_candidates = model_cfg["candidate_m_values"]
@@ -590,31 +848,41 @@ def main() -> None:
             ]
 
         # 1) Sweep LASER configurations
-        for m in m_candidates:
-            p = multiprocessing.Process(
-                target=run_single_experiment,
-                args=(
-                    model_name,
-                    dataset_key,
-                    model_cfg,
-                    m,
-                    False,
-                    enable_comm,
-                    args.comm_cost_only,
-                    args.locality_bias,
-                    data_parallel_size,
-                    enable_expert_parallel,
-                    args.all2all_backend,
-                    not args.no_moe_timing,
-                ),
-            )
-            p.start()
-            p.join()
+        for t_fix in t_fix_values:
+            for m in m_candidates:
+                p = multiprocessing.Process(
+                    target=run_single_experiment,
+                    args=(
+                        model_name,
+                        dataset_key,
+                        model_cfg,
+                        m,
+                        False,
+                        enable_comm,
+                        args.comm_cost_only,
+                        args.ema_load,
+                        args.locality_bias,
+                        args.load_decay,
+                        data_parallel_size,
+                        enable_expert_parallel,
+                        args.all2all_backend,
+                        args.nsys_child and not args.no_nsys_profile,
+                        args.legacy_padded_logging,
+                        args.log_dir,
+                        t_fix,
+                    ),
+                )
+                p.start()
+                p.join()
 
-            if p.exitcode != 0:
-                print(f"[WARN] Process exited non-zero: model='{model_name}', dataset='{dataset_key}', m_choices={m}, code={p.exitcode}")
+                if p.exitcode != 0:
+                    print(
+                        "[WARN] Process exited non-zero: "
+                        f"model='{model_name}', dataset='{dataset_key}', "
+                        f"m_choices={m}, t_fix={t_fix}, code={p.exitcode}"
+                    )
 
-            time.sleep(2)
+                time.sleep(2)
 
         # 2) Baseline experiment: pure Top-K
         if args.skip_topk:
@@ -631,11 +899,16 @@ def main() -> None:
                 True,
                 enable_comm,
                 args.comm_cost_only,
+                False,
                 args.locality_bias,
+                args.load_decay,
                 data_parallel_size,
                 enable_expert_parallel,
                 args.all2all_backend,
-                not args.no_moe_timing,
+                args.nsys_child and not args.no_nsys_profile,
+                args.legacy_padded_logging,
+                args.log_dir,
+                None,
             ),
         )
         p.start()

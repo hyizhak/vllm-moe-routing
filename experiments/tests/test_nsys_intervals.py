@@ -6,6 +6,8 @@ No GPU, nsys binary, or trace files required.
 
 from __future__ import annotations
 
+import gzip
+import json
 import sys
 from pathlib import Path
 
@@ -123,6 +125,9 @@ CASES = [
     (ni.LOC_COMPUTE, "void vllm::moe::moe_align_block_size_small_batch_expert_kernel<long>", ni.OTHER_MOE, "moe_glue_compute"),
     (ni.LOC_COMPUTE, "void at::native::reduce_kernel<sum...>", ni.OTHER_MOE, "moe_glue_compute"),
     (ni.LOC_STEP, "void at::native::sbtopk::gatherTopK<c10::BFloat16, ...>", ni.OTHER_MOE, "moe_routing"),
+    # Mixtral's gating softmax lives in the vllm::moe namespace and must be
+    # MoE-classified (glue) so it never leaks into the attention signature.
+    (ni.LOC_STEP, "void vllm::moe::topkGatingSoftmax<...>", ni.OTHER_MOE, "moe_glue_step"),
     (ni.LOC_STEP, "void vllm::moe::laserRoutingSoftmax<(bool)1, ...>", ni.OTHER_MOE, "moe_routing"),
     (ni.LOC_STEP, "triton_red_fused__softmax_exp_max_prepare_softmax_online_sub_view_0", ni.OTHER_MOE, "moe_routing"),
     (ni.LOC_STEP, "triton_poi_fused__to_copy_2", ni.OTHER_MOE, "moe_routing"),
@@ -310,6 +315,40 @@ def test_sanity_assertions_clean_on_wellformed_records():
 # ---------------------------------------------------------------------------
 # Sidecar alignment (analyze_time_breakdown helpers)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_load_sidecar_files_plain_and_gzip(tmp_path, compressed):
+    import analyze_time_breakdown as atb
+
+    suffix = ".jsonl.gz" if compressed else ".jsonl"
+    path = tmp_path / f"rank0-pid7{suffix}"
+    rows = [
+        {
+            "pid": 7,
+            "seq": 3,
+            "send_rows": 8,
+            "send_to_rank": [4, 4],
+            "recv_rows": 8,
+        },
+        {
+            "pid": 7,
+            "seq": 3,
+            "send_rows": 8,
+            "send_to_rank": [4, 4],
+            "recv_rows": 8,
+        },
+    ]
+    opener = gzip.open if compressed else open
+    with opener(path, "wt", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row) + "\n")
+
+    loaded = atb.load_sidecar_files(str(tmp_path))
+    assert list(loaded) == [7]
+    assert loaded[7][0]["seq"] == 3
+    assert loaded[7][0]["tokens"] == 8
+    assert loaded[7][0]["tokens_dispatched"] == 16
 
 
 def test_align_sidecar():

@@ -412,6 +412,10 @@ async def benchmark(
     burstiness: float,
     disable_tqdm: bool,
     profile: bool,
+    profile_duration: Optional[float],
+    profile_max_requests: Optional[int],
+    profile_prestarted: bool,
+    profile_disposable: bool,
     selected_percentile_metrics: list[str],
     selected_percentiles: list[float],
     ignore_eos: bool,
@@ -535,6 +539,9 @@ async def benchmark(
         phase_duration = time.perf_counter() - phase_start_time
         return sent_input_requests, phase_outputs, phase_duration
 
+    warmup_duration = None
+    warmup_completed = 0
+    warmup_request_count = 0
     if warmup_prompts > 0:
         print(f"Starting warmup run with {warmup_prompts} requests...")
         _, warmup_outputs, warmup_duration = await run_request_phase(
@@ -542,6 +549,7 @@ async def benchmark(
             phase_pbar=None,
             phase_max_requests=warmup_prompts,
         )
+        warmup_request_count = len(warmup_outputs)
         warmup_completed = sum(1 for output in warmup_outputs if output.success)
         print(
             "Warmup run completed: "
@@ -549,13 +557,32 @@ async def benchmark(
             f"in {warmup_duration:.2f}s. Starting measured benchmark run..."
         )
 
-    if profile:
-        print("Starting profiler...")
+    profile_start_endpoint_ms = None
+    profile_stop_endpoint_ms = None
+    profile_control_overhead_ms = None
+    profile_capture_window_seconds = None
+    profile_request_phase_seconds = None
+    profile_request_sent = 0
+    profile_request_completed = 0
+    profile_phase_overhead_vs_warmup_percent = None
+    profile_started = False
+    profile_stopped = False
+    bounded_profile_phase = (
+        profile
+        and not profile_disposable
+        and (
+            profile_prestarted
+            or profile_duration is not None
+            or profile_max_requests is not None
+        )
+    )
+
+    async def call_profile_endpoint(endpoint: str) -> tuple[float, bool]:
         profile_input = RequestFuncInput(
             model=model_id,
             model_name=model_name,
             prompt=test_prompt,
-            api_url=base_url + "/start_profile",
+            api_url=base_url + endpoint,
             prompt_len=test_prompt_len,
             output_len=test_output_len,
             logprobs=logprobs,
@@ -563,9 +590,87 @@ async def benchmark(
             ignore_eos=ignore_eos,
             extra_body=extra_body,
         )
+        endpoint_start_time = time.perf_counter()
         profile_output = await request_func(request_func_input=profile_input)
-        if profile_output.success:
-            print("Profiler started")
+        endpoint_ms = (time.perf_counter() - endpoint_start_time) * 1000
+        return endpoint_ms, profile_output.success
+
+    if profile:
+        if profile_prestarted:
+            print("Profiler was prestarted during CUDA graph construction")
+            profile_start_endpoint_ms = 0.0
+            profile_started = True
+            profile_request_phase_seconds = warmup_duration
+            profile_request_sent = warmup_request_count
+            profile_request_completed = warmup_completed
+
+            if profile_disposable:
+                print(
+                    "Disposable capture remains active until server shutdown"
+                )
+            else:
+                # Graph-node metadata and serving activity share one
+                # collection. Stop only at an idle boundary.
+                profile_stop_endpoint_ms, profile_stopped = (
+                    await call_profile_endpoint("/stop_profile")
+                )
+                if profile_stopped:
+                    print("Prestarted profiler stopped after warmup drained")
+        else:
+            print("Starting profiler...")
+            profile_start_endpoint_ms, profile_started = (
+                await call_profile_endpoint("/start_profile")
+            )
+            profile_window_start = time.perf_counter()
+            if profile_started:
+                print("Profiler started")
+
+        if bounded_profile_phase and not profile_prestarted:
+            print(
+                "Running bounded profiling phase "
+                f"(duration={profile_duration}, "
+                f"max_requests={profile_max_requests})..."
+            )
+            (
+                profiled_input_requests,
+                profiled_outputs,
+                profile_request_phase_seconds,
+            ) = await run_request_phase(
+                phase_input_requests=input_requests,
+                phase_pbar=None,
+                phase_request_duration=profile_duration,
+                phase_max_requests=profile_max_requests,
+            )
+            profile_request_sent = len(profiled_input_requests)
+            profile_request_completed = sum(
+                1 for output in profiled_outputs if output.success
+            )
+
+            # Stop only after every profiled request has drained. DeepEP HT
+            # spans the data-parallel ranks, and pausing one rank inside an
+            # in-flight dispatch/combine while Nsight closes its capture can
+            # desynchronize the transport sequence. At idle, both ranks can
+            # stop tracing without perturbing a CUDA graph replay or DeepEP.
+            stop_request_time = time.perf_counter()
+            profile_capture_window_seconds = (
+                stop_request_time - profile_window_start
+            )
+            profile_stop_endpoint_ms, profile_stopped = (
+                await call_profile_endpoint("/stop_profile")
+            )
+            if profile_stopped:
+                print("Profiler stopped after bounded phase")
+
+            if (
+                warmup_duration is not None
+                and warmup_duration > 0
+                and warmup_request_count == profile_request_sent
+                and warmup_completed == warmup_request_count
+                and profile_request_completed == profile_request_sent
+            ):
+                profile_phase_overhead_vs_warmup_percent = (
+                    profile_request_phase_seconds / warmup_duration - 1.0
+                ) * 100.0
 
     pbar = None if disable_tqdm else tqdm(total=progress_total)
     metrics_snapshot_before = await _fetch_prometheus_text(base_url)
@@ -576,25 +681,48 @@ async def benchmark(
         phase_pbar=pbar,
         phase_request_duration=request_duration,
     )
+    # Record the complete request workload. A disposable capture deliberately
+    # remains active and this result is diagnostic-only; other capture modes
+    # stop before or immediately after this duration is recorded.
+    benchmark_duration = time.perf_counter() - benchmark_start_time
 
     if profile:
-        print("Stopping profiler...")
-        profile_input = RequestFuncInput(
-            model=model_id,
-            prompt=test_prompt,
-            api_url=base_url + "/stop_profile",
-            prompt_len=test_prompt_len,
-            output_len=test_output_len,
-            logprobs=logprobs,
-        )
-        profile_output = await request_func(request_func_input=profile_input)
-        if profile_output.success:
-            print("Profiler stopped")
+        if profile_disposable:
+            profile_request_phase_seconds = benchmark_duration
+            profile_request_sent = len(measured_input_requests)
+            profile_request_completed = sum(
+                1 for output in outputs if output.success
+            )
+            if not profile_prestarted:
+                profile_capture_window_seconds = (
+                    time.perf_counter() - profile_window_start
+                )
+            assert profile_start_endpoint_ms is not None
+            profile_control_overhead_ms = profile_start_endpoint_ms
+            print(
+                "Disposable profiler remains active; the harness must "
+                "terminate this server before any unprofiled serving run"
+            )
+        elif not bounded_profile_phase:
+            print("Stopping profiler...")
+            stop_request_time = time.perf_counter()
+            profile_stop_endpoint_ms, profile_stopped = (
+                await call_profile_endpoint("/stop_profile")
+            )
+            profile_capture_window_seconds = (
+                stop_request_time - profile_window_start
+            )
+        if not profile_disposable:
+            if profile_stopped:
+                print("Profiler stopped")
+            assert profile_start_endpoint_ms is not None
+            assert profile_stop_endpoint_ms is not None
+            profile_control_overhead_ms = (
+                profile_start_endpoint_ms + profile_stop_endpoint_ms
+            )
 
     if pbar is not None:
         pbar.close()
-
-    benchmark_duration = time.perf_counter() - benchmark_start_time
 
     metrics_snapshot_after = await _fetch_prometheus_text(base_url)
 
@@ -613,6 +741,51 @@ async def benchmark(
     print("{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
     print("{:<40} {:<10}".format("Successful requests:", metrics.completed))
     print("{:<40} {:<10.2f}".format("Benchmark duration (s):", benchmark_duration))
+    if profile:
+        print(
+            "{:<40} {:<10.2f}".format(
+                "Profiler start endpoint (ms):", profile_start_endpoint_ms
+            )
+        )
+        if profile_stop_endpoint_ms is not None:
+            print(
+                "{:<40} {:<10.2f}".format(
+                    "Profiler stop endpoint (ms):", profile_stop_endpoint_ms
+                )
+            )
+        print(
+            "{:<40} {:<10.2f}".format(
+                "Profiler control overhead (ms):",
+                profile_control_overhead_ms,
+            )
+        )
+        if profile_capture_window_seconds is not None:
+            print(
+                "{:<40} {:<10.2f}".format(
+                    "Profiler capture window (s):",
+                    profile_capture_window_seconds,
+                )
+            )
+        if profile_request_phase_seconds is not None:
+            print(
+                "{:<40} {:<10.2f}".format(
+                    "Profile request phase (s):",
+                    profile_request_phase_seconds,
+                )
+            )
+            print(
+                "{:<40} {:<10}".format(
+                    "Profile requests completed:",
+                    f"{profile_request_completed}/{profile_request_sent}",
+                )
+            )
+        if profile_phase_overhead_vs_warmup_percent is not None:
+            print(
+                "{:<40} {:<10.2f}".format(
+                    "Profile phase vs warmup (%):",
+                    profile_phase_overhead_vs_warmup_percent,
+                )
+            )
     print("{:<40} {:<10}".format("Total input tokens:", metrics.total_input))
     print("{:<40} {:<10}".format("Total generated tokens:", metrics.total_output))
     print(
@@ -640,6 +813,22 @@ async def benchmark(
     result = {
         "duration": benchmark_duration,
         "request_duration": request_duration,
+        "profile_enabled": profile,
+        "profile_prestarted": profile_prestarted,
+        "profile_disposable": profile_disposable,
+        "profile_terminated_with_server": profile_disposable,
+        "profile_start_endpoint_ms": profile_start_endpoint_ms,
+        "profile_stop_endpoint_ms": profile_stop_endpoint_ms,
+        "profile_control_overhead_ms": profile_control_overhead_ms,
+        "profile_duration_requested_seconds": profile_duration,
+        "profile_max_requests": profile_max_requests,
+        "profile_capture_window_seconds": profile_capture_window_seconds,
+        "profile_request_phase_seconds": profile_request_phase_seconds,
+        "profile_request_sent": profile_request_sent,
+        "profile_request_completed": profile_request_completed,
+        "profile_phase_overhead_vs_warmup_percent": (
+            profile_phase_overhead_vs_warmup_percent
+        ),
         "sent_requests": len(outputs),
         "warmup_prompts": warmup_prompts,
         "completed": metrics.completed,
@@ -1052,6 +1241,10 @@ def main(args: argparse.Namespace):
             burstiness=args.burstiness,
             disable_tqdm=args.disable_tqdm,
             profile=args.profile,
+            profile_duration=args.profile_duration,
+            profile_max_requests=args.profile_max_requests,
+            profile_prestarted=args.profile_prestarted,
+            profile_disposable=args.profile_disposable,
             selected_percentile_metrics=args.percentile_metrics.split(","),
             selected_percentiles=[float(p) for p in args.metric_percentiles.split(",")],
             ignore_eos=args.ignore_eos,
@@ -1280,8 +1473,51 @@ if __name__ == "__main__":
     parser.add_argument(
         "--profile",
         action="store_true",
-        help="Use Torch Profiler. The endpoint must be launched with "
-        "VLLM_TORCH_PROFILER_DIR to enable profiler.",
+        help=(
+            "Profile only the measured request window. The server may use "
+            "Torch Profiler (VLLM_TORCH_PROFILER_DIR) or CUDA profiler API "
+            "capture under Nsight Systems (VLLM_TORCH_CUDA_PROFILE=1)."
+        ),
+    )
+    parser.add_argument(
+        "--profile-duration",
+        type=float,
+        default=None,
+        help=(
+            "Bound a dedicated profiled request phase to this many seconds of "
+            "request injection. Profiling stops after those requests drain, "
+            "then the measured serving workload runs unprofiled. By default, "
+            "capture spans the complete measured workload."
+        ),
+    )
+    parser.add_argument(
+        "--profile-max-requests",
+        type=int,
+        default=None,
+        help=(
+            "Bound a dedicated profiled request phase to at most this many "
+            "requests. It can be combined with --profile-duration; whichever "
+            "injection bound is reached first applies. The profiler stops "
+            "only after all profiled requests drain."
+        ),
+    )
+    parser.add_argument(
+        "--profile-prestarted",
+        action="store_true",
+        help=(
+            "Treat CUDA collection as already active from graph construction, "
+            "stop it after warmup requests drain, and run the measured "
+            "workload unprofiled."
+        ),
+    )
+    parser.add_argument(
+        "--profile-disposable",
+        action="store_true",
+        help=(
+            "Leave capture active after the benchmark and require the harness "
+            "to terminate the profiled server. Use this to isolate all actual "
+            "serving measurements from the profiler lifecycle."
+        ),
     )
     parser.add_argument(
         "--save-result",
@@ -1560,5 +1796,13 @@ if __name__ == "__main__":
         args.request_rate == float("inf") or args.request_rate <= 0
     ):
         parser.error("--request-duration requires a positive finite --request-rate")
+    if args.profile_duration is not None and args.profile_duration <= 0:
+        parser.error("--profile-duration must be positive")
+    if args.profile_max_requests is not None and args.profile_max_requests <= 0:
+        parser.error("--profile-max-requests must be positive")
+    if args.profile_prestarted and not args.profile:
+        parser.error("--profile-prestarted requires --profile")
+    if args.profile_disposable and not args.profile:
+        parser.error("--profile-disposable requires --profile")
 
     main(args)

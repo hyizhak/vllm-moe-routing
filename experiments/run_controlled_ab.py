@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
 """Workload-controlled MoE comm/compute A/B experiment driver.
 
-Produces two step-identical nsys traces — baseline top-k router vs. LASER
+Produces step-identical nsys traces — baseline top-k router vs. LASER
 comm-only router — under forced-token replay (VLLM_FORCED_TOKENS_PATH), then
-runs the paired interval analysis. Stages:
+runs the paired interval analysis. By default (--stage all) the experiment
+is SYMMETRIC: it is run in both directions, once replaying tokens recorded
+by the baseline router and once replaying tokens recorded by LASER, so no
+conclusion rests on whose token distribution was replayed. Stages:
 
-  prompts       build deterministic per-rank prompt shards (gsm8k)
-  record        baseline free-running run; records emitted token ids
-  replay-base   baseline under replay, nsys-profiled  (measurement A)
-  replay-laser  LASER under replay, nsys-profiled     (measurement B)
-  analyze       paired interval analysis with validity gates
-  all           everything above in order
+  prompts        build deterministic per-rank prompt shards (--dataset)
+  record         baseline free-running run; records emitted token ids
+  replay-base    baseline under baseline tokens, nsys-profiled  (A)
+  replay-laser   LASER under baseline tokens, nsys-profiled     (B)
+  analyze        paired interval analysis with validity gates -> analysis/
+  record-laser   LASER free-running run; records its token ids
+  replay-base-r  baseline under LASER tokens, nsys-profiled     (A, reversed)
+  replay-laser-r LASER under LASER tokens, nsys-profiled        (B, reversed)
+  analyze-r      paired analysis of the reversed pair -> analysis_reversed/
+  forward / reverse  one direction only
+  all            both directions (the default; keep it symmetric)
 
 Both measurement runs replay the SAME recorded tokens with identical engine
 config, so per-step inputs, batch composition, and sequence lengths are
@@ -74,6 +82,22 @@ STAGE_DIRS = {
     "record": "record",
     "replay-base": "replay_base",
     "replay-laser": "replay_laser",
+    "record-laser": "record_laser",
+    "replay-base-r": "replay_base_r",
+    "replay-laser-r": "replay_laser_r",
+}
+# Which router records / which recording each stage replays.
+RECORD_STAGES = {"record": "recorded_tokens", "record-laser": "recorded_tokens_laser"}
+REPLAY_TOKENS = {
+    "replay-base": "recorded_tokens",
+    "replay-laser": "recorded_tokens",
+    "replay-base-r": "recorded_tokens_laser",
+    "replay-laser-r": "recorded_tokens_laser",
+}
+LASER_STAGES = {"record-laser", "replay-laser", "replay-laser-r"}
+STAGE_PORT_OFFSET = {
+    "record": 0, "replay-base": 1, "replay-laser": 2,
+    "record-laser": 3, "replay-base-r": 4, "replay-laser-r": 5,
 }
 
 
@@ -85,12 +109,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--stage",
         choices=("prompts", "record", "replay-base", "replay-laser",
-                 "analyze", "all"),
+                 "analyze", "record-laser", "replay-base-r", "replay-laser-r",
+                 "analyze-r", "forward", "reverse", "all"),
         default="all",
     )
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--model", default="deepseek",
                         help="Key into MODEL_ROUTING_CONFIGS.")
+    parser.add_argument("--dataset", choices=("gsm8k", "humaneval"),
+                        default="gsm8k")
     parser.add_argument("--dp-size", type=int, default=2)
     parser.add_argument("--prompts-per-rank", type=int, default=32)
     parser.add_argument("--warmup-per-rank", type=int, default=4)
@@ -101,9 +128,20 @@ def parse_args() -> argparse.Namespace:
                         help="Default: first entry of the model's "
                         "candidate_m_values (e.g. deepseek -> 22).")
     parser.add_argument("--t-fix", type=float, default=None)
+    parser.add_argument("--all2all-backend",
+                        default="deepep_high_throughput",
+                        choices=("deepep_high_throughput",
+                                 "deepep_low_latency"),
+                        help="DeepEP all2all kernel family (LL for the "
+                        "low-latency machines; both emit the sidecar).")
     parser.add_argument("--master-port-base", type=int, default=13245)
     parser.add_argument("--no-nsys", action="store_true",
                         help="Run measurement stages without nsys (debug).")
+    parser.add_argument("--analyze-trim-head", type=int, default=0,
+                        help="--paired-trim-head passed to the analyzer "
+                        "(racy chunked-prefill flight at large batch).")
+    parser.add_argument("--analyze-trim-tail", type=int, default=0,
+                        help="--paired-trim-tail passed to the analyzer.")
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args()
 
@@ -133,21 +171,30 @@ def laser_config_json(args: argparse.Namespace) -> str:
 
 
 def build_prompts(args: argparse.Namespace) -> None:
-    """Deterministic per-rank prompt shards from cached gsm8k."""
+    """Deterministic per-rank prompt shards from a cached dataset."""
     from datasets import load_dataset
 
     per_rank = args.warmup_per_rank + args.prompts_per_rank
     needed = per_rank * args.dp_size
-    dataset = load_dataset("openai/gsm8k", "main", split="train")
-    questions = [row["question"] for row in dataset.select(range(needed))]
+    if args.dataset == "gsm8k":
+        dataset = load_dataset("openai/gsm8k", "main", split="train")
+        texts = [f"Question: {row['question']}\nAnswer:" for row in dataset]
+    else:
+        dataset = load_dataset("openai/openai_humaneval", split="test")
+        texts = [row["prompt"] for row in dataset]
+    if needed > len(texts):
+        # HumanEval has only 164 prompts; cycle deterministically for large
+        # batches (prefix caching is off, so repeats still do full work).
+        print(f"[driver] dataset has {len(texts)} prompts < {needed}; cycling")
+        texts = [texts[i % len(texts)] for i in range(needed)]
+    else:
+        texts = texts[:needed]
     args.run_dir.mkdir(parents=True, exist_ok=True)
     for rank in range(args.dp_size):
-        shard = questions[rank * per_rank:(rank + 1) * per_rank]
+        shard = texts[rank * per_rank:(rank + 1) * per_rank]
         payload = {
-            "warmup": [f"Question: {q}\nAnswer:" for q in
-                       shard[:args.warmup_per_rank]],
-            "main": [f"Question: {q}\nAnswer:" for q in
-                     shard[args.warmup_per_rank:]],
+            "warmup": shard[:args.warmup_per_rank],
+            "main": shard[args.warmup_per_rank:],
         }
         path = args.run_dir / f"prompts.rank{rank}.json"
         path.write_text(json.dumps(payload, indent=1), encoding="utf-8")
@@ -167,7 +214,7 @@ def spawn_workers(
     out_dir = args.run_dir / STAGE_DIRS[stage]
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = model_config(args)
-    worker_stage = "record" if stage == "record" else "replay"
+    worker_stage = "record" if stage in RECORD_STAGES else "replay"
 
     processes = []
     log_paths = []
@@ -185,7 +232,7 @@ def spawn_workers(
             env["VLLM_DEEPEP_HT_STATS_DIR"] = str(out_dir / "ht_sidecar")
         if forced:
             env["VLLM_FORCED_TOKENS_PATH"] = str(
-                args.run_dir / f"recorded_tokens.rank{rank}.json"
+                args.run_dir / f"{REPLAY_TOKENS[stage]}.rank{rank}.json"
             )
         command = [
             sys.executable, str(WORKER),
@@ -198,7 +245,10 @@ def spawn_workers(
             "--model-path", cfg["model_path"],
             "--max-tokens", str(args.max_tokens),
             "--max-num-seqs", str(args.max_num_seqs),
+            "--all2all-backend", args.all2all_backend,
         ]
+        if stage in RECORD_STAGES:
+            command += ["--tokens-name", RECORD_STAGES[stage]]
         if laser:
             command += ["--laser-config-json", laser_config_json(args)]
         if profile:
@@ -261,9 +311,9 @@ def write_run_meta(args: argparse.Namespace, stage: str,
 
 
 def run_stage(args: argparse.Namespace, stage: str) -> None:
-    laser = stage == "replay-laser"
-    profile = stage != "record"
-    forced = stage != "record"
+    laser = stage in LASER_STAGES
+    profile = stage in REPLAY_TOKENS
+    forced = stage in REPLAY_TOKENS
     if profile and not args.no_nsys and not args.inner:
         # Re-exec this stage under one nsys session so both DP worker
         # processes share a timebase (required for cross-rank skew).
@@ -276,12 +326,14 @@ def run_stage(args: argparse.Namespace, stage: str) -> None:
             "--stage", stage,
             "--run-dir", str(args.run_dir),
             "--model", args.model,
+            "--dataset", args.dataset,
             "--dp-size", str(args.dp_size),
             "--prompts-per-rank", str(args.prompts_per_rank),
             "--warmup-per-rank", str(args.warmup_per_rank),
             "--max-tokens", str(args.max_tokens),
             "--max-num-seqs", str(args.max_num_seqs),
             "--master-port-base", str(args.master_port_base),
+            "--all2all-backend", args.all2all_backend,
             "--inner",
         ]
         if args.laser_max_candidates:
@@ -293,7 +345,7 @@ def run_stage(args: argparse.Namespace, stage: str) -> None:
         print(f"[driver] nsys wrap: {shlex.join(command[:3])} ...")
         subprocess.run(command, check=True)
         return
-    port_offset = {"record": 0, "replay-base": 1, "replay-laser": 2}[stage]
+    port_offset = STAGE_PORT_OFFSET[stage]
     logs = spawn_workers(
         args, stage, laser=laser, profile=profile, forced=forced,
         port_offset=port_offset,
@@ -310,15 +362,22 @@ def find_trace(out_dir: Path) -> Path:
     return candidates[-1]
 
 
-def run_analysis(args: argparse.Namespace) -> None:
-    base_dir = args.run_dir / STAGE_DIRS["replay-base"]
-    laser_dir = args.run_dir / STAGE_DIRS["replay-laser"]
-    out_dir = args.run_dir / "analysis"
+def run_analysis(args: argparse.Namespace, reverse: bool = False) -> None:
+    suffix = "-r" if reverse else ""
+    base_dir = args.run_dir / STAGE_DIRS["replay-base" + suffix]
+    laser_dir = args.run_dir / STAGE_DIRS["replay-laser" + suffix]
+    out_dir = args.run_dir / ("analysis_reversed" if reverse else "analysis")
     command = [
         sys.executable, str(ANALYZER),
         f"A={find_trace(base_dir)}",
         f"B={find_trace(laser_dir)}",
         "--paired",
+        # Interval engine only: legacy span parity vs nsys-stats is
+        # established (bit-exact) and the legacy pass costs minutes per
+        # analysis at sweep scale.
+        "--skip-legacy",
+        "--paired-trim-head", str(args.analyze_trim_head),
+        "--paired-trim-tail", str(args.analyze_trim_tail),
         "--paired-json", str(out_dir / "paired.json"),
         "--sidecar", f"A={base_dir / 'ht_sidecar'}",
         "--sidecar", f"B={laser_dir / 'ht_sidecar'}",
@@ -335,14 +394,24 @@ def run_analysis(args: argparse.Namespace) -> None:
 def main() -> None:
     args = parse_args()
     args.run_dir = args.run_dir.resolve()
-    stages = ([args.stage] if args.stage != "all" else
-              ["prompts", "record", "replay-base", "replay-laser", "analyze"])
+    forward = ["record", "replay-base", "replay-laser", "analyze"]
+    reverse = ["record-laser", "replay-base-r", "replay-laser-r", "analyze-r"]
+    if args.stage == "all":
+        stages = ["prompts", *forward, *reverse]
+    elif args.stage == "forward":
+        stages = ["prompts", *forward]
+    elif args.stage == "reverse":
+        stages = ["prompts", *reverse]
+    else:
+        stages = [args.stage]
     for stage in stages:
         print(f"\n[driver] ===== stage: {stage} =====")
         if stage == "prompts":
             build_prompts(args)
         elif stage == "analyze":
             run_analysis(args)
+        elif stage == "analyze-r":
+            run_analysis(args, reverse=True)
         else:
             run_stage(args, stage)
 

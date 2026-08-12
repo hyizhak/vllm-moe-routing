@@ -226,6 +226,12 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     Rule(frozenset({LOC_COMPUTE}), _EXPERT_ACT_RE, EXPERT, "expert_activation"),
     Rule(frozenset({LOC_COMPUTE}), _MOE_GLUE_RE, OTHER_MOE, "moe_glue_compute"),
     Rule(frozenset({LOC_COMPUTE}), r".", OTHER_MOE, "moe_glue_compute"),
+    # Sidecar staging copies (deepep_stats_logger): the tiny pinned D2H
+    # copies are the only memcpys inside the dispatch phase, so a dedicated
+    # group makes the instrumentation cost directly reportable from the
+    # trace (expected count: 2 per MoE layer per step).
+    Rule(frozenset({LOC_DISPATCH}), r"^mem(cpy|set)$", OTHER_MOE,
+         "sidecar_stage_copy"),
     # Inside dispatch, non-DeepEP ops are quant/mask/layout glue.
     Rule(frozenset({LOC_DISPATCH}), r".", OTHER_MOE, "moe_glue_dispatch"),
     # Inside combine, GEMM/activation/elementwise = shared experts running
@@ -608,6 +614,16 @@ class StepRecord:
         all_union = merge_intervals([*moe_union, *self.non_moe])
         out["gpu_active"] = union_length(all_union)
         out["gpu_idle"] = max(out["wall"] - out["gpu_active"], 0)
+        # Router-independent workload proxy (raw sums): attention, dense
+        # GEMM, sampler, memcpy can never contain router-adjacent ops, so
+        # their paired delta is the clean validity signal even when generic
+        # elementwise names leak router glue into NON_MOE.
+        out["non_moe_workload"] = (
+            self.sums.get("group:attention", 0)
+            + self.sums.get("group:dense_gemm", 0)
+            + self.sums.get("group:sampler", 0)
+            + self.sums.get("group:memcpy_other", 0)
+        )
         # Exact wall identity components (mutually exclusive, sum + idle = wall)
         non_moe_excl = subtract_merged(self.non_moe, moe_union)
         other_excl = subtract_merged(
@@ -896,8 +912,13 @@ def build_step_tables(
                     continue
                 phase_index = _locate(phase_ranges, api_start)
                 location = phase_ranges[phase_index][2] if phase_index is not None else LOC_STEP
-                coarse, _, _ = classifier.classify(location, name)
-                if coarse != NON_MOE:
+                coarse, group, _ = classifier.classify(location, name)
+                # Workload signature over ATTENTION kernels only: they are
+                # router-independent and capture batch/seqlen shapes fully.
+                # Broader NON_MOE hashing leaks router-adjacent elementwise
+                # ops (e.g. top-k weight renormalisation) and then differs on
+                # every step between routers by construction.
+                if coarse != NON_MOE or group != "attention":
                     continue
                 grid = op[7]
                 seq = records[step_index].seq

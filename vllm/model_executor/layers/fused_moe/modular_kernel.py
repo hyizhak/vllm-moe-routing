@@ -803,7 +803,7 @@ class FusedMoEModularKernel(torch.nn.Module):
         self.layer_name = layer_name
         # Expose the layer identity to the prepare/finalize backend (one
         # instance per layer) for per-layer sidecar logging, e.g.
-        # deepep_ht_stats_logger.
+        # deepep_stats_logger.
         if layer_name is not None:
             prepare_finalize.layer_name = layer_name
         self._moe_nsys_annotator = get_moe_nsys_annotator()

@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import io
 import json
 import os
@@ -978,6 +979,7 @@ STEP_METRICS = (
     "other_moe_active",
     "non_moe",
     "non_moe_excl",
+    "non_moe_workload",
     "other_moe_excl",
     "interstice",
     "dummy_moe",
@@ -1058,9 +1060,59 @@ def interval_analyze(
             )
         )
 
+    # Instrumentation overhead as collected data (report table): nsys's own
+    # PROFILER_OVERHEAD events inside each rank's analyzed step span, plus
+    # the sidecar staging copies via their dedicated classifier group. The
+    # docstring caveat stands: this quantifies in-trace tracer work, not an
+    # end-to-end unprofiled slowdown.
+    overhead_windows = {
+        f"pid{rank.pid}": (rank.kept[0].cpu_start, rank.kept[-1].cpu_end)
+        for rank in ranks
+        if rank.kept
+    }
+    profiler_overhead = load_profiler_overhead(sqlite_path, overhead_windows)
+    instrumentation: dict[str, dict] = {}
+    for rank in ranks:
+        if not rank.kept:
+            continue
+        n_steps = len(rank.kept)
+        sidecar_ms_per_step = (
+            sum(
+                record.sums.get("group:sidecar_stage_copy", 0)
+                for record in rank.kept
+            )
+            / n_steps
+            / ni.NS_PER_MS
+        )
+        wall_ms_per_step = (
+            sum(rank.derived[record.seq]["wall"] for record in rank.kept)
+            / n_steps
+            / ni.NS_PER_MS
+        )
+        overhead = profiler_overhead.get(f"pid{rank.pid}")
+        instrumentation[rank.tag] = {
+            "steps": n_steps,
+            "sidecar_stage_copy_ms_per_step": sidecar_ms_per_step,
+            "sidecar_share_of_step_wall": (
+                sidecar_ms_per_step / wall_ms_per_step
+                if wall_ms_per_step
+                else 0.0
+            ),
+            "profiler_overhead_in_trace_fraction": (
+                overhead.in_trace_fraction if overhead else None
+            ),
+            "profiler_overhead_ms_in_window": (
+                overhead.in_trace_ms if overhead else None
+            ),
+            "profiler_overhead_events": (
+                overhead.event_count if overhead else None
+            ),
+        }
+
     total_ns = sum(total_op_ns.values())
     unmatched_ns = sum(entry[1] for entry in classifier.unmatched.values())
     diagnostics = {
+        "instrumentation": instrumentation,
         "sqlite_path": str(sqlite_path),
         "total_gpu_op_ms": total_ns / ni.NS_PER_MS,
         "attributed_ms": attributed_ns / ni.NS_PER_MS,
@@ -1145,6 +1197,10 @@ def summarize_interval_class(
         "compute_active_ms": totals["compute_active"],
         "compute_only_ms": totals["compute_only"],
         "other_moe_active_ms": totals["other_moe_active"],
+        # Exclusive wall-partition components (comm_only + overlap +
+        # compute_only + other_moe_excl + non_moe_excl + gpu_idle = wall):
+        "other_moe_excl_ms": totals["other_moe_excl"],
+        "non_moe_excl_ms": totals["non_moe_excl"],
         "non_moe_ms": totals["non_moe"],
         "interstice_ms": totals["interstice"],
         "dummy_moe_ms": totals["dummy_moe"],
@@ -1287,8 +1343,10 @@ PER_STEP_COLUMNS = (
     "comm_only_ms",
     "compute_only_ms",
     "other_moe_active_ms",
+    "other_moe_excl_ms",
     "moe_bubble_ms",
     "non_moe_ms",
+    "non_moe_excl_ms",
     "non_moe_attention_ms",
     "non_moe_sampler_ms",
     "non_moe_other_ms",
@@ -1350,8 +1408,10 @@ def per_step_rows(
                     "comm_only_ms": d["comm_only"] / ms,
                     "compute_only_ms": d["compute_only"] / ms,
                     "other_moe_active_ms": d["other_moe_active"] / ms,
+                    "other_moe_excl_ms": d["other_moe_excl"] / ms,
                     "moe_bubble_ms": d["moe_bubble"] / ms,
                     "non_moe_ms": d["non_moe"] / ms,
+                    "non_moe_excl_ms": d["non_moe_excl"] / ms,
                     "non_moe_attention_ms": attention,
                     "non_moe_sampler_ms": sampler,
                     "non_moe_other_ms": max(non_moe_total_sum - non_moe_named, 0.0),
@@ -1386,21 +1446,22 @@ def write_per_step_file(path: Path, rows: list[dict[str, Any]]) -> None:
 
 # ---------------------------------------------------------------------------
 # HT token/byte sidecar ingestion (produced by
-# vllm/model_executor/layers/fused_moe/deepep_ht_stats_logger.py)
+# vllm/model_executor/layers/fused_moe/deepep_stats_logger.py)
 # ---------------------------------------------------------------------------
 
 
 def load_sidecar_files(spec: str) -> dict[int, list[dict[str, Any]]]:
     """Load sidecar JSONL rows grouped into per-forward records per pid.
 
-    ``spec`` is a file, a directory (all ``*.jsonl`` inside), or a glob.
+    ``spec`` is a file, a directory (all ``*.jsonl`` / ``*.jsonl.gz``
+    inside), or a glob.
     Returns {pid: [forward, ...]} where each forward aggregates one MoE
     model forward: {"seq", "dummy", "tokens", "tokens_dispatched",
     "tokens_remote", "bytes_remote", "bytes_wire", "recv_rows"}.
     """
     root = Path(spec)
     if root.is_dir():
-        files = sorted(root.glob("*.jsonl"))
+        files = sorted(root.glob("*.jsonl*"))
     elif root.exists():
         files = [root]
     else:
@@ -1410,7 +1471,8 @@ def load_sidecar_files(spec: str) -> dict[int, list[dict[str, Any]]]:
 
     by_pid: dict[int, dict[int, dict[str, Any]]] = defaultdict(dict)
     for file_path in files:
-        with file_path.open("r", encoding="utf-8") as handle:
+        opener = gzip.open if file_path.suffix == ".gz" else open
+        with opener(file_path, "rt", encoding="utf-8") as handle:
             for line in handle:
                 line = line.strip()
                 if not line:
@@ -1502,10 +1564,82 @@ def paired_compare(
     trim_tail: int = 0,
 ) -> dict[str, Any]:
     """Per-step paired deltas (B - A) with validity gates."""
+    ms = ni.NS_PER_MS
+    result: dict[str, Any] = {
+        "a": {
+            "label": run_a.label,
+            "report": run_a.report,
+            "instrumentation": run_a.diagnostics.get("instrumentation"),
+        },
+        "b": {
+            "label": run_b.label,
+            "report": run_b.report,
+            "instrumentation": run_b.diagnostics.get("instrumentation"),
+        },
+        "trim_head": trim_head,
+        "trim_tail": trim_tail,
+        "gates": {},
+        "rank_pairs": {},
+    }
+    gates: dict[str, dict[str, Any]] = result["gates"]
+
+    def set_gate(name: str, ok: bool | None, detail: str) -> None:
+        gates[name] = {"pass": ok, "detail": detail}
+
+    if len(run_a.ranks) != len(run_b.ranks):
+        set_gate(
+            "rank_count",
+            False,
+            f"{len(run_a.ranks)} ranks vs {len(run_b.ranks)}",
+        )
+        return result
+    set_gate("rank_count", True, f"{len(run_a.ranks)} ranks in both runs")
+
+    # Rank identity: engine-core pid order is a spawn race, so the DP rank
+    # holding a given prompt shard can differ between runs. Pair ranks by
+    # their per-step token sequences (the shard fingerprint), not pid order.
+    if 1 < len(run_b.ranks) <= 6:
+        import itertools
+
+        def signature(rank: IntervalRank) -> tuple:
+            # tokens alone cannot distinguish shards once every decode step
+            # has the same batch size; the non-MoE kernel CRC (attention
+            # shapes) identifies the shard even then.
+            return tuple(
+                (record.tokens, record.non_moe_crc) for record in rank.kept
+            )
+
+        a_signatures = [signature(rank) for rank in run_a.ranks]
+        best_cost, best_perm = None, tuple(range(len(run_b.ranks)))
+        for perm in itertools.permutations(range(len(run_b.ranks))):
+            cost = 0
+            for a_sig, b_index in zip(a_signatures, perm):
+                b_sig = signature(run_b.ranks[b_index])
+                cost += abs(len(a_sig) - len(b_sig)) + sum(
+                    1 for x, y in zip(a_sig, b_sig) if x != y
+                )
+            if best_cost is None or cost < best_cost:
+                best_cost, best_perm = cost, perm
+        if best_perm != tuple(range(len(run_b.ranks))):
+            run_b = IntervalRun(
+                label=run_b.label, report=run_b.report,
+                ranks=[run_b.ranks[i] for i in best_perm],
+                classifier=run_b.classifier, diagnostics=run_b.diagnostics,
+            )
+        result["rank_pairing"] = {
+            "b_permutation": list(best_perm),
+            "token_mismatch_cost": best_cost,
+            "note": "B ranks reordered to match A prompt shards by per-step "
+            "token sequence" if best_perm != tuple(range(len(run_b.ranks)))
+            else "pid order already matched",
+        }
+
     if trim_head or trim_tail:
-        # The nsys capture edge can clip a partial step at either end of a
-        # trace; trimming the same count from BOTH runs keeps index pairing
-        # meaningful. Trims are reported, never silent.
+        # The nsys capture edge / racy prefill flight can differ at either
+        # end of a trace; trimming the same count from BOTH runs keeps index
+        # pairing meaningful. Trims run AFTER rank pairing (the trimmed-off
+        # head steps are what makes shards distinguishable) and are
+        # reported, never silent.
         def _trim(rank: IntervalRank) -> IntervalRank:
             end = len(rank.kept) - trim_tail
             return IntervalRank(
@@ -1534,62 +1668,6 @@ def paired_compare(
             ranks=[_trim(rank) for rank in run_b.ranks],
             classifier=run_b.classifier, diagnostics=run_b.diagnostics,
         )
-    ms = ni.NS_PER_MS
-    result: dict[str, Any] = {
-        "a": {"label": run_a.label, "report": run_a.report},
-        "b": {"label": run_b.label, "report": run_b.report},
-        "trim_head": trim_head,
-        "trim_tail": trim_tail,
-        "gates": {},
-        "rank_pairs": {},
-    }
-    gates: dict[str, dict[str, Any]] = result["gates"]
-
-    def set_gate(name: str, ok: bool | None, detail: str) -> None:
-        gates[name] = {"pass": ok, "detail": detail}
-
-    if len(run_a.ranks) != len(run_b.ranks):
-        set_gate(
-            "rank_count",
-            False,
-            f"{len(run_a.ranks)} ranks vs {len(run_b.ranks)}",
-        )
-        return result
-    set_gate("rank_count", True, f"{len(run_a.ranks)} ranks in both runs")
-
-    # Rank identity: engine-core pid order is a spawn race, so the DP rank
-    # holding a given prompt shard can differ between runs. Pair ranks by
-    # their per-step token sequences (the shard fingerprint), not pid order.
-    if 1 < len(run_b.ranks) <= 6:
-        import itertools
-
-        def signature(rank: IntervalRank) -> tuple[int, ...]:
-            return tuple(record.tokens for record in rank.kept)
-
-        a_signatures = [signature(rank) for rank in run_a.ranks]
-        best_cost, best_perm = None, tuple(range(len(run_b.ranks)))
-        for perm in itertools.permutations(range(len(run_b.ranks))):
-            cost = 0
-            for a_sig, b_index in zip(a_signatures, perm):
-                b_sig = signature(run_b.ranks[b_index])
-                cost += abs(len(a_sig) - len(b_sig)) + sum(
-                    1 for x, y in zip(a_sig, b_sig) if x != y
-                )
-            if best_cost is None or cost < best_cost:
-                best_cost, best_perm = cost, perm
-        if best_perm != tuple(range(len(run_b.ranks))):
-            run_b = IntervalRun(
-                label=run_b.label, report=run_b.report,
-                ranks=[run_b.ranks[i] for i in best_perm],
-                classifier=run_b.classifier, diagnostics=run_b.diagnostics,
-            )
-        result["rank_pairing"] = {
-            "b_permutation": list(best_perm),
-            "token_mismatch_cost": best_cost,
-            "note": "B ranks reordered to match A prompt shards by per-step "
-            "token sequence" if best_perm != tuple(range(len(run_b.ranks)))
-            else "pid order already matched",
-        }
 
     # Preemption / recompute: only recoverable from driver metadata.
     preempt_details = []
@@ -1676,8 +1754,14 @@ def paired_compare(
         all_wall_deltas.extend(deltas["wall"])
 
         # Accounting on decode means: exact identity and task-style form.
-        def mean_of(key: str) -> float:
-            values = [deltas[key][i] for i in decode_indexes]
+        def mean_of(
+            key: str,
+            current_deltas: dict[str, list[float]] = deltas,
+            current_decode_indexes: list[int] = decode_indexes,
+        ) -> float:
+            values = [
+                current_deltas[key][i] for i in current_decode_indexes
+            ]
             return sum(values) / len(values) if values else 0.0
 
         exact = {
@@ -1785,16 +1869,29 @@ def paired_compare(
             for tag, p in result["rank_pairs"].items()
         ),
     )
-    mean_nonmoe_deltas = [
-        pair["delta_stats_decode"].get("non_moe", {}).get("mean", 0.0)
-        for pair in result["rank_pairs"].values()
-    ]
-    worst_nonmoe = max((abs(v) for v in mean_nonmoe_deltas), default=0.0)
+    # Gate on the router-independent workload groups (attention/dense-GEMM/
+    # sampler/memcpy): generic elementwise names can carry router-adjacent
+    # glue in either run, so full non-MoE is reported but not gated.
+    worst_workload = max(
+        (
+            abs(pair["delta_stats_decode"].get("non_moe_workload", {}).get("mean", 0.0))
+            for pair in result["rank_pairs"].values()
+        ),
+        default=0.0,
+    )
+    worst_nonmoe = max(
+        (
+            abs(pair["delta_stats_decode"].get("non_moe", {}).get("mean", 0.0))
+            for pair in result["rank_pairs"].values()
+        ),
+        default=0.0,
+    )
     set_gate(
         "non_moe_delta_within_noise",
-        worst_nonmoe <= nonmoe_gate_ms,
-        f"max |mean d_non_moe| = {worst_nonmoe:.4f} ms "
-        f"(threshold {nonmoe_gate_ms} ms)",
+        worst_workload <= nonmoe_gate_ms,
+        f"max |mean d(attention+gemm+sampler+memcpy)| = {worst_workload:.4f} ms "
+        f"(threshold {nonmoe_gate_ms} ms); full d_non_moe = {worst_nonmoe:.4f} ms "
+        "(informational: generic elementwise may carry router glue)",
     )
     dummy_ms = {
         run.label: sum(
@@ -2129,7 +2226,7 @@ def main() -> None:
         "--sidecar",
         action="append",
         metavar="LABEL=PATH",
-        help="HT token/byte sidecar JSONL (file, dir, or glob) for the "
+        help="HT token/byte sidecar JSONL or JSONL.gz (file, dir, or glob) for the "
         "report with this label; enables byte accounting.",
     )
     parser.add_argument(

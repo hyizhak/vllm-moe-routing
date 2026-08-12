@@ -1,18 +1,18 @@
-"""Plot the MoE per-step time breakdown (dispatch/combine/compute/non-MoE).
+"""Plot the Nsight Systems MoE GPU-time breakdown.
 
-Consumes the per-rank jsonl files written under VLLM_MOE_PHASE_TIMING (see
+Consumes ``.nsys-rep`` or exported ``.sqlite`` profiles (see
 analyze_time_breakdown.py) and renders paper-style horizontal stacked bars:
-one bar per run and step class (decode/prefill), segments showing where the
-mean step goes. The dispatch+combine share of the step — the Amdahl ceiling
-for comm-only routing — is annotated at each bar end.
+one bar per run and step class (decode/prefill), with dispatch, combine,
+expert compute, and the non-MoE remainder.  The dispatch+combine share of the
+projected model-forward GPU span is annotated at each bar end.
 
 Examples:
     # one or more runs, labelled
     python plot_time_breakdown.py \
-        --log-prefix "DeepSeek comm-only=balancing_log/deepseek-gsm8k-laser-comm-only-12-9_moe_timing"
+        --report "DeepSeek comm-only=results/deepseek_comm.nsys-rep"
 
-    # discover every *_moe_timing stem in balancing_log/
-    python plot_time_breakdown.py --log-dir balancing_log
+    # discover profiles in a result directory
+    python plot_time_breakdown.py --report-dir results
 """
 
 import argparse
@@ -22,7 +22,6 @@ import re
 
 import matplotlib.pyplot as plt
 import seaborn as sns
-
 from analyze_time_breakdown import collect_step_classes, load_rows
 from utils.plot_style import (
     LEGEND_BORDERAXESPAD,
@@ -41,8 +40,18 @@ PLOT_DIR = "plots"
 # is warm; the non-MoE remainder is a deliberately neutral fold. CVD
 # separation of the chromatic slots validated (dataviz six checks).
 PHASE_SPECS = [
-    {"key": "dispatch", "label": "Dispatch (all-to-all)", "color": "#0072B2", "hatch": None},
-    {"key": "combine", "label": "Combine (all-to-all)", "color": "#56B4E9", "hatch": "//"},
+    {
+        "key": "dispatch",
+        "label": "Dispatch (all-to-all)",
+        "color": "#0072B2",
+        "hatch": None,
+    },
+    {
+        "key": "combine",
+        "label": "Combine (all-to-all)",
+        "color": "#56B4E9",
+        "hatch": "//",
+    },
     {"key": "compute", "label": "Expert compute", "color": "#E69F00", "hatch": None},
     {"key": "other", "label": "Non-MoE", "color": "#999999", "hatch": None},
 ]
@@ -54,29 +63,28 @@ def _set_plot_style():
     set_plot_style(plt, sns=sns, rc_params=MEDIUM_RCPARAMS)
 
 
-def parse_prefix_arg(item: str) -> tuple[str, str]:
-    """"LABEL=stem" -> (LABEL, stem); bare stem -> label from basename."""
-    label, sep, stem = item.partition("=")
+def parse_report_arg(item: str) -> tuple[str, str]:
+    """ "LABEL=report" -> (LABEL, report); infer a label for bare paths."""
+    label, sep, report = item.partition("=")
     if sep:
-        return label, stem
-    return prefix_label(item), item
+        return label, report
+    return report_label(item), item
 
 
-def prefix_label(stem: str) -> str:
-    name = os.path.basename(stem)
-    name = re.sub(r"_moe_timing$", "", name)
-    name = re.sub(r"_moe_chunked_log$", "", name)
+def report_label(report: str) -> str:
+    name = os.path.basename(report)
+    name = re.sub(r"\.(nsys-rep|sqlite)$", "", name)
     return name
 
 
-def discover_prefixes(log_dir: str) -> list[tuple[str, str]]:
-    stems = sorted(
-        {
-            re.sub(r"\.(dp\d+\.)?(rank\d+|pid\d+)\.jsonl$", "", path)
-            for path in glob.glob(os.path.join(log_dir, "*_moe_timing.*.jsonl"))
-        }
-    )
-    return [(prefix_label(stem), stem) for stem in stems]
+def discover_reports(report_dir: str) -> list[tuple[str, str]]:
+    """Prefer existing SQLite exports and avoid loading both file formats."""
+    by_stem = {}
+    for path in sorted(glob.glob(os.path.join(report_dir, "*.nsys-rep"))):
+        by_stem[re.sub(r"\.nsys-rep$", "", path)] = path
+    for path in sorted(glob.glob(os.path.join(report_dir, "*.sqlite"))):
+        by_stem[re.sub(r"\.sqlite$", "", path)] = path
+    return [(report_label(path), path) for path in by_stem.values()]
 
 
 # Bucket widths (tokens) for batch-matched standardization.
@@ -84,16 +92,17 @@ MATCH_BUCKET_WIDTH = {"decode": 64, "prefill": 1024}
 MATCH_MIN_STEPS = 3
 
 
-def pool_run_entries(stem: str, decode_token_threshold: int) -> dict[str, list]:
-    """Matched step entries per class, pooled across rank files.
-
-    collect_step_classes must run per rank file: seq counters restart per
-    engine, so rows from different ranks may not be merged before matching.
-    """
-    per_rank = load_rows(stem)
+def pool_run_entries(
+    report: str,
+    decode_token_threshold: int,
+    skip_first_steps: int = 0,
+    nsys_bin: str = "nsys",
+) -> dict[str, list]:
+    """Matched projected steps per class, pooled across worker processes."""
+    per_rank = load_rows(report, nsys_bin)
     pooled: dict[str, list] = {"decode": [], "prefill": []}
     for rows in per_rank.values():
-        classes = collect_step_classes(rows, decode_token_threshold)
+        classes = collect_step_classes(rows, decode_token_threshold, skip_first_steps)
         for name in pooled:
             pooled[name].extend(classes[name])
     return pooled
@@ -123,10 +132,7 @@ def common_bucket_weights(all_runs_entries: list[list], cls: str) -> dict:
         if all(len(buckets[b]) >= MATCH_MIN_STEPS for buckets in per_run_buckets)
     }
     weights = {
-        b: sum(
-            sum(e["num_tokens"] for e in buckets[b])
-            for buckets in per_run_buckets
-        )
+        b: sum(sum(e["num_tokens"] for e in buckets[b]) for buckets in per_run_buckets)
         for b in shared
     }
     total = sum(weights.values())
@@ -150,9 +156,7 @@ def stats_from_entries(
         toks = sum(e["num_tokens"] for e in bucket_entries)
         total = sum(e["total"] for e in bucket_entries) / toks * 1000.0
         phases = {
-            p["key"]: sum(e["phases"][p["key"]] for e in bucket_entries)
-            / toks
-            * 1000.0
+            p["key"]: sum(e["phases"][p["key"]] for e in bucket_entries) / toks * 1000.0
             for p in PHASE_SPECS
             if p["key"] != "other"
         }
@@ -200,7 +204,9 @@ def plot_breakdown(runs, classes, outdir, name, normalize="step"):
         for cls in classes:
             if cls in stats_by_class:
                 bar_label = (
-                    f"{label}\n{CLASS_LABELS[cls]}" if len(runs) > 1 else CLASS_LABELS[cls]
+                    f"{label}\n{CLASS_LABELS[cls]}"
+                    if len(runs) > 1
+                    else CLASS_LABELS[cls]
                 )
                 bars.append((bar_label, stats_by_class[cls]))
     if not bars:
@@ -300,19 +306,20 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "--log-prefix",
+        "--report",
         action="append",
         default=[],
-        metavar="[LABEL=]STEM",
-        help="Timing-file stem (repeatable), optionally labelled.",
+        metavar="[LABEL=]REPORT",
+        help="Nsight .nsys-rep/.sqlite input (repeatable), optionally labelled.",
     )
     parser.add_argument(
-        "--log-dir",
+        "--report-dir",
         default=None,
-        help="Discover every *_moe_timing stem in this directory "
-        f"(e.g. balancing_log).",
+        help="Discover every .nsys-rep/.sqlite profile in this directory.",
     )
     parser.add_argument("--decode-token-threshold", type=int, default=1024)
+    parser.add_argument("--skip-first-steps", type=int, default=0)
+    parser.add_argument("--nsys-bin", default="nsys")
     parser.add_argument(
         "--normalize",
         choices=["step", "tokens", "matched"],
@@ -333,28 +340,31 @@ def main() -> None:
     parser.add_argument("--name", default="time_breakdown")
     args = parser.parse_args()
 
-    prefixes = [parse_prefix_arg(item) for item in args.log_prefix]
-    if args.log_dir:
-        prefixes.extend(discover_prefixes(args.log_dir))
-    if not prefixes:
-        raise SystemExit("Give --log-prefix and/or --log-dir.")
+    reports = [parse_report_arg(item) for item in args.report]
+    if args.report_dir:
+        reports.extend(discover_reports(args.report_dir))
+    if not reports:
+        raise SystemExit("Give --report and/or --report-dir.")
 
     pooled_runs = []
-    for label, stem in prefixes:
-        pooled = pool_run_entries(stem, args.decode_token_threshold)
+    for label, report in reports:
+        pooled = pool_run_entries(
+            report,
+            args.decode_token_threshold,
+            args.skip_first_steps,
+            args.nsys_bin,
+        )
         if any(pooled.values()):
             pooled_runs.append((label, pooled))
         else:
-            print(f"[warn] no matched steps for {stem}; skipped")
+            print(f"[warn] no matched steps for {report}; skipped")
     if not pooled_runs:
         raise SystemExit("No usable timing logs.")
 
     weights: dict[str, dict] = {}
     if args.normalize == "matched":
         for cls in args.classes:
-            entry_lists = [
-                pooled[cls] for _, pooled in pooled_runs if pooled[cls]
-            ]
+            entry_lists = [pooled[cls] for _, pooled in pooled_runs if pooled[cls]]
             if entry_lists:
                 weights[cls] = common_bucket_weights(entry_lists, cls)
                 if not weights[cls]:
@@ -374,15 +384,12 @@ def main() -> None:
                 stats_by_class[cls] = stats
                 if args.normalize == "matched":
                     print(
-                        f"{label} / {cls}: {stats['steps']} steps inside "
-                        "shared buckets"
+                        f"{label} / {cls}: {stats['steps']} steps inside shared buckets"
                     )
         if stats_by_class:
             runs.append((label, stats_by_class))
 
-    plot_breakdown(
-        runs, args.classes, args.outdir, args.name, normalize=args.normalize
-    )
+    plot_breakdown(runs, args.classes, args.outdir, args.name, normalize=args.normalize)
 
 
 if __name__ == "__main__":

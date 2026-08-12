@@ -42,6 +42,12 @@ from vllm.model_executor.layers.fused_moe.config import (
     normalize_comm_cost_tiers,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe import zero_experts_compute_triton
+from vllm.model_executor.layers.fused_moe.laser_score_capture import (
+    maybe_capture_router_logits,
+)
+from vllm.model_executor.layers.fused_moe.laser_stats_logger import (
+    maybe_init_laser_stats_logger,
+)
 from vllm.model_executor.layers.fused_moe.laser_tuner import (
     get_laser_tuner,
     maybe_init_laser_tuner,
@@ -50,11 +56,11 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import (
     FusedMoEPermuteExpertsUnpermute,
     FusedMoEPrepareAndFinalize,
 )
-from vllm.model_executor.layers.fused_moe.phase_timer import (
-    get_moe_phase_timer,
+from vllm.model_executor.layers.fused_moe.phase_annotator import (
+    get_moe_nsys_annotator,
 )
 
-# Shared no-op context for the timing-disabled hot path (stateless, safe to
+# Shared no-op context for the profiling-disabled hot path (stateless, safe to
 # reuse across call sites).
 _MOE_NULL_CTX = nullcontext()
 from vllm.model_executor.layers.fused_moe.rocm_aiter_fused_moe import (
@@ -1948,6 +1954,26 @@ class FusedMoE(CustomOp):
         if self.gate is not None:
             router_logits, _ = self.gate(hidden_states)
 
+        # Research-only, environment-gated score capture.  This sits before
+        # routing so a vanilla model run records the authoritative logits used
+        # by native Top-k/grouped-Top-k without changing the selected experts.
+        maybe_capture_router_logits(
+            layer_name=self.layer_name,
+            router_logits=router_logits,
+            top_k=self.top_k,
+            scoring_func=self.scoring_func,
+            use_grouped_topk=self.use_grouped_topk,
+            topk_group=getattr(self, "topk_group", None),
+            num_expert_group=getattr(self, "num_expert_group", None),
+            routed_scaling_factor=getattr(
+                self, "routed_scaling_factor", 1.0
+            ),
+            renormalize=self.renormalize,
+            e_score_correction_bias=getattr(
+                self, "e_score_correction_bias", None
+            ),
+        )
+
         if use_chunked_impl:
             return self.forward_impl_chunked(
                 hidden_states, router_logits, has_separate_shared_experts
@@ -1964,18 +1990,20 @@ class FusedMoE(CustomOp):
             else nullcontext()
         )
 
-        # Phase timing for the naive (non-modular, e.g. AgRs) dispatch/
-        # combine path; the modular-kernel path brackets its own phases.
+        # Nsight annotations for the naive (non-modular, e.g. AgRs) dispatch/
+        # combine path; the modular-kernel path annotates its own phases.
         # Here "compute" includes routing (quant_method.apply does both).
-        timer = get_moe_phase_timer() if do_naive_dispatch_combine else None
+        annotator = (
+            get_moe_nsys_annotator() if do_naive_dispatch_combine else None
+        )
 
         with sp_ctx:
             if do_naive_dispatch_combine:
                 with (
-                    timer.time(
-                        "dispatch", self.layer_name, hidden_states.shape[0]
+                    annotator.phase(
+                        "dispatch", self.layer_name
                     )
-                    if timer is not None
+                    if annotator is not None
                     else _MOE_NULL_CTX
                 ):
                     hidden_states_combined, router_logits = (
@@ -2006,8 +2034,8 @@ class FusedMoE(CustomOp):
 
             # Matrix multiply.
             with (
-                timer.time("compute", self.layer_name, hidden_states.shape[0])
-                if timer is not None
+                annotator.phase("compute", self.layer_name)
+                if annotator is not None
                 else _MOE_NULL_CTX
             ):
                 final_hidden_states = self.quant_method.apply(
@@ -2063,10 +2091,10 @@ class FusedMoE(CustomOp):
             def combine_output(states: torch.Tensor) -> torch.Tensor:
                 if do_naive_dispatch_combine:
                     with (
-                        timer.time(
-                            "combine", self.layer_name, hidden_states.shape[0]
+                        annotator.phase(
+                            "combine", self.layer_name
                         )
-                        if timer is not None
+                        if annotator is not None
                         else _MOE_NULL_CTX
                     ):
                         states = get_ep_group().combine(
@@ -2168,6 +2196,7 @@ class LaserRoutingMixin:
     _laser_comm_cost_only = False
     _laser_is_random_mode = False
     _laser_log_metrics = False
+    _laser_log_routing_stats = False
     _laser_epsilon_high = 0.7
     _laser_t_fix = 0.0
     _laser_chunk_size = 0
@@ -2222,6 +2251,8 @@ class LaserRoutingMixin:
     _laser_post_balance_rank_load_cache = None
     _laser_post_balance_pool_ids_cache = None
     _laser_post_balance_pool_prob_cache = None
+    _laser_stats_fanout_cache = None
+    _laser_stats_ones_cache = None
     # Hierarchical comm-cost state; None means binary local/remote costs.
     _laser_comm_tiers = None
     _laser_rank_node_ids_cache = None
@@ -2381,12 +2412,46 @@ class LaserRoutingMixin:
             torch.zeros(1, dtype=torch.int64),
             persistent=False,
         )
+
+        # Cumulative float64 routing-stat counters (see
+        # LaserConfig.log_routing_stats). Monotonic so chunked/multi-forward
+        # steps accumulate; the stats logger snapshots them between engine
+        # steps and reports interval deltas. float64 keeps counts exact far
+        # past the f32 16.7M integer ceiling.
+        self.register_buffer(
+            "laser_stats_expert_counts",
+            torch.zeros(self.global_num_experts, dtype=torch.float64),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_stats_fanout_sum",
+            torch.zeros((), dtype=torch.float64),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_stats_token_count",
+            torch.zeros((), dtype=torch.float64),
+            persistent=False,
+        )
+        self.register_buffer(
+            "laser_stats_call_count",
+            torch.zeros((), dtype=torch.float64),
+            persistent=False,
+        )
+
         self.laser_locality_enabled = False
         self._refresh_laser_locality_state()
 
         tuner = get_laser_tuner()
         if tuner is not None:
             tuner.register_layer(self)
+
+        # The stats logger samples eligible layers between engine steps; it
+        # checks _laser_log_routing_stats at sample time because the routing
+        # plan (which parses the flag) may be rebuilt after this point.
+        stats_logger = maybe_init_laser_stats_logger()
+        if stats_logger is not None:
+            stats_logger.register_layer(self)
 
         self._laser_subsample_noise_cache: torch.Tensor | None = None
         self._laser_select_noise_cache: torch.Tensor | None = None
@@ -2854,6 +2919,12 @@ class LaserRoutingMixin:
         self._laser_comm_cost_only = comm_cost_only
         self._laser_is_random_mode = cfg.mode == LaserMode.RANDOM
         self._laser_log_metrics = bool(cfg.log_metrics)
+        # Unlike log_metrics this does NOT enter _laser_fast_path_static_ok:
+        # the stats are derived from the final topk_ids on whichever path
+        # ran, so monitoring never changes the code path being measured.
+        self._laser_log_routing_stats = bool(
+            getattr(cfg, "log_routing_stats", False)
+        )
         self._laser_epsilon_high = float(cfg.epsilon_high)
         self._laser_t_fix = float(cfg.t_fix)
         t_fix_reference = getattr(cfg, "t_fix_reference", "top1")
@@ -3443,6 +3514,76 @@ class LaserRoutingMixin:
         decay = self._laser_ema_decay
         alpha = (1.0 - decay) * num_experts / max(num_assignments, 1)
         ema.mul_(decay).add_(counts, alpha=alpha)
+
+    def _laser_update_routing_stats(
+        self,
+        topk_ids: torch.Tensor,
+        M: int,
+        topk: int,
+        device: torch.device,
+    ) -> None:
+        """Accumulate routing statistics from the FINAL topk_ids into the
+        cumulative laser_stats_* float64 counters.
+
+        Pure tensor ops with no host sync: CUDA-graph-safe, and it runs on
+        every routing path (including the single-launch comm-only fast
+        path, which the log_metrics block cannot observe without disabling
+        it). The counters are monotonic so DP-chunked calls and multiple
+        forwards per step accumulate; the laser stats logger snapshots them
+        between engine steps and reports interval deltas.
+
+        Rows counted are `_laser_active_rows(M)`: exact in eager mode, but
+        baked at capture time inside CUDA graphs (== padded M there), so
+        replayed padding rows are included. The stats logger records true
+        scheduled-token counts alongside for reference.
+        """
+        rows = self._laser_active_rows(M)
+        if rows <= 0:
+            return
+        num_assignments = rows * topk
+        # Final ids are valid expert ids on every production path; the
+        # non-inplace clamp is a cheap guard so a sentinel could never
+        # corrupt the scatter (and never aliases topk_ids when it is
+        # already int64).
+        safe_ids = torch.clamp(
+            topk_ids[:rows].reshape(-1).to(dtype=torch.int64),
+            0,
+            self.global_num_experts - 1,
+        )
+        ones = self._get_laser_scratch(
+            "_laser_stats_ones_cache",
+            (self._laser_scratch_rows(rows, device) * topk,),
+            dtype=torch.float64,
+            device=device,
+        ).narrow(0, 0, num_assignments)
+        ones.fill_(1.0)
+        counts = self._laser_runtime_buffer("laser_stats_expert_counts", device)
+        counts.scatter_add_(0, safe_ids, ones)
+
+        # Token fan-out: distinct EP owner ranks per token. With ep_size == 1
+        # every token trivially covers the single rank (fanout == 1).
+        num_ranks = max(int(self.ep_size), 1)
+        owner_ranks = self._laser_expert_owner_ranks(safe_ids)
+        fan = self._get_laser_scratch(
+            "_laser_stats_fanout_cache",
+            (self._laser_scratch_rows(rows, device), num_ranks),
+            dtype=torch.float64,
+            device=device,
+        ).narrow(0, 0, rows)
+        fan.zero_()
+        fan.scatter_add_(
+            1,
+            owner_ranks.view(rows, topk),
+            ones.view(rows, topk),
+        )
+        covered = (fan > 0).sum(dim=1, dtype=torch.float64)
+        self._laser_runtime_buffer("laser_stats_fanout_sum", device).add_(
+            covered.sum()
+        )
+        self._laser_runtime_buffer("laser_stats_token_count", device).add_(
+            float(rows)
+        )
+        self._laser_runtime_buffer("laser_stats_call_count", device).add_(1.0)
 
     def _laser_topk_ids_dtype(self) -> torch.dtype:
         quant_method = getattr(self, "quant_method", None)
@@ -4034,6 +4175,8 @@ class LaserRoutingMixin:
                     topk_weights.div_(row_sums)
                 if self._laser_ema_enabled:
                     self._laser_update_load_ema(topk_ids, M, topk, device)
+                if self._laser_log_routing_stats:
+                    self._laser_update_routing_stats(topk_ids, M, topk, device)
                 return topk_weights, topk_ids
             except Exception as e:
                 if (
@@ -4849,14 +4992,22 @@ class LaserRoutingMixin:
         # Logging
         if log_metrics:
             with torch.no_grad():
-                num_decode_tokens, num_prefill_tokens = (
-                    self._laser_phase_token_counts(M)
+                legacy_padded_logging = (
+                    os.environ.get("VLLM_LASER_LEGACY_PADDED_LOGGING") == "1"
                 )
-                logged_rows = num_decode_tokens + num_prefill_tokens
-                if logged_rows <= 0 or logged_rows > M:
+                if legacy_padded_logging:
                     logged_rows = M
                     num_decode_tokens = 0
                     num_prefill_tokens = M
+                else:
+                    num_decode_tokens, num_prefill_tokens = (
+                        self._laser_phase_token_counts(M)
+                    )
+                    logged_rows = num_decode_tokens + num_prefill_tokens
+                    if logged_rows <= 0 or logged_rows > M:
+                        logged_rows = M
+                        num_decode_tokens = 0
+                        num_prefill_tokens = M
                 self.laser_num_decode_tokens.fill_(num_decode_tokens)
                 self.laser_num_prefill_tokens.fill_(num_prefill_tokens)
 
@@ -5019,6 +5170,9 @@ class LaserRoutingMixin:
 
         if self._laser_ema_enabled:
             self._laser_update_load_ema(topk_ids, M, topk, device)
+
+        if self._laser_log_routing_stats:
+            self._laser_update_routing_stats(topk_ids, M, topk, device)
 
         return topk_weights, topk_ids
 

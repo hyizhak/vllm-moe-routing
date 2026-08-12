@@ -45,6 +45,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-dir", type=Path, required=True,
                         help="Stage directory for this run's outputs.")
     parser.add_argument("--model-path", required=True)
+    parser.add_argument("--tokens-name", default="recorded_tokens",
+                        help="Basename for the recording written by the "
+                        "record stage ({name}.rank{R}.json).")
     parser.add_argument("--laser-config-json", default=None,
                         help="JSON for additional_config['laser_configs']; "
                         "absent = baseline top-k router.")
@@ -57,6 +60,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--profile", action="store_true",
                         help="Bracket the main batch with cudaProfiler "
                         "start/stop for the nsys capture range.")
+    parser.add_argument("--all2all-backend",
+                        default="deepep_high_throughput",
+                        choices=("deepep_high_throughput",
+                                 "deepep_low_latency"),
+                        help="DeepEP all2all kernel family. Both emit the "
+                        "same stats sidecar.")
     return parser.parse_args()
 
 
@@ -86,7 +95,7 @@ def main() -> int:
         model=args.model_path,
         trust_remote_code=True,
         enable_expert_parallel=True,
-        all2all_backend="deepep_high_throughput",
+        all2all_backend=args.all2all_backend,
         enforce_eager=True,
         enable_prefix_caching=False,
         max_num_seqs=args.max_num_seqs,
@@ -134,7 +143,7 @@ def main() -> int:
             "prompts_sha256": prompts_sha,
             "requests": recorded,
         }
-        out = args.run_dir / f"recorded_tokens.rank{args.rank}.json"
+        out = args.run_dir / f"{args.tokens_name}.rank{args.rank}.json"
         out.write_text(json.dumps(payload), encoding="utf-8")
         print(f"[worker{args.rank}] recorded {len(recorded)} requests -> {out}",
               flush=True)
@@ -187,7 +196,7 @@ def main() -> int:
             "max_num_seqs": args.max_num_seqs,
             "max_model_len": args.max_model_len,
             "gpu_memory_utilization": args.gpu_memory_utilization,
-            "all2all_backend": "deepep_high_throughput",
+            "all2all_backend": args.all2all_backend,
             "dp_size": args.dp_size,
         },
         "replay_check": check,

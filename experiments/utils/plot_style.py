@@ -5,11 +5,63 @@ from typing import Any
 
 
 BASELINE_COLOR = "navy"
-LASER_COLOR = "orangered"
+LASER_LOAD_COLOR = "#FD8D3C"
+LASER_COMM_COLOR = "#D94801"
+# Backward-compatible default for plots that do not distinguish the variant.
+LASER_COLOR = LASER_LOAD_COLOR
 LOADONLY_COLOR = "#00A99D"
+
+# Shared by the MV, remote-fraction, and serving plots.  Colors are keyed by
+# (model, d), so the same configuration has the same color in every figure and
+# no color refers to two different model/configuration pairs.
+ROUTING_VARIANT_COLORS = {
+    "mixtral": {
+        3: "#0072B2",
+        4: "#E69F00",
+        5: "#009E73",
+        8: "#6A3D9A",
+    },
+    "deepseek": {
+        7: "#D55E00",
+        8: "#CC79A7",
+        9: "#56B4E9",
+        22: "#7570B3",
+        26: "#E7298A",
+        30: "#66A61E",
+        64: "#7F7F7F",
+    },
+    "qwen": {
+        9: "#E41A1C",
+        10: "#377EB8",
+        11: "#4DAF4A",
+        12: "#984EA3",
+        13: "#FF7F00",
+        14: "#00A6D6",
+        22: "#A50F15",
+        26: "#2171B5",
+        30: "#238B45",
+    },
+    "llama4": {
+        2: "#8C564B",
+        3: "#17BECF",
+        4: "#BCBD22",
+    },
+}
+
+# Lighter shades for Mixtral post-balance/skewed runs.  They preserve each
+# Mixtral d value's base hue while remaining visually distinct from the main
+# MV, remote-fraction, and serving series.
+MIXTRAL_POST_BALANCE_COLORS = {
+    3: "#4DA0CB",
+    4: "#EDBC4D",
+    5: "#4DBB96",
+    8: "#9677B7",
+}
 
 PLOT_FIGSIZE = (6, 6)
 LEGEND_PLOT_FIGSIZE = (13.3, 1.0)
+QWEN_LEGEND_PLOT_FIGSIZE = (13.3, 1.8)
+QWEN_LEGEND_NCOL = 4
 
 MV_MARKERS = ["s", "^", "v", "D", "P", "X"]
 MV_LINESTYLES = ["--", "-.", ":"]
@@ -21,8 +73,8 @@ IAGG_LINEWIDTH = 2.5
 SCORE_MARKERSIZE = 6.5
 SCORE_LINEWIDTH = 1.5
 
-LEGEND_MARKERSIZE = 10
-LEGEND_LINEWIDTH = 2.5
+LEGEND_MARKERSIZE = 11
+LEGEND_LINEWIDTH = 2.8
 LEGEND_FONTSIZE = 15.75
 QWEN_LEGEND_FONTSIZE = 14.56
 LEGEND_COLUMNSPACING = 1.0
@@ -30,8 +82,8 @@ LEGEND_HANDLELENGTH = 2.0
 LEGEND_HANDLETEXTPAD = 0.5
 LEGEND_BORDERAXESPAD = 0.0
 
-MARKER_EDGEWIDTH = 0.8
-MARKER_EDGECOLOR = "gray"
+MARKER_EDGEWIDTH = 0.9
+MARKER_EDGECOLOR = "#4A4A4A"
 
 FONT_DIR = Path(__file__).resolve().parent / "times-new-roman"
 FONT_FILES = ("times.ttf", "timesbd.ttf", "timesbi.ttf", "timesi.ttf")
@@ -117,6 +169,42 @@ def legend_fontsize_for_model(model: str | None) -> float:
 
 def legend_fontsize_for_path(path: str | Path) -> float:
     return QWEN_LEGEND_FONTSIZE if "qwen" in str(path).lower() else LEGEND_FONTSIZE
+
+
+def routing_variant_colors(
+    model: str,
+    d_values: list[int],
+    *,
+    post_balance_gradient: bool = False,
+) -> tuple[str, ...]:
+    """Return the stable, unique colors for a model's d configurations."""
+    if model not in ROUTING_VARIANT_COLORS:
+        raise ValueError(f"No routing color palette for model {model!r}")
+    palette = (
+        MIXTRAL_POST_BALANCE_COLORS
+        if post_balance_gradient and model == "mixtral"
+        else ROUTING_VARIANT_COLORS[model]
+    )
+    missing = [d_value for d_value in d_values if d_value not in palette]
+    if missing:
+        raise ValueError(
+            f"No routing colors for {model} d values: "
+            f"{', '.join(map(str, missing))}"
+        )
+    return tuple(palette[d_value] for d_value in d_values)
+
+
+def row_major_legend_items(items: list[Any], ncol: int) -> list[Any]:
+    """Reorder items so Matplotlib's column fill reads across rows."""
+    if ncol <= 0:
+        raise ValueError(f"Legend column count must be positive, got {ncol}")
+    nrows = (len(items) + ncol - 1) // ncol
+    return [
+        items[index]
+        for column in range(ncol)
+        for row in range(nrows)
+        if (index := row * ncol + column) < len(items)
+    ]
 
 
 def create_legend_canvas(plt: Any, font_size: float | None = None):

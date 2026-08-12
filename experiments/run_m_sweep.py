@@ -28,6 +28,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 RUN_SWEEP_SCRIPT = SCRIPT_DIR / "run_sweep.py"
 SUMMARY_SCRIPT = SCRIPT_DIR / "summarize_laser_wins.py"
+TIME_BREAKDOWN_ANALYZER = SCRIPT_DIR / "analyze_time_breakdown.py"
 DEFAULT_CONFIG_TEMPLATE = SCRIPT_DIR / "combos.yaml"
 
 DEFAULT_WORKLOAD = {
@@ -352,8 +353,23 @@ def make_run_sweep_config(
     cfg["health_max_waits"] = args.health_max_waits
     cfg["bench_retries"] = args.bench_retries
 
+    if nsys_profile_enabled(args) and args.nsys_disposable:
+        # A disposable profile is a diagnostic workload, never a serving
+        # measurement. Keep the trace finite, disable health retries, and let
+        # server shutdown end collection so cudaProfilerStop cannot affect a
+        # subsequently measured request on the same CUDA context.
+        cfg["request_duration"] = None
+        cfg["warmup_prompts"] = 0
+        cfg["health_probe"] = False
+        cfg["bench_retries"] = 0
+        cfg["concurrency_prompts"] = [
+            [int(concurrency), args.nsys_profile_prompts]
+            for concurrency, _ in cfg["concurrency_prompts"]
+        ]
+
+    benchmark_extra_args = list(cfg.get("benchmark_extra_args", []))
     if args.dataset == "imbalanced-random":
-        benchmark_extra_args = [
+        benchmark_extra_args += [
             "--imbalance-skew-phase",
             args.imbalance_skew_phase,
             (
@@ -366,6 +382,46 @@ def make_run_sweep_config(
             benchmark_extra_args += [
                 "--imbalance-hot-token-id", str(args.imbalance_hot_token_id)
             ]
+    if nsys_profile_enabled(args) and "--profile" not in benchmark_extra_args:
+        # Calls vLLM's profiling endpoint. Disposable profiles leave this
+        # capture active until the harness terminates the diagnostic server.
+        benchmark_extra_args.append("--profile")
+    if (
+        nsys_profile_enabled(args)
+        and args.nsys_disposable
+        and "--profile-disposable" not in benchmark_extra_args
+    ):
+        benchmark_extra_args.append("--profile-disposable")
+    if nsys_continuous_graph_capture(args):
+        if "--profile-prestarted" not in benchmark_extra_args:
+            benchmark_extra_args.append("--profile-prestarted")
+    elif (
+        nsys_profile_enabled(args)
+        and not args.nsys_disposable
+        and not any(
+        arg == "--profile-duration" or arg.startswith("--profile-duration=")
+        for arg in benchmark_extra_args
+        )
+    ):
+        benchmark_extra_args += [
+            "--profile-duration",
+            str(args.nsys_capture_seconds),
+        ]
+    if (
+        not nsys_continuous_graph_capture(args)
+        and nsys_profile_enabled(args)
+        and not args.nsys_disposable
+        and not any(
+            arg == "--profile-max-requests"
+            or arg.startswith("--profile-max-requests=")
+            for arg in benchmark_extra_args
+        )
+    ):
+        benchmark_extra_args += [
+            "--profile-max-requests",
+            str(args.nsys_profile_prompts),
+        ]
+    if benchmark_extra_args:
         cfg["benchmark_extra_args"] = benchmark_extra_args
 
     return cfg
@@ -426,7 +482,7 @@ def _serve_common_args(
         cmd.append(f"-O.cudagraph_mode={args.cudagraph_mode.upper()}")
     if args.served_model_name:
         cmd += ["--served-model-name", served_model_name]
-    if args.model == "deepseek" or "deepseek-moe" in model_path:
+    if "deepseek" in args.model.lower() or "deepseek" in model_path.lower():
         cmd.append("--trust-remote-code")
     if args.model == "llama4" or "Llama-4" in model_path:
         cmd += ["--limit-mm-per-prompt", json.dumps({"image": 0})]
@@ -501,6 +557,257 @@ def build_worker_cmd(
     return prefix + cmd
 
 
+def nsys_profile_enabled(args: argparse.Namespace) -> bool:
+    """Return whether this launch should be captured by Nsight Systems.
+
+    ``moe_timing_file`` is a compatibility alias for older local experiment
+    drivers. Its value is now an Nsight output stem, not a JSONL timing stem.
+    """
+    return bool(
+        getattr(args, "nsys_profile", False)
+        or getattr(args, "moe_timing_file", None)
+    )
+
+
+def selected_cudagraph_mode(args: argparse.Namespace) -> str | None:
+    if getattr(args, "cudagraph_mode", None):
+        return str(args.cudagraph_mode)
+    for arg in getattr(args, "serve_extra_args", None) or []:
+        if arg.startswith("-O.cudagraph_mode="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def nsys_continuous_graph_capture(args: argparse.Namespace) -> bool:
+    """Whether graph construction and requests must share one capture.
+
+    DeepEP HT previously used this path to avoid a profiler restart around
+    PIECEWISE graphs. Sustained-serving validation showed that the graph mode
+    itself is unsafe, independently of profiling, so DP+EP DeepEP HT is now
+    eager and does not need a continuous graph capture.
+    """
+    return False
+
+
+def nsys_graph_metadata_capture_enabled(args: argparse.Namespace) -> bool:
+    if (
+        selected_all2all_backend(args) == "deepep_high_throughput"
+        and args.data_parallel_size > 1
+    ):
+        # CudaPlatformBase forces this configuration to CUDAGraphMode.NONE.
+        # Do not tell the benchmark that a startup capture was prestarted.
+        return False
+    graph_mode = selected_cudagraph_mode(args)
+    return graph_mode is None or graph_mode.lower() != "none"
+
+
+def nsys_output_stem(
+    args: argparse.Namespace,
+    log_path: Path,
+    worker_index: int | None = None,
+) -> Path:
+    legacy_stem = getattr(args, "moe_timing_file", None)
+    output_dir = getattr(args, "nsys_output_dir", None)
+    if legacy_stem:
+        stem = Path(f"{legacy_stem}.{log_path.parent.name}")
+    elif output_dir is not None:
+        stem = Path(output_dir) / log_path.parent.name
+    else:
+        stem = log_path.parent / "moe_time_breakdown"
+    if worker_index is not None:
+        stem = stem.with_name(f"{stem.name}.worker{worker_index}")
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    return stem.resolve()
+
+
+def wrap_with_nsys(
+    args: argparse.Namespace,
+    command: list[str],
+    log_path: Path,
+    *,
+    worker_index: int | None = None,
+    launch_prefix_len: int = 0,
+) -> list[str]:
+    if not nsys_profile_enabled(args):
+        return command
+    stem = nsys_output_stem(args, log_path, worker_index)
+    nsys_command = [
+        "nsys",
+        "profile",
+        "--trace=cuda,nvtx",
+        "--sample=none",
+        "--cpuctxsw=none",
+        "--backtrace=none",
+        "--cuda-event-trace=false",
+        "--cuda-flush-interval=0",
+        "--flush-on-cudaprofilerstop=false",
+        "--cuda-graph-trace=node:host-only",
+        "--capture-range=cudaProfilerApi",
+        "--capture-range-end=repeat",
+        "--wait=all",
+        "--export=sqlite",
+        "--force-overwrite=true",
+        f"--output={stem}",
+    ]
+    return command[:launch_prefix_len] + nsys_command + command[launch_prefix_len:]
+
+
+def nsys_report_paths(args: argparse.Namespace, log_path: Path) -> list[Path]:
+    stems = [nsys_output_stem(args, log_path)]
+    for worker_index in range(len(_dp_worker_prefixes(args))):
+        stems.append(nsys_output_stem(args, log_path, worker_index))
+
+    paths: list[Path] = []
+    launch_times = getattr(args, "_nsys_launch_times", {})
+    launch_mtime = float(launch_times.get(str(log_path.resolve()), 0.0))
+    for stem in stems:
+        base = Path(f"{stem}.nsys-rep")
+        candidates: list[tuple[int, Path]] = []
+        if base.exists():
+            candidates.append((0, base))
+        prefix = f"{stem.name}."
+        suffix = ".nsys-rep"
+        for path in stem.parent.glob(f"{stem.name}.*.nsys-rep"):
+            index = path.name[len(prefix) : -len(suffix)]
+            if index.isdigit():
+                candidates.append((int(index), path))
+        paths.extend(
+            path
+            for _, path in sorted(candidates)
+            if path.stat().st_mtime >= launch_mtime - 1.0
+        )
+    return paths
+
+
+def wait_for_nsys_reports(
+    args: argparse.Namespace,
+    log_path: Path,
+    timeout_s: float = 180.0,
+) -> list[Path]:
+    """Wait for Nsight's detached report/SQLite exporters to finish.
+
+    With ``--capture-range-end=repeat``, a graph-enabled server opens one short
+    graph-metadata window and one request window per Nsight process. An eager
+    server opens only the request window. The ``nsys profile`` launcher can
+    exit before its exporter children publish those files, so checking only
+    once after ``Popen.wait()`` races report creation on larger traces.
+    """
+    captures_per_process = (
+        2
+        if nsys_graph_metadata_capture_enabled(args)
+        and not nsys_continuous_graph_capture(args)
+        else 1
+    )
+    expected_reports = captures_per_process * (1 + len(_dp_worker_prefixes(args)))
+    deadline = time.monotonic() + timeout_s
+    stable_snapshot: tuple[tuple[str, int, int], ...] | None = None
+    stable_polls = 0
+
+    while time.monotonic() < deadline:
+        reports = nsys_report_paths(args, log_path)
+        snapshot_items: list[tuple[str, int, int]] = []
+        for report in reports:
+            sqlite_path = report.with_suffix(".sqlite")
+            if not sqlite_path.exists():
+                break
+            snapshot_items.append(
+                (str(report), report.stat().st_size, sqlite_path.stat().st_size)
+            )
+        else:
+            snapshot = tuple(snapshot_items)
+            if len(snapshot) >= expected_reports and all(
+                report_size > 0 and sqlite_size > 0
+                for _, report_size, sqlite_size in snapshot
+            ):
+                if snapshot == stable_snapshot:
+                    stable_polls += 1
+                else:
+                    stable_snapshot = snapshot
+                    stable_polls = 1
+                if stable_polls >= 3:
+                    return reports
+            else:
+                stable_snapshot = None
+                stable_polls = 0
+        time.sleep(1)
+
+    return nsys_report_paths(args, log_path)
+
+
+def analyze_nsys_time_breakdown(
+    args: argparse.Namespace,
+    log_path: Path,
+    finalize_seconds: float,
+) -> None:
+    export_wait_start = time.monotonic()
+    reports = [
+        path
+        for path in wait_for_nsys_reports(args, log_path)
+        if path.exists()
+    ]
+    finalize_seconds += time.monotonic() - export_wait_start
+    if not reports:
+        print(
+            f"[nsys] no reports found after server shutdown under "
+            f"{nsys_output_stem(args, log_path).parent}"
+        )
+        return
+    profile_stem = nsys_output_stem(args, log_path)
+    summary_stem = profile_stem.with_name(f"{profile_stem.name}_summary")
+    text_path = Path(f"{summary_stem}.txt")
+    json_path = Path(f"{summary_stem}.json")
+    command = [
+        sys.executable,
+        str(TIME_BREAKDOWN_ANALYZER),
+        *(str(path) for path in reports),
+        "--per-layer",
+        "--output",
+        str(text_path),
+        "--json-output",
+        str(json_path),
+    ]
+    print(f"[nsys] analyzing: {shlex.join(command)}")
+    result = subprocess.run(command, cwd=SCRIPT_DIR, check=False)
+    if result.returncode != 0:
+        print(f"[nsys] analyzer failed with exit code {result.returncode}")
+        return
+    metadata_stem = profile_stem.with_name(
+        f"{profile_stem.name}_capture_metadata"
+    )
+    metadata_path = Path(f"{metadata_stem}.json")
+    launch_time = float(
+        getattr(args, "_nsys_launch_times", {}).get(
+            str(log_path.resolve()), 0.0
+        )
+    )
+    profile_server_wall_seconds = (
+        time.time() - launch_time if launch_time > 0 else None
+    )
+    metadata_path.write_text(
+        json.dumps(
+            {
+                "reports": [str(path) for path in reports],
+                "node_trace": "node:host-only",
+                "profile_disposable": args.nsys_disposable,
+                "profiled_server_reused_for_serving": False
+                if args.nsys_disposable
+                else None,
+                "profile_server_wall_seconds": profile_server_wall_seconds,
+                "server_shutdown_and_nsys_export_seconds": finalize_seconds,
+                "summary": str(text_path),
+                "summary_json": str(json_path),
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(
+        f"[nsys] summary: {text_path}; shutdown/export took "
+        f"{finalize_seconds:.3f}s"
+    )
+
+
 def wait_for_server(
     base_url: str,
     proc: subprocess.Popen,
@@ -554,20 +861,32 @@ def start_server(
     cmd = build_server_cmd(
         args, model_path, served_model_name, laser_config, tuner_config
     )
+    cmd = wrap_with_nsys(args, cmd, log_path)
     log_f = log_path.open("w", encoding="utf-8")
     print(f"Starting server: {shlex.join(cmd)}")
     print(f"Server log: {log_path}")
     env = None
-    if args.moe_timing_file:
+    if nsys_profile_enabled(args):
         env = dict(os.environ)
-        env["VLLM_MOE_PHASE_TIMING"] = "1"
-        # One stem per server launch: use the (unique) result-dir name, not the
-        # log filename -- every setting's log is named "server.log", so keying
-        # on log_path.stem would collide and a multi-setting run (e.g. vanilla +
-        # post-balance) would overwrite the previous setting's jsonl.
-        timing_stem = f"{args.moe_timing_file}.{log_path.parent.name}"
-        env["VLLM_MOE_PHASE_TIMING_FILE"] = timing_stem
-        print(f"MoE phase timing enabled: {timing_stem}.rank*.jsonl")
+        env["VLLM_TORCH_CUDA_PROFILE"] = "1"
+        env["VLLM_MOE_NSYS_PROFILE"] = "1"
+        # Nsight 2025.3 cannot retain pre-capture NVTX automatically. Record
+        # one short metadata window while vLLM builds its normal CUDA graphs;
+        # measured replay capture remains gated by the benchmark endpoint.
+        if nsys_graph_metadata_capture_enabled(args):
+            env["VLLM_MOE_NSYS_CAPTURE_GRAPHS"] = "1"
+        if nsys_continuous_graph_capture(args):
+            env["VLLM_MOE_NSYS_CONTINUOUS_CAPTURE"] = "1"
+        env.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+        print(
+            f"Nsight MoE profiling enabled: "
+            f"{nsys_output_stem(args, log_path)}.nsys-rep"
+        )
+        launch_times = getattr(args, "_nsys_launch_times", None)
+        if launch_times is None:
+            launch_times = {}
+            args._nsys_launch_times = launch_times
+        launch_times[str(log_path.resolve())] = time.time()
     proc = subprocess.Popen(
         cmd,
         cwd=REPO_ROOT,
@@ -590,6 +909,16 @@ def start_server(
             served_model_name,
             laser_config,
             tuner_config,
+        )
+        launch_prefix_len = len(
+            shlex.split(_dp_worker_prefixes(args)[worker_index])
+        )
+        worker_cmd = wrap_with_nsys(
+            args,
+            worker_cmd,
+            log_path,
+            worker_index=worker_index,
+            launch_prefix_len=launch_prefix_len,
         )
         worker_log_path = log_path.with_suffix(
             f".worker{worker_index}{log_path.suffix}"
@@ -941,14 +1270,62 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--moe-timing-file",
+        "--nsys-profile",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Capture a diagnostic request window with Nsight Systems and "
+            "analyze the MoE dispatch/compute/combine GPU-time breakdown. "
+            "By default the profiled server is disposable. The harness "
+            "disables CPU sampling/context-switch tracing, requests graph-node "
+            "tracing when graphs are supported, exports SQLite, and reports "
+            "Nsight's own profiling overhead."
+        ),
+    )
+    parser.add_argument(
+        "--nsys-output-dir",
+        type=Path,
         default=None,
         help=(
-            "Enable MoE phase timing (VLLM_MOE_PHASE_TIMING=1) and write "
-            "per-rank jsonl logs to this path stem. Full dispatch/compute/"
-            "combine coverage needs --cudagraph-mode none; analyze with "
-            "experiments/analyze_time_breakdown.py."
+            "Optional central directory for Nsight reports. By default each "
+            "variant result directory gets moe_time_breakdown*.nsys-rep."
         ),
+    )
+    parser.add_argument(
+        "--nsys-disposable",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Use a finite diagnostic request set, leave capture active, and "
+            "terminate the profiled server before any serving measurement "
+            "(default: enabled). Use --no-nsys-disposable only for explicit "
+            "profiler-lifecycle diagnostics."
+        ),
+    )
+    parser.add_argument(
+        "--nsys-capture-seconds",
+        type=float,
+        default=10.0,
+        help=(
+            "Bound request injection in the dedicated CUDA/NVTX capture phase "
+            "to this many seconds (default: 10). In disposable mode the "
+            "capture ends when the profiled server is terminated."
+        ),
+    )
+    parser.add_argument(
+        "--nsys-profile-prompts",
+        type=int,
+        default=64,
+        help=(
+            "Maximum requests in the dedicated Nsight capture phase "
+            "(default: 64). The harness waits for these requests to drain "
+            "before terminating the disposable server."
+        ),
+    )
+    parser.add_argument(
+        "--moe-timing-file",
+        default=None,
+        help=argparse.SUPPRESS,
     )
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=8000)
@@ -1048,6 +1425,11 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--only-vanilla",
+        action="store_true",
+        help="Run the vanilla baseline only; skip TOPK/LASER variants.",
+    )
+    parser.add_argument(
         "--include-topk",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -1117,6 +1499,13 @@ def main() -> None:
         if args.comm_hierarchical
         else None
     )
+    if nsys_profile_enabled(args) and args.moe_timing_file:
+        print(
+            "[nsys] --moe-timing-file is deprecated; treating it as an "
+            "Nsight output stem. Prefer --nsys-profile and "
+            "--nsys-output-dir.",
+            flush=True,
+        )
     if args.cudagraph_mode and serve_extra_has_cudagraph_mode(args):
         raise ValueError(
             "Set CUDA graph mode with either --cudagraph-mode or "
@@ -1124,6 +1513,8 @@ def main() -> None:
         )
     if args.repeats < 1:
         raise ValueError("--repeats must be at least 1")
+    if args.only_vanilla and not args.include_vanilla:
+        raise ValueError("--only-vanilla requires --include-vanilla")
     if args.laser_chunk_size is not None and args.laser_chunk_size <= 0:
         raise ValueError("--laser-chunk-size must be positive")
     if args.load_decay is not None and not 0.0 <= args.load_decay < 1.0:
@@ -1136,6 +1527,10 @@ def main() -> None:
         raise ValueError("--warmup-prompts must be non-negative")
     if args.request_duration is not None and args.request_duration <= 0:
         args.request_duration = None
+    if args.nsys_capture_seconds <= 0:
+        raise ValueError("--nsys-capture-seconds must be positive")
+    if args.nsys_profile_prompts <= 0:
+        raise ValueError("--nsys-profile-prompts must be positive")
     if args.post_balance_capacity_factor < 1.0:
         raise ValueError("--post-balance-capacity-factor must be >= 1.0")
     if (
@@ -1226,29 +1621,45 @@ def main() -> None:
 
             if args.dry_run:
                 print(f"\n[{setting_label}] result_dir={result_dir}")
+                dry_server_cmd = build_server_cmd(
+                    args,
+                    model_path,
+                    served_model_name,
+                    laser_config,
+                    tuner_config,
+                )
                 print(
                     "server_cmd: "
                     + shlex.join(
-                        build_server_cmd(
+                        wrap_with_nsys(
                             args,
-                            model_path,
-                            served_model_name,
-                            laser_config,
-                            tuner_config,
+                            dry_server_cmd,
+                            server_log,
                         )
                     )
                 )
                 for worker_index in range(len(_dp_worker_prefixes(args))):
+                    dry_worker_cmd = build_worker_cmd(
+                        args,
+                        worker_index,
+                        model_path,
+                        served_model_name,
+                        laser_config,
+                        tuner_config,
+                    )
                     print(
                         f"worker_cmd[{worker_index}]: "
                         + shlex.join(
-                            build_worker_cmd(
+                            wrap_with_nsys(
                                 args,
-                                worker_index,
-                                model_path,
-                                served_model_name,
-                                laser_config,
-                                tuner_config,
+                                dry_worker_cmd,
+                                server_log,
+                                worker_index=worker_index,
+                                launch_prefix_len=len(
+                                    shlex.split(
+                                        _dp_worker_prefixes(args)[worker_index]
+                                    )
+                                ),
                             )
                         )
                     )
@@ -1313,7 +1724,20 @@ def main() -> None:
                     )
                     run_sweep(cfg_path, repeat_result_dir)
             finally:
+                finalize_start = time.monotonic()
                 stop_server(proc, log_f, workers)
+                finalize_seconds = time.monotonic() - finalize_start
+                if nsys_profile_enabled(args):
+                    try:
+                        analyze_nsys_time_breakdown(
+                            args,
+                            server_log,
+                            finalize_seconds,
+                        )
+                    except Exception as exc:
+                        # Do not mask a benchmark/server failure with a
+                        # secondary report-finalization error.
+                        print(f"[nsys] failed to analyze finalized report: {exc}")
                 time.sleep(args.sleep_after_stop)
 
         if args.include_vanilla:
@@ -1326,6 +1750,9 @@ def main() -> None:
                 cfg_stem="combos_vanilla",
                 laser_config=None,
             )
+
+        if args.only_vanilla:
+            return
 
         if args.include_topk:
             m_choices = topk_m_choices(args, m_values)

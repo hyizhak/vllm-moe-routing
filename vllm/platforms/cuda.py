@@ -240,15 +240,16 @@ class CudaPlatformBase(Platform):
             and parallel_config.data_parallel_size > 1
             and compilation_config.cudagraph_mode != CUDAGraphMode.NONE
         ):
-            # TODO: Piecewise Cuda graph might be enabled
-            # if torch compile cache key issue fixed
-            # See https://github.com/vllm-project/vllm/pull/25093
+            # DeepEP high-throughput uses auxiliary streams whose work can
+            # outlive the eager MoE split and race a subsequent PIECEWISE CUDA
+            # graph replay. Under sustained mixed batches this can surface as
+            # an asynchronous illegal memory access. Keep the serving-safe
+            # eager behavior for every requested graph mode.
             logger.info(
                 "WideEP: Disabling CUDA Graphs since DeepEP high-throughput "
-                "kernels are optimized for prefill and are incompatible with "
-                "CUDA Graphs. "
-                "In order to use CUDA Graphs for decode-optimized workloads, "
-                "use --all2all-backend with another option, such as "
+                "kernels are incompatible with CUDA Graphs. In order to use "
+                "CUDA Graphs for decode-optimized workloads, use "
+                "--all2all-backend with another option, such as "
                 "deepep_low_latency, pplx, or allgather_reducescatter."
             )
             compilation_config.cudagraph_mode = CUDAGraphMode.NONE
