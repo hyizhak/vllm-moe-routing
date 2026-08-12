@@ -1,16 +1,20 @@
-import os
 import argparse
-import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-import numpy as np
 import itertools
+import os
 
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
 from utils.laser_common import (
     GOODPUT_SLO_KEYS,
     LASER_MODE_CONFIG,
-    THROUGHPUT_MODEL_LASER_CM as MODEL_LASER_CM,
     compute_goodput_from_record,
+)
+from utils.laser_common import (
+    THROUGHPUT_MODEL_LASER_CM as MODEL_LASER_CM,
+)
+from utils.laser_common import (
     load_benchmark_records_from_dir as load_records_from_dir,
 )
 from utils.plot_style import (
@@ -26,12 +30,15 @@ from utils.plot_style import (
     MARKER_EDGECOLOR,
     MARKER_EDGEWIDTH,
     MV_LINESTYLES,
-    MV_LINEWIDTH,
     MV_MARKERS,
     PLOT_FIGSIZE,
+    QWEN_LEGEND_NCOL,
+    QWEN_LEGEND_PLOT_FIGSIZE,
     THROUGHPUT_RCPARAMS,
     create_legend_canvas,
     legend_fontsize_for_model,
+    routing_variant_colors,
+    row_major_legend_items,
     save_legend_pdf,
     set_plot_style,
 )
@@ -82,8 +89,8 @@ METRIC_SPECS = {
         "suffix": "p99_latency",
     },
     "ttft": {
-        "columns": ["ttft"],
-        "ylabel": "Mean TTFT (ms)",
+        "columns": ["median_ttft"],
+        "ylabel": "Median TTFT (ms)",
         "title": "Time to First Token",
         "suffix": "ttft",
     },
@@ -94,8 +101,8 @@ METRIC_SPECS = {
         "suffix": "p99_ttft",
     },
     "tpot": {
-        "columns": ["tpot", "itl"],
-        "ylabel": "Mean TPOT (ms/token)",
+        "columns": ["median_tpot", "median_itl"],
+        "ylabel": "Median TPOT (ms/token)",
         "title": "Time per Output Token",
         "suffix": "tpot",
     },
@@ -156,17 +163,17 @@ METRIC_SPECS = {
 }
 TRADEOFF_SPECS = {
     "throughput_vs_latency": {
-        "x_metric": "latency",
-        "y_metric": "throughput",
-        "xlabel": "Median E2E latency (ms)",
-        "ylabel": "Tokens / second",
+        "x_metric": "throughput",
+        "y_metric": "latency",
+        "xlabel": "Tokens / second",
+        "ylabel": "Median E2E latency (ms)",
         "suffix": "throughput_vs_latency",
     },
     "throughput_vs_p99_latency": {
-        "x_metric": "p99_latency",
-        "y_metric": "throughput",
-        "xlabel": "P99 E2E latency (ms)",
-        "ylabel": "Tokens / second",
+        "x_metric": "throughput",
+        "y_metric": "p99_latency",
+        "xlabel": "Tokens / second",
+        "ylabel": "P99 E2E latency (ms)",
         "suffix": "throughput_vs_p99_latency",
     },
 }
@@ -248,15 +255,20 @@ def build_paths(
     c = max_candidates if max_candidates is not None else MODEL_LASER_CM[model]["c"]
     m_list = m_list if m_list is not None else MODEL_LASER_CM[model]["m_list"]
     mode_config = LASER_MODE_CONFIG[mode]
+    folder_prefixes = [
+        mode_config["folder_prefix"],
+        *mode_config.get("folder_prefix_aliases", []),
+    ]
 
     laser_sources = [
         dedupe_sources(
             [
                 build_source(
                     results_root,
-                    f"{model}-{mode_config['folder_prefix']}-{c}-{m}-{p_candidate}",
+                    f"{model}-{folder_prefix}-{c}-{m}-{p_candidate}",
                 )
                 for p_candidate in p_candidates
+                for folder_prefix in folder_prefixes
             ]
         )
         for m in m_list
@@ -628,6 +640,14 @@ def main():
     args = parser.parse_args()
     metric_names = resolve_metric_names(args.metrics)
     m_values = parse_int_items(args.m_values)
+    plotted_m_values = (
+        MODEL_LASER_CM[args.model]["m_list"]
+        if m_values is None
+        else m_values
+    )
+    use_post_balance_gradient = (
+        args.model == "mixtral" and args.mode == "post-balance-only"
+    )
     slo_ms = parse_slo_arg(args.slo)
 
     baseline_sources, laser_sources, laser_legends = build_paths(
@@ -639,12 +659,6 @@ def main():
         max_candidates=args.max_candidates,
         m_list=m_values,
     )
-    baseline_label = (
-        "Vanilla baseline"
-        if args.baseline_kind == "vanilla"
-        else "Top-k baseline"
-    )
-
     # ------------------------------------------------------------
     # Data loading + FILTER arrival_rate == 0
     # ------------------------------------------------------------
@@ -699,7 +713,11 @@ def main():
         fig, ax = plt.subplots(1, 1, figsize=PLOT_FIGSIZE, layout="tight")
 
         # Reset cycle iterators so both plots have same colors for same models
-        colors = plt.cm.tab10(np.linspace(0, 1, 10))
+        colors = routing_variant_colors(
+            args.model,
+            plotted_m_values,
+            post_balance_gradient=use_post_balance_gradient,
+        )
         markers = itertools.cycle(MV_MARKERS)
         linestyles = itertools.cycle(MV_LINESTYLES)
 
@@ -725,7 +743,7 @@ def main():
             if df is None:
                 continue
 
-            color = colors[i % len(colors)]
+            color = colors[i]
             marker = next(markers)
             style = next(linestyles)
             label = laser_legends[i]
@@ -752,11 +770,11 @@ def main():
                 plot_metric_band(ax, current_summary, color)
 
         # 3. Formatting
-        # plt.title(f"{args.model} {args.p} {title_suffix}", fontsize=16, fontweight="bold")
-        
+        # Figure titles are supplied by the surrounding paper layout.
+
         plt.xlabel("Request Rate (req/s)")
         plt.ylabel(spec["ylabel"])
-        
+
         plt.xticks(all_rates)
         # plt.legend(loc="best")
         
@@ -797,7 +815,11 @@ def main():
         _set_plot_style()
         fig, ax = plt.subplots(1, 1, figsize=PLOT_FIGSIZE, layout="tight")
 
-        colors = plt.cm.tab10(np.linspace(0, 1, 10))
+        colors = routing_variant_colors(
+            args.model,
+            plotted_m_values,
+            post_balance_gradient=use_post_balance_gradient,
+        )
         markers = itertools.cycle(MV_MARKERS)
         linestyles = itertools.cycle(MV_LINESTYLES)
 
@@ -835,7 +857,7 @@ def main():
                 continue
 
             curve = summary.sort_values("arrival_rate")
-            color = colors[i % len(colors)]
+            color = colors[i]
             ax.plot(
                 curve["mean_x"],
                 curve["mean_y"],
@@ -873,8 +895,11 @@ def main():
         # Create a dummy figure
         ncol = len(laser_legends) + 1
         fig, ax = create_legend_canvas(
-            plt, font_size=legend_fontsize_for_model(args.model)
+            plt,
+            font_size=legend_fontsize_for_model(args.model),
         )
+        if args.model == "qwen":
+            fig.set_size_inches(*QWEN_LEGEND_PLOT_FIGSIZE, forward=True)
 
         handles = []
         labels = []
@@ -887,7 +912,7 @@ def main():
             marker="o",
             linestyle="-",
             color=BASELINE_COLOR,
-            linewidth=MV_LINEWIDTH,
+            linewidth=LEGEND_LINEWIDTH,
             markersize=LEGEND_MARKERSIZE,
             markeredgewidth=MARKER_EDGEWIDTH,
             markeredgecolor=MARKER_EDGECOLOR,
@@ -897,7 +922,11 @@ def main():
         labels.append(baseline_label)
 
         # ---- LASER variants ----
-        colors = plt.cm.tab10(np.linspace(0, 1, 10))
+        colors = routing_variant_colors(
+            args.model,
+            plotted_m_values,
+            post_balance_gradient=use_post_balance_gradient,
+        )
         markers = itertools.cycle(MV_MARKERS)
         linestyles = itertools.cycle(MV_LINESTYLES)
 
@@ -907,7 +936,7 @@ def main():
                 [],
                 marker=next(markers),
                 linestyle=next(linestyles),
-                color=colors[i % len(colors)],
+                color=colors[i],
                 linewidth=LEGEND_LINEWIDTH,
                 markersize=LEGEND_MARKERSIZE,
                 markeredgewidth=MARKER_EDGEWIDTH,
@@ -917,12 +946,16 @@ def main():
             handles.append(h)
             labels.append(label)
 
-        # Single-row legend
+        # Qwen uses two rows so the seven entries remain legible when scaled.
+        if args.model == "qwen":
+            handles = row_major_legend_items(handles, QWEN_LEGEND_NCOL)
+            labels = row_major_legend_items(labels, QWEN_LEGEND_NCOL)
+
         ax.legend(
             handles,
             labels,
             loc="center",
-            ncol=ncol,
+            ncol=QWEN_LEGEND_NCOL if args.model == "qwen" else ncol,
             frameon=False,
             columnspacing=LEGEND_COLUMNSPACING,
             handlelength=LEGEND_HANDLELENGTH,

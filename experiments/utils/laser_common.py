@@ -7,7 +7,6 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-
 LASER_STAGE_KEYS = ("early", "middle", "final")
 
 DATASET_CHOICES = ["gsm8k", "arc_easy", "arc_challenge", "mmlu", "humaneval"]
@@ -58,6 +57,7 @@ SCORE_METRIC_KEY = {
     "mmlu": "acc,none",
     "humaneval": "pass@1,create_test",
     "humaneval_instruct": "pass@1,create_test",
+    "minerva_math500": "math_verify,none",
 }
 
 TASK_DISPLAY_LABELS = {
@@ -67,6 +67,7 @@ TASK_DISPLAY_LABELS = {
     "arc_challenge": "ARC-Challenge",
     "humaneval": "HumanEval",
     "humaneval_instruct": "HumanEval",
+    "minerva_math500": "MATH-500",
     "macro_average": "Macro Average",
 }
 
@@ -77,7 +78,8 @@ TASK_DISPLAY_ORDER = {
     "arc_challenge": 3,
     "humaneval": 4,
     "humaneval_instruct": 4,
-    "macro_average": 5,
+    "minerva_math500": 5,
+    "macro_average": 6,
 }
 
 MODEL_ROUTING_CONFIGS = {
@@ -112,6 +114,23 @@ MODEL_ROUTING_CONFIGS = {
         },
         "candidate_m_values": [22, 26, 30],
         "num_layers": 28,
+        "warmup_steps": 5,
+        "I_max": 12,
+    },
+    "deepseek-v2-lite": {
+        "model_path": "deepseek-ai/DeepSeek-V2-Lite-Chat",
+        "laser_stage_params": {
+            "early": {"epsilon_high": 1, "t_fix": 0.3},
+            "middle": {"epsilon_high": 1, "t_fix": 0.3},
+            "final": {"epsilon_high": 1, "t_fix": 0.3},
+        },
+        "laser_common_params": {
+            "max_candidates": 12,
+            "noise_multiplier": 0.0,
+            "chunk_size": 32,
+        },
+        "candidate_m_values": [6, 7, 8],
+        "num_layers": 27,
         "warmup_steps": 5,
         "I_max": 12,
     },
@@ -231,6 +250,9 @@ LASER_MODE_CONFIG = {
     # Plain top-k assignment, then post-balancing (LaserConfig.post_balance_only).
     "post-balance-only": {
         "folder_prefix": "laser-pb-only",
+        # Older sweeps used the unabbreviated mode name. Plotting and summary
+        # tools should be able to consume both result layouts.
+        "folder_prefix_aliases": ["laser-post-balance-only"],
         "label_prefix": "TopK+PB",
         "filename_tag": "_pb_only",
     },
@@ -414,7 +436,9 @@ def build_laser_tuner_config(
     }
 
 
-def resolve_benchmark_dataset(dataset: str, dataset_path: str | None = None) -> list[str]:
+def resolve_benchmark_dataset(
+    dataset: str, dataset_path: str | None = None
+) -> list[str]:
     if dataset in BENCHMARK_DATASET_ALIASES and dataset_path is None:
         return BENCHMARK_DATASET_ALIASES[dataset]
     if dataset == "hf":
@@ -462,13 +486,15 @@ def numeric_metric_value(value: Any) -> float | None:
         return None
 
 
-def load_score_from_json(path: str | os.PathLike[str], dataset_key: str) -> float | None:
+def load_score_from_json(
+    path: str | os.PathLike[str], dataset_key: str
+) -> float | None:
     dataset_key = normalize_task_key(dataset_key)
     if not os.path.exists(path):
         return None
 
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             obj = json.load(f)
     except Exception:
         return None
@@ -478,7 +504,7 @@ def load_score_from_json(path: str | os.PathLike[str], dataset_key: str) -> floa
         return None
 
     try:
-        node = obj[dataset_key] if dataset_key in obj else obj
+        node = obj.get(dataset_key, obj)
         return numeric_metric_value(node["results"][dataset_key][metric])
     except Exception:
         return None
@@ -592,7 +618,13 @@ def infer_step_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def parse_benchmark_filename(fname: str) -> dict[str, Any] | None:
-    pattern = r"bench_io(\d+)x(\d+)_mc(\d+)_np(\d+)_ar(\d+(?:\.\d+)?)_([^.]+)\.json"
+    # Dataset tags can contain decimal-valued workload metadata, e.g.
+    # ``imbalanced-random_imb1.0_both_hot16756``. Match the complete suffix
+    # up to the final extension instead of treating an internal dot as the
+    # start of the extension.
+    pattern = (
+        r"bench_io(\d+)x(\d+)_mc(\d+)_np(\d+)_ar(\d+(?:\.\d+)?)_(.+)\.json$"
+    )
     match = re.match(pattern, fname)
     if not match:
         return None
@@ -610,10 +642,19 @@ def parse_benchmark_filename(fname: str) -> dict[str, Any] | None:
     }
 
 
-def load_benchmark_records_from_dir(result_dir: str | os.PathLike[str]) -> list[dict[str, Any]]:
+def load_benchmark_records_from_dir(
+    result_dir: str | os.PathLike[str],
+) -> list[dict[str, Any]]:
     records = []
     for fname in os.listdir(result_dir):
         if not fname.endswith(".json"):
+            continue
+        # Health-gate quarantine: contaminated measurement windows stay on
+        # disk as *.contaminatedN.json beside their clean rerun. The
+        # filename parser would otherwise fold the suffix into the dataset
+        # tag (dotted tags are legal) and the rows would enter analyses as
+        # repeats.
+        if re.search(r"\.contaminated\d*\.json$", fname):
             continue
         info = parse_benchmark_filename(fname)
         if not info:

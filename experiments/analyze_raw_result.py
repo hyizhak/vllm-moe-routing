@@ -1,13 +1,14 @@
-import os
 import argparse
-import pandas as pd
-import matplotlib.pyplot as plt
+import os
 
+import matplotlib.pyplot as plt
+import pandas as pd
 from utils.laser_common import (
     ANALYZE_MODEL_VARIANTS as MODEL_VARIANTS,
+)
+from utils.laser_common import (
     load_benchmark_records_from_dir as load_records_from_dir,
 )
-
 
 # -----------------------------
 # Fixed experiment layout 
@@ -23,7 +24,8 @@ def build_dirs(model: str, p: str, results_root: str):
     variant:  results/{model}-{variant}-{p}-results
     """
     if model not in MODEL_VARIANTS:
-        raise ValueError(f"Unknown model '{model}'. Expected one of: {list(MODEL_VARIANTS.keys())}")
+        expected = list(MODEL_VARIANTS)
+        raise ValueError(f"Unknown model '{model}'. Expected one of: {expected}")
 
     suffix = p
     result_dirs = []
@@ -44,9 +46,9 @@ def build_dirs(model: str, p: str, results_root: str):
 
 def plot_grouped_subplots(df: pd.DataFrame, output_dir: str, label: str):
     metrics_to_plot = [
-        "e2el",
-        "ttft",
-        "tpot",
+        "median_e2el",
+        "median_ttft",
+        "median_tpot",
         "prefill_time",
         "decode_time",
         "infer_time",
@@ -55,17 +57,23 @@ def plot_grouped_subplots(df: pd.DataFrame, output_dir: str, label: str):
     ]
 
     titles = {
-        "e2el": "End-to-End Latency (Mean)",
-        "ttft": "Time to First Token (Mean)",
-        "tpot": "Time per Output Token (Mean)",
+        "median_e2el": "End-to-End Latency (Median)",
+        "median_ttft": "Time to First Token (Median)",
+        "median_tpot": "Time per Output Token (Median)",
         "prefill_time": "Prefill Time (Mean)",
         "decode_time": "Decode Time (Mean)",
         "infer_time": "Inference Time (Mean)",
         "queue_time": "Queue Time (Mean)",
         "request_throughput": "Throughput (req/s)",
     }
+    p99_metrics = {
+        "median_e2el": "p99_e2el",
+        "median_ttft": "p99_ttft",
+        "median_tpot": "p99_tpot",
+    }
 
-    for (dataset, input_len, output_len), gdf in df.groupby(["dataset", "input_len", "output_len"]):
+    groups = df.groupby(["dataset", "input_len", "output_len"])
+    for (dataset, input_len, output_len), gdf in groups:
         gdf = gdf.sort_values("arrival_rate")
 
         fig = plt.figure(figsize=(14, 9))
@@ -88,9 +96,17 @@ def plot_grouped_subplots(df: pd.DataFrame, output_dir: str, label: str):
             ax = axes[i]
 
             if metric in gdf.columns:
-                ax.plot(gdf["arrival_rate"], gdf[metric], marker="o", label="Mean")
+                central_label = (
+                    "Median" if metric.startswith("median_") else "Mean"
+                )
+                ax.plot(
+                    gdf["arrival_rate"],
+                    gdf[metric],
+                    marker="o",
+                    label=central_label,
+                )
 
-                p99_metric = f"p99_{metric}"
+                p99_metric = p99_metrics.get(metric, f"p99_{metric}")
                 if p99_metric in gdf.columns:
                     ax.plot(
                         gdf["arrival_rate"],
@@ -109,10 +125,15 @@ def plot_grouped_subplots(df: pd.DataFrame, output_dir: str, label: str):
             else:
                 ax.text(0.5, 0.5, f"{metric} not found", ha="center", va="center")
 
-        fig.suptitle(f"{label} | {dataset} | IO = {input_len}x{output_len}", fontsize=14, weight="bold")
+        fig.suptitle(
+            f"{label} | {dataset} | IO = {input_len}x{output_len}",
+            fontsize=14,
+            weight="bold",
+        )
         fig.tight_layout(rect=[0, 0, 1, 0.96])
 
-        out_png = os.path.join(output_dir, f"{dataset}_io{input_len}x{output_len}_subplots.png")
+        filename = f"{dataset}_io{input_len}x{output_len}_subplots.png"
+        out_png = os.path.join(output_dir, filename)
         plt.savefig(out_png, dpi=200)
         plt.close()
         print(f"Saved subplot figure: {out_png}")
@@ -125,7 +146,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True, choices=list(MODEL_VARIANTS.keys()))
     parser.add_argument("--p", required=True, help="Folder suffix will be {p}")
-    parser.add_argument("--results-root", default="results", help="Root dir containing result folders")
+    parser.add_argument(
+        "--results-root",
+        default="results",
+        help="Root dir containing result folders",
+    )
     args = parser.parse_args()
 
     result_dirs, output_dirs = build_dirs(args.model, args.p, args.results_root)

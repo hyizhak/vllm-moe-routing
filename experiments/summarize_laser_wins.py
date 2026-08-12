@@ -21,7 +21,6 @@ from utils.laser_common import (
     load_benchmark_records_from_dir,
 )
 
-
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_RESULT_ROOT = SCRIPT_DIR / "new-results"
 DEFAULT_OUTPUT_DIR = SCRIPT_DIR / "analysis"
@@ -58,6 +57,16 @@ LOWER_IS_BETTER = (
     "decode_time",
     "infer_time",
 )
+
+# Keep the public summary column names stable while using the per-request
+# median latency statistics stored in each benchmark record. ``--stat`` then
+# controls how repeated runs are aggregated; it must not silently select the
+# per-run mean latency fields.
+LOWER_METRIC_SOURCES = {
+    "ttft": "median_ttft",
+    "tpot": "median_tpot",
+    "e2el": "median_e2el",
+}
 
 BASE_COLUMNS = [
     "model",
@@ -176,7 +185,8 @@ def discover_default_dirs(
         )
         if run_dir is None:
             continue
-        laser_dirs.append((f"{folder_prefix}-{max_candidates}-{m_value}", m_value, run_dir))
+        label = f"{folder_prefix}-{max_candidates}-{m_value}"
+        laser_dirs.append((label, m_value, run_dir))
 
     if not laser_dirs:
         raise FileNotFoundError(
@@ -345,8 +355,9 @@ def summarize_serving(
                 row[f"{metric}_gain_pct"] = pct_change(laser_value, base_value)
 
             for metric in LOWER_IS_BETTER:
-                base_value = aggregate_values(base_rows, metric, stat)
-                laser_value = aggregate_values(laser_rows, metric, stat)
+                source_metric = LOWER_METRIC_SOURCES.get(metric, metric)
+                base_value = aggregate_values(base_rows, source_metric, stat)
+                laser_value = aggregate_values(laser_rows, source_metric, stat)
                 row[f"baseline_{metric}"] = base_value
                 row[f"laser_{metric}"] = laser_value
                 row[f"{metric}_reduction_pct"] = pct_reduction(laser_value, base_value)
@@ -387,7 +398,9 @@ def write_csv(path: Path, rows: list[dict[str, Any]], fieldnames: list[str]) -> 
             writer.writerow({key: format_float(row.get(key)) for key in fieldnames})
 
 
-def best_rows(rows: list[dict[str, Any]], metric: str, limit: int) -> list[dict[str, Any]]:
+def best_rows(
+    rows: list[dict[str, Any]], metric: str, limit: int
+) -> list[dict[str, Any]]:
     valid = [
         row for row in rows
         if finite_number(row.get(metric)) is not None
@@ -517,7 +530,11 @@ def write_markdown(
     else:
         sections = [
             ("Best Output Throughput Gain", "output_throughput_gain_pct", "%"),
-            ("Best Total Token Throughput Gain", "total_token_throughput_gain_pct", "%"),
+            (
+                "Best Total Token Throughput Gain",
+                "total_token_throughput_gain_pct",
+                "%",
+            ),
             ("Best TPOT Reduction", "tpot_reduction_pct", "%"),
             ("Best E2E Reduction", "e2el_reduction_pct", "%"),
             ("Best TTFT Reduction", "ttft_reduction_pct", "%"),

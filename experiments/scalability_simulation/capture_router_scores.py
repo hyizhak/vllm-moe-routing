@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Run vanilla HumanEval inference and capture every MoE router-logit launch."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
+DEFAULT_OUT = Path(__file__).resolve().parent / "score_traces" / "humaneval"
+MODEL_PATHS = {
+    "mixtral": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
+    "deepseek": "deepseek-ai/deepseek-moe-16b-chat",
+    "qwen": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+}
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", choices=MODEL_PATHS, required=True)
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--num-prompts", type=int, default=32)
+    parser.add_argument("--max-tokens", type=int, default=64)
+    parser.add_argument("--seed", type=int, default=20260710)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
+    parser.add_argument("--overwrite", action="store_true")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    model_path = MODEL_PATHS[args.model]
+    out_dir = args.output_dir / args.model
+    out_dir.mkdir(parents=True, exist_ok=True)
+    existing = list(out_dir.glob("rank*-pid*.jsonl"))
+    existing += list(out_dir.glob("rank*-pid*.f16"))
+    existing += list(out_dir.glob("rank*-pid*.f32"))
+    if existing and not args.overwrite:
+        raise FileExistsError(
+            f"Capture files already exist in {out_dir}; pass --overwrite"
+        )
+    if args.overwrite:
+        for path in existing:
+            path.unlink()
+    trigger = out_dir / ".capture-enabled"
+    os.environ["VLLM_ROUTER_SCORE_CAPTURE_DIR"] = str(out_dir)
+    os.environ["VLLM_ROUTER_SCORE_CAPTURE_TRIGGER"] = str(trigger)
+    os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+    from datasets import load_dataset
+
+    from experiments.utils.dataset_utils import format_humaneval_prompt
+    from vllm import LLM, SamplingParams
+
+    dataset = load_dataset("openai/openai_humaneval", split="test")
+    prompts = [
+        format_humaneval_prompt(str(row["prompt"]))
+        for row in dataset.select(range(min(args.num_prompts, len(dataset))))
+    ]
+
+    # Construct the engine before creating the trigger so profiling/dummy
+    # forwards are excluded from the trace.
+    llm = LLM(
+        model=model_path,
+        tensor_parallel_size=1,
+        trust_remote_code=True,
+        enforce_eager=True,
+        max_model_len=4096,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        seed=args.seed,
+    )
+    trigger.touch()
+    try:
+        outputs = llm.generate(
+            prompts,
+            SamplingParams(
+                temperature=0.0,
+                max_tokens=args.max_tokens,
+                seed=args.seed,
+            ),
+            use_tqdm=True,
+        )
+    finally:
+        trigger.unlink(missing_ok=True)
+
+    generated = [output.outputs[0].text for output in outputs]
+    manifest = {
+        "model": args.model,
+        "model_path": model_path,
+        "dataset": "openai/openai_humaneval:test",
+        "num_prompts": len(prompts),
+        "max_tokens": args.max_tokens,
+        "seed": args.seed,
+        "prompt_characters": sum(map(len, prompts)),
+        "generated_characters": sum(map(len, generated)),
+        "capture_format": "float32 binary + JSONL index",
+        "capture_scope": "vanilla model-native routing, eager inference",
+    }
+    (out_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    (out_dir / "outputs.json").write_text(
+        json.dumps(generated, indent=2) + "\n", encoding="utf-8"
+    )
+    print(f"Captured {args.model} router scores in {out_dir}")
+
+
+if __name__ == "__main__":
+    main()
