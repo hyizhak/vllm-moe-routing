@@ -27,14 +27,18 @@ from typing import Any
 
 import yaml
 
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXPERIMENTS_DIR = REPO_ROOT / "experiments"
 LM_EVAL_DIR = REPO_ROOT / "lm-eval"
 PARALLELISM_LABEL = "dpep2-deepep-ht-oracle-local"
 BALANCED_NUM_CONCURRENT = 64
 BALANCED_MAX_BATCHED_TOKENS = 2048
+BALANCED_REQUEST_TIMEOUT = 14400
+BALANCED_MAX_RETRIES = 10
 LOCAL_NUM_CONCURRENT = 128
+LOCAL_REQUEST_TIMEOUT = 300
+LOCAL_MAX_RETRIES = 3
+SERVING_REQUEST_DURATION = 60
 
 TASKS = [
     "gsm8k",
@@ -58,11 +62,11 @@ MODEL_SPECS = {
         "num_experts": 8,
         "arrival_rates": [2, 4, 6, 8, 10],
     },
-    "qwen": {
-        "model_path": "Qwen/Qwen3-30B-A3B-Instruct-2507",
-        "num_experts": 128,
-        "arrival_rates": [2, 4, 6, 8, 10],
-    },
+    # "qwen": {
+    #     "model_path": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+    #     "num_experts": 128,
+    #     "arrival_rates": [2, 4, 6, 8, 10],
+    # },
     "deepseek": {
         "model_path": "deepseek-ai/deepseek-moe-16b-chat",
         "num_experts": 64,
@@ -152,11 +156,13 @@ def oracle_laser_config(mode: str, num_experts: int) -> dict[str, Any]:
         "m_choices": num_experts,
     }
     if mode == "local":
-        config.update({
-            "enable_locality": True,
-            "locality_bias": 5.0,
-            "comm_cost_only": True,
-        })
+        config.update(
+            {
+                "enable_locality": True,
+                "locality_bias": 5.0,
+                "comm_cost_only": True,
+            }
+        )
     elif mode == "balanced":
         config["chunk_size"] = 1
     else:
@@ -174,7 +180,10 @@ def lm_eval_config(
     limit: int | None,
 ) -> dict[str, Any]:
     spec = MODEL_SPECS[model]
-    request_timeout = 900 if mode == "balanced" else 300
+    request_timeout = (
+        BALANCED_REQUEST_TIMEOUT if mode == "balanced" else LOCAL_REQUEST_TIMEOUT
+    )
+    max_retries = BALANCED_MAX_RETRIES if mode == "balanced" else LOCAL_MAX_RETRIES
     num_concurrent = (
         BALANCED_NUM_CONCURRENT if mode == "balanced" else LOCAL_NUM_CONCURRENT
     )
@@ -196,10 +205,12 @@ def lm_eval_config(
         },
     }
     if mode == "balanced":
-        vllm_args.update({
-            "max_num_seqs": num_concurrent,
-            "max_num_batched_tokens": BALANCED_MAX_BATCHED_TOKENS,
-        })
+        vllm_args.update(
+            {
+                "max_num_seqs": num_concurrent,
+                "max_num_batched_tokens": BALANCED_MAX_BATCHED_TOKENS,
+            }
+        )
     return {
         "evaluation": {
             "model": "vllm",
@@ -223,13 +234,16 @@ def lm_eval_config(
             "wait_timeout": 1800,
             "poll_interval": 5,
             "request_timeout": request_timeout,
+            "max_retries": max_retries,
             "num_concurrent": num_concurrent,
             "log_file": str(log_file),
         },
     }
 
 
-def write_lm_eval_configs(args: argparse.Namespace) -> list[tuple[str, str, Path, Path]]:
+def write_lm_eval_configs(
+    args: argparse.Namespace,
+) -> list[tuple[str, str, Path, Path]]:
     jobs = []
     args.lm_eval_config_root.mkdir(parents=True, exist_ok=True)
     args.lm_eval_result_root.mkdir(parents=True, exist_ok=True)
@@ -237,10 +251,11 @@ def write_lm_eval_configs(args: argparse.Namespace) -> list[tuple[str, str, Path
     for model in MODEL_SPECS:
         for mode in ("local", "balanced"):
             output_dir = args.lm_eval_result_root / f"{model}-{mode}-all-expert-results"
-            log_file = args.lm_eval_result_root / f"{model}-{mode}-all-expert-server.log"
+            log_file = (
+                args.lm_eval_result_root / f"{model}-{mode}-all-expert-server.log"
+            )
             cfg_path = (
-                args.lm_eval_config_root
-                / f"{model}_{mode}_all_expert_eval_config.yaml"
+                args.lm_eval_config_root / f"{model}_{mode}_all_expert_eval_config.yaml"
             )
             cfg = lm_eval_config(
                 model=model,
@@ -323,10 +338,14 @@ def extract_score(task_result: dict[str, Any], task: str) -> float | None:
     metric_key = SCORE_METRICS[task]
     for name in candidates:
         values = results.get(name)
-        if isinstance(values, dict) and isinstance(values.get(metric_key), (int, float)):
+        if isinstance(values, dict) and isinstance(
+            values.get(metric_key), (int, float)
+        ):
             return float(values[metric_key])
     for values in results.values():
-        if isinstance(values, dict) and isinstance(values.get(metric_key), (int, float)):
+        if isinstance(values, dict) and isinstance(
+            values.get(metric_key), (int, float)
+        ):
             return float(values[metric_key])
     return None
 
@@ -352,7 +371,9 @@ def write_lm_eval_summary(
             }
             if not result_file.exists():
                 for task in TASKS:
-                    writer.writerow([model, mode, task, SCORE_METRICS[task], "", "missing"])
+                    writer.writerow(
+                        [model, mode, task, SCORE_METRICS[task], "", "missing"]
+                    )
                 report["jobs"].append(job_report)
                 continue
 
@@ -362,17 +383,21 @@ def write_lm_eval_summary(
                 task_result = data.get(task)
                 if not isinstance(task_result, dict):
                     missing.append(task)
-                    writer.writerow([model, mode, task, SCORE_METRICS[task], "", "missing"])
+                    writer.writerow(
+                        [model, mode, task, SCORE_METRICS[task], "", "missing"]
+                    )
                     continue
                 score = extract_score(task_result, task)
-                writer.writerow([
-                    model,
-                    mode,
-                    task,
-                    SCORE_METRICS[task],
-                    "" if score is None else score,
-                    "ok" if score is not None else "metric_missing",
-                ])
+                writer.writerow(
+                    [
+                        model,
+                        mode,
+                        task,
+                        SCORE_METRICS[task],
+                        "" if score is None else score,
+                        "ok" if score is not None else "metric_missing",
+                    ]
+                )
             job_report["complete"] = not missing
             job_report["missing_tasks"] = missing
             report["jobs"].append(job_report)
@@ -387,7 +412,10 @@ def write_lm_eval_summary(
 def serving_variant_dirs(model: str) -> tuple[str, str]:
     num_experts = int(MODEL_SPECS[model]["num_experts"])
     vanilla = f"{model}-{PARALLELISM_LABEL}-results"
-    local = f"{model}-laser-comm-only-{num_experts}-{num_experts}-{PARALLELISM_LABEL}-results"
+    local = (
+        f"{model}-laser-comm-only-{num_experts}-{num_experts}-"
+        f"{PARALLELISM_LABEL}-results"
+    )
     return vanilla, local
 
 
@@ -442,7 +470,7 @@ def run_serving_sweeps(args: argparse.Namespace) -> None:
         "datasets": SERVING_DATASETS,
         "models": list(MODEL_SPECS),
         "repeats": args.repeats,
-        "request_duration": 120,
+        "request_duration": SERVING_REQUEST_DURATION,
         "warmup_prompts": 256,
         "input_output": [256, 256],
         "concurrency_prompts": [512, 512],
@@ -455,17 +483,15 @@ def run_serving_sweeps(args: argparse.Namespace) -> None:
         encoding="utf-8",
     )
 
-    jobs = [
-        (model, dataset)
-        for model in MODEL_SPECS
-        for dataset in SERVING_DATASETS
-    ]
+    jobs = [(model, dataset) for model in MODEL_SPECS for dataset in SERVING_DATASETS]
     for index, (model, dataset) in enumerate(jobs, start=1):
         if serving_job_complete(args.serving_result_root, model, dataset, args.repeats):
             print(f"[skip] complete serving output: {model}/{dataset}", flush=True)
             continue
         if port_open("127.0.0.1", args.port):
-            raise RuntimeError(f"port {args.port} is already open before {model}/{dataset}")
+            raise RuntimeError(
+                f"port {args.port} is already open before {model}/{dataset}"
+            )
         num_experts = int(MODEL_SPECS[model]["num_experts"])
         arrival_rates = [str(value) for value in MODEL_SPECS[model]["arrival_rates"]]
         print(
@@ -507,7 +533,7 @@ def run_serving_sweeps(args: argparse.Namespace) -> None:
                 "--warmup-prompts",
                 "256",
                 "--request-duration",
-                "120",
+                str(SERVING_REQUEST_DURATION),
                 "--repeats",
                 str(args.repeats),
                 "--include-vanilla",
@@ -588,20 +614,22 @@ def write_serving_summary(args: argparse.Namespace) -> None:
     csv_path = args.serving_result_root / "oracle_local_serving_summary.csv"
     with csv_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow([
-            "model",
-            "dataset",
-            "arrival_rate",
-            "metric",
-            "vanilla_mean",
-            "vanilla_var",
-            "local_mean",
-            "local_var",
-            "diff_pct_from_means",
-            "paired_diff_mean",
-            "paired_diff_var",
-            "n_pairs",
-        ])
+        writer.writerow(
+            [
+                "model",
+                "dataset",
+                "arrival_rate",
+                "metric",
+                "vanilla_mean",
+                "vanilla_var",
+                "local_mean",
+                "local_var",
+                "diff_pct_from_means",
+                "paired_diff_mean",
+                "paired_diff_var",
+                "n_pairs",
+            ]
+        )
         for model in MODEL_SPECS:
             vanilla, local = serving_variant_dirs(model)
             for dataset in SERVING_DATASETS:
@@ -638,21 +666,24 @@ def write_serving_summary(args: argparse.Namespace) -> None:
                         v_mean, v_var = mean_var(vanilla_values)
                         l_mean, l_var = mean_var(local_values)
                         d_mean, d_var = mean_var(paired_diffs)
-                        writer.writerow([
-                            model,
-                            dataset,
-                            arrival_rate,
-                            metric,
-                            "" if v_mean is None else v_mean,
-                            "" if v_var is None else v_var,
-                            "" if l_mean is None else l_mean,
-                            "" if l_var is None else l_var,
-                            "" if pct_diff(metric, v_mean, l_mean) is None
-                            else pct_diff(metric, v_mean, l_mean),
-                            "" if d_mean is None else d_mean,
-                            "" if d_var is None else d_var,
-                            len(paired_diffs),
-                        ])
+                        writer.writerow(
+                            [
+                                model,
+                                dataset,
+                                arrival_rate,
+                                metric,
+                                "" if v_mean is None else v_mean,
+                                "" if v_var is None else v_var,
+                                "" if l_mean is None else l_mean,
+                                "" if l_var is None else l_var,
+                                ""
+                                if pct_diff(metric, v_mean, l_mean) is None
+                                else pct_diff(metric, v_mean, l_mean),
+                                "" if d_mean is None else d_mean,
+                                "" if d_var is None else d_var,
+                                len(paired_diffs),
+                            ]
+                        )
     print(f"serving summary: {csv_path}", flush=True)
 
 
@@ -692,8 +723,7 @@ def write_serving_coverage(args: argparse.Namespace) -> None:
         encoding="utf-8",
     )
     print(
-        f"serving coverage: {present}/{expected} JSONs, "
-        f"{len(figures)} PDF figures",
+        f"serving coverage: {present}/{expected} JSONs, {len(figures)} PDF figures",
         flush=True,
     )
 
@@ -715,13 +745,11 @@ def parse_args() -> argparse.Namespace:
         "--serving-result-root",
         type=Path,
         default=(
-            EXPERIMENTS_DIR
-            / "new-results"
-            / f"oracle-local-{tag}-dpep2-deepep-ht-r4"
+            EXPERIMENTS_DIR / "new-results" / f"oracle-local-{tag}-dpep2-deepep-ht-r4"
         ),
     )
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--lm-eval-limit", type=int, default=None)
     parser.add_argument("--skip-lm-eval", action="store_true")
     parser.add_argument("--skip-serving", action="store_true")
