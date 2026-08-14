@@ -39,7 +39,6 @@ from utils.plot_style import (
     PLOT_FIGSIZE,
     SCORE_LINEWIDTH,
     create_legend_canvas,
-    legend_fontsize_for_path,
     save_legend_pdf,
     set_plot_style,
 )
@@ -357,7 +356,8 @@ def _save_legend_only(path: Path, legend_specs: list[dict], plt, sns) -> None:
 
     ncol = len(legend_specs) if len(legend_specs) <= 6 else 6
 
-    fig, ax = create_legend_canvas(plt, font_size=legend_fontsize_for_path(path))
+    fig, ax = create_legend_canvas(plt)
+    fig.set_size_inches(15.75, 1.0, forward=True)
 
     handles = []
     labels = []

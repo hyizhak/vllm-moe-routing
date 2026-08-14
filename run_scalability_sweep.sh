@@ -32,7 +32,7 @@ set -Eeuo pipefail
 PROJECT_DIR="${PROJECT_DIR:-/tmp/workspace/vllm-moe-routing}"
 SCR="${SCR:-/tmp/workspace}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-RESULT_ROOT="${RESULT_ROOT:-$PROJECT_DIR/experiments/aws_results/scalability-${STAMP}}"
+RESULT_ROOT="${RESULT_ROOT:-$PROJECT_DIR/experiments/aws-results/scalability-${STAMP}}"
 LOG_DIR="${LOG_DIR:-$SCR/experiment-logs/scalability/${STAMP}}"
 
 mkdir -p "$LOG_DIR" "$SCR/tmp" "$RESULT_ROOT"

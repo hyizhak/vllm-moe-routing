@@ -57,7 +57,7 @@ set -Eeuo pipefail
 PROJECT_DIR="${PROJECT_DIR:-/tmp/workspace/vllm-moe-routing}"
 SCR="${SCR:-/tmp/workspace}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-RESULT_ROOT="${RESULT_ROOT:-$PROJECT_DIR/experiments/aws_results/pb-only-imbalanced}"
+RESULT_ROOT="${RESULT_ROOT:-$PROJECT_DIR/experiments/aws-results/pb-only-imbalanced}"
 LOG_DIR="${LOG_DIR:-$SCR/experiment-logs/pb-only-imbalanced/${STAMP}}"
 
 mkdir -p "$LOG_DIR" "$SCR/tmp" "$RESULT_ROOT"
