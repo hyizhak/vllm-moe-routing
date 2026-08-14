@@ -146,8 +146,9 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         # measurement path, and both A/B replays pay the identical cost.
         self._stats_logger = get_deepep_stats_logger()
         self._stats_seq = 0
-        # One ring per staged field so slot shapes are stable and the
-        # pinned buffers are reused instead of re-page-locked every row.
+        # One staging pool per field so slot shapes are stable and completed
+        # pinned buffers can be recycled. The pools grow rather than
+        # overwriting live handles when the CPU gets far ahead of the GPU.
         self._stats_rings = (
             {
                 "send_to_rank": StagedVectorRing(16),
@@ -354,9 +355,6 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
                 "per_expert": None,  # attached in _receiver after recv
             }
             self._stats_pending.append(row)
-            if len(self._stats_pending) > 32:
-                # Emergency bound; a stuck row logs with None vectors.
-                self._materialize_stats_row(self._stats_pending.popleft())
             if not self._stats_atexit_registered:
                 self._stats_atexit_registered = True
                 atexit.register(self._drain_stats, wait=True)
@@ -389,12 +387,21 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         for key in ("send_to_rank", "send_per_expert", "per_expert"):
             handle = row[key]
             fields[key] = handle.read(wait=wait) if handle is not None else None
+        missing = [
+            key
+            for key in ("send_to_rank", "send_per_expert", "per_expert")
+            if fields[key] is None
+        ]
+        if missing:
+            raise RuntimeError(
+                "incomplete DeepEP LL stats row "
+                f"seq={fields['seq']} layer={fields['layer']!r}: "
+                f"missing {', '.join(missing)}"
+            )
         per_expert = fields["per_expert"]
-        recv_rows = sum(per_expert) if per_expert is not None else None
+        recv_rows = sum(per_expert)
         fields["recv_rows"] = recv_rows
-        fields["recv_bytes"] = (
-            recv_rows * fields["token_bytes"] if recv_rows is not None else None
-        )
+        fields["recv_bytes"] = recv_rows * fields["token_bytes"]
         self._stats_logger.log(fields)
 
     def _drain_stats(self, wait: bool = False) -> None:
