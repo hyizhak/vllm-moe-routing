@@ -161,65 +161,108 @@ class SendCountStager:
 
 
 class StagedVectorRing:
-    """Ring of pinned staging slots for small GPU int vectors whose values
-    are only needed later.
+    """Reusable pinned staging slots for small GPU int vectors.
 
     The HT path can use :class:`SendCountStager` because ``buffer.dispatch``
     blocks the host, so a copy staged before it is provably complete when
     read within the same call. The low-latency path never blocks the host:
     a value staged at layer L is typically read one step later, by which
-    time the single-buffer stager would have been overwritten. Each
-    ``stage`` call here claims the next ring slot and returns a
-    :class:`StagedVectorRing.Handle`; ``handle.read()`` returns the values
-    once the copy's event has completed (event query — never a sync on the
-    measurement path), ``None`` if the copy is still in flight or the slot
-    has been reclaimed by ring wrap-around. ``handle.read(wait=True)``
-    blocks on the event — only for teardown paths (atexit flush).
+    time the single-buffer stager would have been overwritten.
+
+    Despite the historical class name, live slots are never reclaimed.
+    Pools grow in geometric pinned-memory blocks when the GPU backlog
+    exceeds the initial capacity. Once a handle's event completes, the
+    values are cached on the handle and its slot is recycled. This keeps
+    reads sync-free on the measurement path without losing vectors when the
+    CPU queues more work than the GPU has completed. ``handle.read()``
+    returns ``None`` only while its copy is still in flight;
+    ``handle.read(wait=True)`` blocks only for teardown paths (atexit flush).
     """
 
     class Handle:
-        __slots__ = ("_ring", "_index", "_stamp")
+        __slots__ = ("_ring", "_index", "_stamp", "_values")
 
-        def __init__(self, ring: "StagedVectorRing", index: int,
-                     stamp: int) -> None:
+        def __init__(
+            self, ring: "StagedVectorRing", index: int, stamp: int
+        ) -> None:
             self._ring = ring
             self._index = index
             self._stamp = stamp
+            self._values: list[int] | None = None
 
         def read(self, wait: bool = False) -> list[int] | None:
-            return self._ring._read(self._index, self._stamp, wait)
+            if self._values is not None:
+                return self._values
+            values = self._ring._read(self._index, self._stamp, wait)
+            if values is not None:
+                self._ring._release(self._index, self._stamp)
+                self._values = values
+            return values
 
     def __init__(self, capacity: int) -> None:
         assert capacity > 0
-        self._slots: list[tuple | None] = [None] * capacity
-        self._next = 0
+        self._initial_capacity = capacity
+        self._blocks: list[torch.Tensor] = []
+        self._slots: list[tuple] = []
+        self._free: dict[tuple[tuple[int, ...], torch.dtype], list[int]] = {}
+        self._next_capacity: dict[
+            tuple[tuple[int, ...], torch.dtype], int
+        ] = {}
         self._stamp = 0
 
     def stage(self, values: torch.Tensor) -> "StagedVectorRing.Handle":
-        index = self._next
-        self._next = (self._next + 1) % len(self._slots)
+        key = (tuple(values.shape), values.dtype)
+        free = self._free.setdefault(key, [])
+        if not free:
+            self._grow(values, key)
+        index = free.pop()
         self._stamp += 1
 
         slot = self._slots[index]
-        n = values.shape[0]
-        if slot is not None and slot[0].shape[0] == n \
-                and slot[0].dtype == values.dtype:
-            pinned, event = slot[0], slot[1]
-        else:
-            pinned = torch.empty(n, dtype=values.dtype, pin_memory=True)
+        pinned, event, _ = slot
+        if event is None:
             event = torch.cuda.Event()
         pinned.copy_(values, non_blocking=True)
         event.record()
         self._slots[index] = (pinned, event, self._stamp)
         return StagedVectorRing.Handle(self, index, self._stamp)
 
+    def _grow(
+        self,
+        values: torch.Tensor,
+        key: tuple[tuple[int, ...], torch.dtype],
+    ) -> None:
+        capacity = self._next_capacity.get(key, self._initial_capacity)
+        block = torch.empty(
+            (capacity, *values.shape),
+            dtype=values.dtype,
+            pin_memory=True,
+        )
+        self._blocks.append(block)
+        indices = []
+        for offset in range(capacity):
+            indices.append(len(self._slots))
+            self._slots.append((block[offset], None, None))
+        # Reverse so pop() claims slots in ascending order.
+        self._free[key].extend(reversed(indices))
+        self._next_capacity[key] = capacity * 2
+
     def _read(self, index: int, stamp: int, wait: bool) -> list[int] | None:
         slot = self._slots[index]
-        if slot is None or slot[2] != stamp:
-            return None  # slot reclaimed by wrap-around
+        if slot[2] != stamp:
+            raise RuntimeError("staged vector handle no longer owns its slot")
         pinned, event, _ = slot
+        assert event is not None
         if wait:
             event.synchronize()
         elif not event.query():
             return None
         return [int(v) for v in pinned.tolist()]
+
+    def _release(self, index: int, stamp: int) -> None:
+        pinned, event, slot_stamp = self._slots[index]
+        if slot_stamp != stamp:
+            raise RuntimeError("staged vector slot released by a stale handle")
+        self._slots[index] = (pinned, event, None)
+        key = (tuple(pinned.shape), pinned.dtype)
+        self._free[key].append(index)

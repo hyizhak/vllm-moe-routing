@@ -1473,13 +1473,27 @@ def load_sidecar_files(spec: str) -> dict[int, list[dict[str, Any]]]:
     for file_path in files:
         opener = gzip.open if file_path.suffix == ".gz" else open
         with opener(file_path, "rt", encoding="utf-8") as handle:
-            for line in handle:
+            for line_number, line in enumerate(handle, start=1):
                 line = line.strip()
                 if not line:
                     continue
                 row = json.loads(line)
                 pid = int(row.get("pid", -1))
                 seq = int(row["seq"])
+                row_is_dummy = bool(row.get("dummy"))
+                missing = [
+                    field
+                    for field in ("send_to_rank", "recv_rows")
+                    if row.get(field) is None
+                ]
+                if missing and not row_is_dummy:
+                    raise ValueError(
+                        "Incomplete DeepEP sidecar row at "
+                        f"{file_path}:{line_number} (pid={pid}, seq={seq}, "
+                        f"layer={row.get('layer')!r}): missing "
+                        f"{', '.join(missing)}; profiling data must not be "
+                        "treated as zero"
+                    )
                 forward = by_pid[pid].setdefault(
                     seq,
                     {
@@ -1494,12 +1508,14 @@ def load_sidecar_files(spec: str) -> dict[int, list[dict[str, Any]]]:
                         "layers": 0,
                     },
                 )
-                forward["dummy"] = forward["dummy"] or bool(row.get("dummy"))
+                forward["dummy"] = forward["dummy"] or row_is_dummy
                 send_to_rank = row.get("send_to_rank")
                 ep_rank = int(row.get("ep_rank", 0))
                 token_bytes = int(row.get("token_bytes", 0))
                 forward["layers"] += 1
-                forward["recv_rows"] += int(row.get("recv_rows", 0))
+                recv_rows = row.get("recv_rows")
+                if recv_rows is not None:
+                    forward["recv_rows"] += int(recv_rows)
                 if send_to_rank is not None:
                     dispatched = sum(int(v) for v in send_to_rank)
                     remote = dispatched - int(send_to_rank[ep_rank])

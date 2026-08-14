@@ -351,6 +351,53 @@ def test_load_sidecar_files_plain_and_gzip(tmp_path, compressed):
     assert loaded[7][0]["tokens_dispatched"] == 16
 
 
+def test_load_sidecar_rejects_incomplete_real_rows(tmp_path):
+    import analyze_time_breakdown as atb
+
+    path = tmp_path / "rank0-pid7.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "pid": 7,
+                "seq": 3,
+                "dummy": False,
+                "send_rows": 8,
+                "send_to_rank": None,
+                "recv_rows": None,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Incomplete DeepEP sidecar row"):
+        atb.load_sidecar_files(str(tmp_path))
+
+
+def test_load_sidecar_allows_incomplete_dummy_rows(tmp_path):
+    import analyze_time_breakdown as atb
+
+    path = tmp_path / "rank0-pid7.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "pid": 7,
+                "seq": 3,
+                "dummy": True,
+                "send_rows": 8,
+                "send_to_rank": None,
+                "recv_rows": None,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    loaded = atb.load_sidecar_files(str(tmp_path))
+    assert loaded[7][0]["dummy"] is True
+    assert loaded[7][0]["recv_rows"] == 0
+
+
 def test_align_sidecar():
     import analyze_time_breakdown as atb
 
