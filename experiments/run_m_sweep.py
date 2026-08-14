@@ -1466,6 +1466,26 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--restart-per-repeat",
+        action="store_true",
+        help=(
+            "Launch a fresh server for every repeat instead of reusing one "
+            "server for all of them. Makes repeat windows independent of "
+            "server lifetime (mixtral windows degrade monotonically over a "
+            "shared server's life; see probe-degradation)."
+        ),
+    )
+    parser.add_argument(
+        "--repeat-cooldown-s",
+        type=float,
+        default=0.0,
+        help=(
+            "Idle pause between consecutive repeats on a shared server "
+            "(thermal recovery); no-op with a single repeat and unused "
+            "between --restart-per-repeat lifecycles (the reload is the gap)."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print generated commands/configs without starting servers.",
@@ -1676,69 +1696,102 @@ def main() -> None:
                         print(f"repeat_result_dir: {result_dir / f'repeat-{repeat_idx}'}")
                 return
 
-            for launch_attempt in range(args.server_launch_retries + 1):
-                proc, log_f, workers = start_server(
-                    args,
-                    model_path,
-                    served_model_name,
-                    laser_config,
-                    server_log,
-                    tuner_config,
-                )
-                try:
-                    wait_for_server(
-                        args.base_url,
-                        proc,
-                        args.startup_timeout,
-                        server_log,
-                        workers,
+            def serve_and_run(
+                repeat_batch: list[tuple[int, Path]], log_path: Path
+            ) -> None:
+                """One server lifecycle running the given repeats."""
+                for launch_attempt in range(args.server_launch_retries + 1):
+                    proc, log_f, workers = start_server(
+                        args,
+                        model_path,
+                        served_model_name,
+                        laser_config,
+                        log_path,
+                        tuner_config,
                     )
-                    break
-                except (RuntimeError, TimeoutError) as exc:
-                    stop_server(proc, log_f, workers)
-                    if (
-                        isinstance(exc, TimeoutError)
-                        or launch_attempt >= args.server_launch_retries
-                    ):
-                        raise
-                    crash_log = server_log.with_suffix(
-                        f".crash-{launch_attempt + 1}{server_log.suffix}"
-                    )
-                    server_log.rename(crash_log)
-                    print(
-                        f"[{setting_label}] server exited before healthy "
-                        f"(crash log: {crash_log}); retrying launch "
-                        f"{launch_attempt + 2}/{args.server_launch_retries + 1}"
-                    )
-                    time.sleep(args.sleep_after_stop)
-            try:
-                for repeat_idx in range(1, args.repeats + 1):
-                    repeat_result_dir = (
-                        result_dir
-                        if args.repeats == 1
-                        else result_dir / f"repeat-{repeat_idx}"
-                    )
-                    print(
-                        f"[{setting_label}] repeat {repeat_idx}/{args.repeats}: "
-                        f"{repeat_result_dir}"
-                    )
-                    run_sweep(cfg_path, repeat_result_dir)
-            finally:
-                finalize_start = time.monotonic()
-                stop_server(proc, log_f, workers)
-                finalize_seconds = time.monotonic() - finalize_start
-                if nsys_profile_enabled(args):
                     try:
-                        analyze_nsys_time_breakdown(
-                            args,
-                            server_log,
-                            finalize_seconds,
+                        wait_for_server(
+                            args.base_url,
+                            proc,
+                            args.startup_timeout,
+                            log_path,
+                            workers,
                         )
-                    except Exception as exc:
-                        # Do not mask a benchmark/server failure with a
-                        # secondary report-finalization error.
-                        print(f"[nsys] failed to analyze finalized report: {exc}")
-                time.sleep(args.sleep_after_stop)
+                        break
+                    except (RuntimeError, TimeoutError) as exc:
+                        stop_server(proc, log_f, workers)
+                        if (
+                            isinstance(exc, TimeoutError)
+                            or launch_attempt >= args.server_launch_retries
+                        ):
+                            raise
+                        crash_log = log_path.with_suffix(
+                            f".crash-{launch_attempt + 1}{log_path.suffix}"
+                        )
+                        log_path.rename(crash_log)
+                        print(
+                            f"[{setting_label}] server exited before healthy "
+                            f"(crash log: {crash_log}); retrying launch "
+                            f"{launch_attempt + 2}/{args.server_launch_retries + 1}"
+                        )
+                        time.sleep(args.sleep_after_stop)
+                try:
+                    for position, (repeat_idx, repeat_result_dir) in enumerate(
+                        repeat_batch
+                    ):
+                        print(
+                            f"[{setting_label}] repeat "
+                            f"{repeat_idx}/{args.repeats}: {repeat_result_dir}"
+                        )
+                        run_sweep(cfg_path, repeat_result_dir)
+                        if (
+                            args.repeat_cooldown_s > 0
+                            and position < len(repeat_batch) - 1
+                        ):
+                            print(
+                                f"[{setting_label}] cooldown "
+                                f"{args.repeat_cooldown_s:.0f}s before next repeat"
+                            )
+                            time.sleep(args.repeat_cooldown_s)
+                finally:
+                    finalize_start = time.monotonic()
+                    stop_server(proc, log_f, workers)
+                    finalize_seconds = time.monotonic() - finalize_start
+                    if nsys_profile_enabled(args):
+                        try:
+                            analyze_nsys_time_breakdown(
+                                args,
+                                log_path,
+                                finalize_seconds,
+                            )
+                        except Exception as exc:
+                            # Do not mask a benchmark/server failure with a
+                            # secondary report-finalization error.
+                            print(
+                                f"[nsys] failed to analyze finalized report: {exc}"
+                            )
+                    time.sleep(args.sleep_after_stop)
+
+            repeats = [
+                (
+                    idx,
+                    result_dir
+                    if args.repeats == 1
+                    else result_dir / f"repeat-{idx}",
+                )
+                for idx in range(1, args.repeats + 1)
+            ]
+            if args.restart_per_repeat and len(repeats) > 1:
+                # Fresh server per repeat: windows become independent of
+                # server lifetime (mixtral degrades monotonically over a
+                # shared server's life; see probe-degradation).
+                for repeat_idx, repeat_dir in repeats:
+                    serve_and_run(
+                        [(repeat_idx, repeat_dir)],
+                        result_dir / f"server.repeat-{repeat_idx}.log",
+                    )
+            else:
+                serve_and_run(repeats, server_log)
 
         if args.include_vanilla:
             vanilla_result_dir = result_root / (

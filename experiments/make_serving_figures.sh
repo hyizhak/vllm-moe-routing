@@ -25,8 +25,10 @@ for sweep_dir in "$ROOT"/*-*/; do
     mixtral|deepseek|qwen|llama4) ;;
     *) continue ;;  # not a model-dataset sweep dir
   esac
-  # Skip sweeps with no baseline results yet.
-  compgen -G "$sweep_dir/${model}-${P}-results/bench_*.json" > /dev/null || {
+  # Skip sweeps with no baseline results yet. Multi-repeat sweeps keep every
+  # window under repeat-N/, so check both layouts.
+  compgen -G "$sweep_dir/${model}-${P}-results/bench_*.json" > /dev/null \
+    || compgen -G "$sweep_dir/${model}-${P}-results/repeat-*/bench_*.json" > /dev/null || {
     echo "[skip] $sweep: no baseline results yet"
     continue
   }
