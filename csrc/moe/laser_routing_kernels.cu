@@ -181,6 +181,27 @@ __device__ __forceinline__ float laser_generated_subsample_noise(
     return static_cast<float>(bits) * 0x1.0p-24f;
 }
 
+// Select noise for random-mode candidate-pool construction, drawn from the
+// same per-row seed as the subsample noise but through a different diffusion
+// constant, so the two streams are independent. Generating it in-kernel
+// removes the dense [num_rows, num_experts] select-noise tensor -- and with
+// it the per-layer uniform_() fill and the TP/DP broadcast the host would
+// otherwise need to keep ranks agreeing on the same pool. It also carries 24
+// mantissa bits instead of the bf16 gating dtype's 8, which removes the
+// frequent exact ties bf16 noise produces at 128 experts.
+__device__ __forceinline__ float laser_generated_select_noise(
+    uint64_t seed,
+    int row,
+    int expert) {
+    uint64_t x = seed ^ 0xd6e8feb86659fd93ULL;
+    x ^= (static_cast<uint64_t>(row) + 0x9e3779b97f4a7c15ULL)
+         * 0xff51afd7ed558ccdULL;
+    x ^= (static_cast<uint64_t>(expert) + 0xc2b2ae3d27d4eb4fULL)
+         * 0x165667b19e3779f9ULL;
+    const uint32_t bits = laser_mix32(x) >> 8;
+    return static_cast<float>(bits) * 0x1.0p-24f;
+}
+
 template <typename InputType>
 __device__ __forceinline__ unsigned long long* laser_seed_counter_ptr(
     const InputType* ptr) {
@@ -956,9 +977,22 @@ __launch_bounds__(
     const float threshold =
         (t_fix_use_topk_ref ? baseline_val[top_k - 1] : baseline_max) * t_fix;
 
-    // Optional selection noise load (for random mode).
+    // Optional selection noise load (for random mode). A null select_noise
+    // means "generate it": same per-row seed as the subsample stream, no
+    // dense tensor to read.
     float row_sel[VPT];
-    if (is_random_mode) {
+    if (is_random_mode && select_noise == nullptr) {
+#pragma unroll
+        for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
+             ++ldg, col += COLS_PER_GROUP_LDG) {
+#pragma unroll
+            for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+                row_sel[ldg * ELTS_PER_LDG + ii] =
+                    laser_generated_select_noise(
+                        generated_row_seed, safe_thread_row, col + ii);
+            }
+        }
+    } else if (is_random_mode) {
         const InputType* sel_row_ptr = select_noise + safe_thread_row * ELTS_PER_ROW;
         const InputType* sel_thread_ptr = sel_row_ptr + first_elt_read_by_thread;
         load_row_chunk<VPT, ELTS_PER_LDG, LDG_PER_THREAD, THREADS_PER_ROW, InputType>(sel_thread_ptr, row_sel);
@@ -1278,7 +1312,9 @@ void laserRoutingGeneric(
     int* subset_idx = cand_idx + max_candidates;
 
     const InputType* row_ptr = input + row * num_experts;
-    const InputType* sel_row_ptr = select_noise + row * num_experts;
+    // Null select_noise => generated (see laser_generated_select_noise).
+    const InputType* sel_row_ptr =
+        select_noise == nullptr ? nullptr : select_noise + row * num_experts;
     const int sub_row_stride =
         subsample_noise_is_compact ? max_candidates : num_experts;
     const InputType* sub_row_ptr =
@@ -1307,7 +1343,10 @@ void laserRoutingGeneric(
         for (int idx = threadIdx.x; idx < num_experts; idx += TPB) {
             probs[idx] = laser_sigmoid_accurate(toFloat(row_ptr[idx]));
             if (is_random_mode) {
-                sel[idx] = toFloat(sel_row_ptr[idx]);
+                sel[idx] = sel_row_ptr == nullptr
+                               ? laser_generated_select_noise(
+                                     generated_row_seed, row, idx)
+                               : toFloat(sel_row_ptr[idx]);
             }
         }
         __syncthreads();
@@ -1329,7 +1368,10 @@ void laserRoutingGeneric(
             probs[idx] = val;
             thread_sum += val;
             if (is_random_mode) {
-                sel[idx] = toFloat(sel_row_ptr[idx]);
+                sel[idx] = sel_row_ptr == nullptr
+                               ? laser_generated_select_noise(
+                                     generated_row_seed, row, idx)
+                               : toFloat(sel_row_ptr[idx]);
             }
         }
         float sum_val = BlockReduceF(floatStorage).Reduce(thread_sum, CubAddOp());
@@ -1694,6 +1736,17 @@ void laserRoutingLauncherHelper(
         kMaxWideWarpCandidatesSupported,                                  \
         kMaxWideWarpMChoicesSupported, true)
 
+// Same C/M<=32 width as LAUNCH_LASER_WIDE32 but WITHOUT the fast-only
+// specialization. The fast pool construction extracts candidates in
+// probability-descending order, which random mode does not use, so random
+// rows need the general branch. Instantiating it at width 32 keeps them on
+// the warp kernel instead of the one-block-per-token generic fallback.
+#define LAUNCH_LASER_WIDE32_GENERAL(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES) \
+    LAUNCH_LASER_CONFIG(                                                  \
+        NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES,                             \
+        kMaxWideWarpCandidatesSupported,                                  \
+        kMaxWideWarpMChoicesSupported, false)
+
 template <bool COMM_ONLY, bool EPSILON_HIGH_IS_ONE, typename IndType, typename InputType>
 void laserRoutingKernelLauncherImpl(
     const InputType* input,
@@ -1741,11 +1794,19 @@ void laserRoutingKernelLauncherImpl(
     // algorithm. Restricting the extra instantiations to common E=32/64/128
     // rows bounds binary size; other expert widths retain the generic fallback.
     if constexpr (COMM_ONLY && EPSILON_HIGH_IS_ONE) {
-        const bool use_wide32_warp_kernel =
-            !is_random_mode && top_k <= kMaxTopKSupported &&
+        const bool wide32_width_ok =
+            top_k <= kMaxTopKSupported &&
             max_candidates > kMaxCandidatesSupported &&
             max_candidates <= kMaxWideWarpCandidatesSupported &&
             m_choices <= kMaxWideWarpMChoicesSupported;
+        const bool use_wide32_warp_kernel =
+            wide32_width_ok && !is_random_mode;
+        // Random mode cannot use the fast-only specialization (its pool
+        // extraction is probability-descending), but it can still run the
+        // general warp branch at width 32 rather than falling all the way to
+        // the one-block-per-token generic kernel.
+        const bool use_wide32_general_kernel =
+            wide32_width_ok && is_random_mode;
         if (use_wide32_warp_kernel) {
             switch (num_experts) {
                 case 32:
@@ -1758,6 +1819,23 @@ void laserRoutingKernelLauncherImpl(
                     return;
                 case 128:
                     LAUNCH_LASER_WIDE32(
+                        128, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                    return;
+                default:
+                    break;
+            }
+        } else if (use_wide32_general_kernel) {
+            switch (num_experts) {
+                case 32:
+                    LAUNCH_LASER_WIDE32_GENERAL(
+                        32, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                    return;
+                case 64:
+                    LAUNCH_LASER_WIDE32_GENERAL(
+                        64, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                    return;
+                case 128:
+                    LAUNCH_LASER_WIDE32_GENERAL(
                         128, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
                     return;
                 default:
@@ -1849,6 +1927,7 @@ void laserRoutingKernelLauncherImpl(
         subsample_seed, scoring_func);
 }
 
+#undef LAUNCH_LASER_WIDE32_GENERAL
 #undef LAUNCH_LASER_WIDE32
 #undef LAUNCH_LASER
 #undef LAUNCH_LASER_CONFIG
@@ -3011,11 +3090,15 @@ void dispatch_laser_routing_launch(
     int scoring_func,
     cudaStream_t stream)
 {
+    // An empty select_noise means the kernel generates it per (row, expert)
+    // from the shared per-row seed instead of reading a dense tensor.
+    const void* select_noise_raw =
+        select_noise.numel() == 0 ? nullptr : select_noise.data_ptr();
     if (topk_indices.scalar_type() == at::ScalarType::Int) {
         if (comm_cost_only) {
             vllm::moe::laserRoutingKernelLauncher<true, int, ComputeType>(
                 reinterpret_cast<const ComputeType*>(gating_output.data_ptr()),
-                reinterpret_cast<const ComputeType*>(select_noise.data_ptr()),
+                reinterpret_cast<const ComputeType*>(select_noise_raw),
                 reinterpret_cast<const ComputeType*>(subsample_noise.data_ptr()),
                 loads.data_ptr<float>(),
                 locality_costs.data_ptr<float>(),
@@ -3035,7 +3118,7 @@ void dispatch_laser_routing_launch(
         }
         vllm::moe::laserRoutingKernelLauncher<false, int, ComputeType>(
             reinterpret_cast<const ComputeType*>(gating_output.data_ptr()),
-            reinterpret_cast<const ComputeType*>(select_noise.data_ptr()),
+            reinterpret_cast<const ComputeType*>(select_noise_raw),
             reinterpret_cast<const ComputeType*>(subsample_noise.data_ptr()),
             loads.data_ptr<float>(),
             locality_costs.data_ptr<float>(),
@@ -3055,7 +3138,7 @@ void dispatch_laser_routing_launch(
         if (comm_cost_only) {
             vllm::moe::laserRoutingKernelLauncher<true, uint32_t, ComputeType>(
                 reinterpret_cast<const ComputeType*>(gating_output.data_ptr()),
-                reinterpret_cast<const ComputeType*>(select_noise.data_ptr()),
+                reinterpret_cast<const ComputeType*>(select_noise_raw),
                 reinterpret_cast<const ComputeType*>(subsample_noise.data_ptr()),
                 loads.data_ptr<float>(),
                 locality_costs.data_ptr<float>(),
@@ -3075,7 +3158,7 @@ void dispatch_laser_routing_launch(
         }
         vllm::moe::laserRoutingKernelLauncher<false, uint32_t, ComputeType>(
             reinterpret_cast<const ComputeType*>(gating_output.data_ptr()),
-            reinterpret_cast<const ComputeType*>(select_noise.data_ptr()),
+            reinterpret_cast<const ComputeType*>(select_noise_raw),
             reinterpret_cast<const ComputeType*>(subsample_noise.data_ptr()),
             loads.data_ptr<float>(),
             locality_costs.data_ptr<float>(),
@@ -3096,7 +3179,7 @@ void dispatch_laser_routing_launch(
         if (comm_cost_only) {
             vllm::moe::laserRoutingKernelLauncher<true, int64_t, ComputeType>(
                 reinterpret_cast<const ComputeType*>(gating_output.data_ptr()),
-                reinterpret_cast<const ComputeType*>(select_noise.data_ptr()),
+                reinterpret_cast<const ComputeType*>(select_noise_raw),
                 reinterpret_cast<const ComputeType*>(subsample_noise.data_ptr()),
                 loads.data_ptr<float>(),
                 locality_costs.data_ptr<float>(),
@@ -3116,7 +3199,7 @@ void dispatch_laser_routing_launch(
         }
         vllm::moe::laserRoutingKernelLauncher<false, int64_t, ComputeType>(
             reinterpret_cast<const ComputeType*>(gating_output.data_ptr()),
-            reinterpret_cast<const ComputeType*>(select_noise.data_ptr()),
+            reinterpret_cast<const ComputeType*>(select_noise_raw),
             reinterpret_cast<const ComputeType*>(subsample_noise.data_ptr()),
             loads.data_ptr<float>(),
             locality_costs.data_ptr<float>(),
@@ -3360,8 +3443,13 @@ void laser_routing(
                         token_owner_ranks.size(0) == num_rows,
                     "token_owner_ranks must have shape [num_rows]");
     }
-    TORCH_CHECK(select_noise.sizes() == gating_output.sizes(),
-                "select_noise must match gating_output shape");
+    // An empty select_noise selects in-kernel generation (random mode only);
+    // anything else must be the dense per-(row, expert) noise tensor.
+    const bool select_noise_is_generated = select_noise.numel() == 0;
+    TORCH_CHECK(select_noise_is_generated ||
+                    select_noise.sizes() == gating_output.sizes(),
+                "select_noise must match gating_output shape, or be empty "
+                "for generated select noise");
     const bool subsample_noise_is_device_counter =
         subsample_noise.dim() == 1 &&
         subsample_noise.numel() == 1 &&
@@ -3417,10 +3505,16 @@ void laser_routing(
         num_experts, ") or clamped max_candidates (", safe_max_candidates,
         ") or 0/int64[1] for generated subsample noise, got ",
         subsample_noise_cols);
+    // One per-row seed feeds both generated streams (subsample and select),
+    // separated by their diffusion constants. A device counter advances per
+    // launch and so survives CUDA-graph replay; the host seed is baked into a
+    // captured graph, so callers that capture must pass the counter.
+    const bool needs_host_seed =
+        (subsample_noise_is_generated ||
+         (select_noise_is_generated && is_random_mode)) &&
+        !subsample_noise_is_device_counter;
     const uint64_t subsample_seed =
-        subsample_noise_is_generated && !subsample_noise_is_device_counter
-            ? next_laser_subsample_seed()
-            : 0;
+        needs_host_seed ? next_laser_subsample_seed() : 0;
 
     TORCH_CHECK(topk_weights.scalar_type() == at::ScalarType::Float,
                 "topk_weights must be float32");
