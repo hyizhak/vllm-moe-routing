@@ -113,8 +113,13 @@ def summarize(by_phase, key, cfg_rows, layer_rows):
                     by_layer[r['layer']][mname].append(r[mname])
             rem += r.get('rem', 0)
             den += r.get('den', 0)
+        # rem/den are kept alongside the ratio so pooled RF can be re-pooled
+        # across cells (datasets, m) with the correct assignment weights --
+        # averaging rf_pooled would weight a 164-problem humaneval cell like a
+        # 14k-question mmlu one.
         row = dict(key, phase=phase, n_steps=len(by_step), n_layers=len(by_layer),
-                   rf_pooled=round(rem / den, 6) if den else '')
+                   rf_pooled=round(rem / den, 6) if den else '',
+                   remote_assignments=int(rem), total_assignments=int(den))
         for mname in METRICS:
             series = [sum(v[mname]) / len(v[mname])
                       for v in by_step.values() if v.get(mname)]
