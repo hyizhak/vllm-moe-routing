@@ -22,12 +22,20 @@ ROUTING_VARIANT_COLORS = {
         8: "#6A3D9A",
     },
     "deepseek": {
+        # The [10, 16, 22] grid reuses the colors the old [22, 26, 30] grid
+        # used, position for position, so figures stay visually consistent
+        # across the grid change.
         7: "#D55E00",
         8: "#CC79A7",
         9: "#56B4E9",
-        22: "#7570B3",
-        26: "#E7298A",
-        30: "#66A61E",
+        10: "#7570B3",
+        16: "#E7298A",
+        22: "#66A61E",
+        # 26/30 are legacy grid points (still present as profiling cells, so
+        # the plotters discover them); they take fresh hues since the new grid
+        # took their old ones.
+        26: "#1B9E77",
+        30: "#A6761D",
         64: "#7F7F7F",
     },
     "qwen": {
@@ -37,6 +45,7 @@ ROUTING_VARIANT_COLORS = {
         12: "#984EA3",
         13: "#FF7F00",
         14: "#00A6D6",
+        16: "#B15928",
         22: "#A50F15",
         26: "#2171B5",
         30: "#238B45",
