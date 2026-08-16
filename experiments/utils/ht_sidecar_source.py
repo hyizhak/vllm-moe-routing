@@ -103,25 +103,47 @@ def _layer_index(layer: str) -> int:
 
 
 def load_step_layer_frame(
-    sidecar_dir: Path, batch: int, decode_steps: int | None = None
+    sidecar_dir: Path,
+    batch: int,
+    decode_steps: int | None = None,
+    phase: str = "decode",
 ) -> pd.DataFrame:
-    """One row per (decode step, MoE layer) with balance + comm metrics.
+    """One row per (step, MoE layer) with balance + comm metrics.
 
     Columns: ``step``, ``layer``, ``il``, ``mv``, ``tokens_sent`` (remote
     assignments/copies), ``total_assignments``, ``remote_fraction``,
     ``rf_kind``. Rows where not every EP rank reported are dropped (global
     counts would be incomplete).
 
-    ``decode_steps`` keeps only the last N distinct step ids, dropping the
-    prefill chunks that the ``send_rows`` window cannot exclude on LL traces
-    (see :func:`decode_step_budget`). Decode always follows prefill, so the
-    tail is the decode phase. A no-op when fewer steps than that survive the
-    filter, so HT traces are unaffected.
+    ``phase`` selects which part of the replay is measured, and the two are
+    NOT interchangeable -- pooled RF runs up to 0.034 above decode-only RF
+    on the same trace (qwen-humaneval), so a figure and a headline number
+    computed on different phases do not describe the same quantity:
+
+    ``"decode"``
+        Autoregressive steps only. Applies the ``send_rows`` window (±10% of
+        the per-rank batch) and then keeps the last ``decode_steps`` distinct
+        step ids. The second stage matters for DeepEP LL, where
+        ``VLLM_MOE_DP_CHUNK_SIZE`` caps every dispatch at 256 tokens, so a
+        bs256 prefill chunk is indistinguishable from a decode step by
+        ``send_rows`` alone. Decode always follows prefill, so the tail is
+        the decode phase.
+    ``"all"``
+        Every non-dummy row, prefill chunks included -- the pooled
+        convention. Both filters are skipped, so ``decode_steps`` is ignored.
+
+    Note that the replay forces ``max_tokens=256, ignore_eos=True`` on every
+    dataset, so even loglikelihood-scored MCQ tasks (arc, mmlu) carry a full
+    256-step decode phase here that they never execute under lm-eval.
     """
+    if phase not in ("decode", "all"):
+        raise ValueError(f"Unknown phase {phase!r}")
     lo, hi = int(batch * 0.9), int(batch * 1.1) + 2
     per_layer_step: dict[tuple, dict] = defaultdict(dict)
     for row in load_rows(sidecar_dir):
-        if row.get("dummy") or not (lo <= row["send_rows"] <= hi):
+        if row.get("dummy"):
+            continue
+        if phase == "decode" and not (lo <= row["send_rows"] <= hi):
             continue
         # Degraded LL rows can carry per_expert: null (staging ring wrapped
         # before the read); treat the rank as missing so the completeness
@@ -130,7 +152,7 @@ def load_step_layer_frame(
             continue
         per_layer_step[(row["seq"], row["layer"])][row["ep_rank"]] = row
 
-    if decode_steps:
+    if phase == "decode" and decode_steps:
         steps = sorted({seq for seq, _layer in per_layer_step})
         if len(steps) > decode_steps:
             keep = set(steps[-decode_steps:])
@@ -171,27 +193,31 @@ def load_step_layer_frame(
                 denom += sum(send_to)
                 remote += sum(send_to) - send_to[rank]
 
-        # Rank-level load at an 8-rank partition. Latency is set by the
+        # Rank-level load at the physical (2) and simulated (8) partitions.
+        # Latency is set by the
         # slowest RANK (each GPU runs its local experts sequentially), so skew
         # among experts inside one rank cannot affect step time. EP=2 aggregates
         # 32-64 experts per rank and hides the skew, so the 8-rank view is the
         # informative one; experts sit in contiguous blocks, so re-partitioning
         # the global count vector reproduces it exactly.
-        il_rank8 = mv_rank8 = float("nan")
-        if len(counts) % 8 == 0:
-            width = len(counts) // 8
-            loads = [sum(counts[i * width:(i + 1) * width]) for i in range(8)]
-            rank_mean = sum(loads) / 8
-            if rank_mean:
-                il_rank8 = max(loads) / rank_mean
-                mv_rank8 = (max(loads) - rank_mean) / rank_mean
+        rank_stats: dict[str, float] = {}
+        for ep in (2, 8):
+            il_rank = mv_rank = float("nan")
+            if len(counts) % ep == 0:
+                width = len(counts) // ep
+                loads = [sum(counts[i * width:(i + 1) * width]) for i in range(ep)]
+                rank_mean = sum(loads) / ep
+                if rank_mean:
+                    il_rank = max(loads) / rank_mean
+                    mv_rank = (max(loads) - rank_mean) / rank_mean
+            rank_stats[f"il_rank{ep}"] = il_rank
+            rank_stats[f"mv_rank{ep}"] = mv_rank
 
         records.append(
             {
                 "step": seq,
                 "layer": layer,
-                "il_rank8": il_rank8,
-                "mv_rank8": mv_rank8,
+                **rank_stats,
                 # Numeric index parsed from the module path. The raw name sorts
                 # lexicographically (1, 10, 11, ... 2, 20), which scrambles any
                 # per-layer x-axis, so plots should group on this instead.
@@ -244,6 +270,7 @@ class ProfilingSidecarSource:
         batch: int,
         direction: str = "fwd",
         m_values: "list[int] | None" = None,
+        phase: str = "decode",
     ) -> None:
         if direction not in ("fwd", "rev"):
             raise ValueError(f"Unknown direction {direction!r}")
@@ -251,6 +278,7 @@ class ProfilingSidecarSource:
         self.model = model
         self.dataset = dataset
         self.batch = int(batch)
+        self.phase = phase
         self.suffix = "" if direction == "fwd" else "_r"
         self.m_dirs = discover_cell_dirs(self.root, model, dataset, self.batch)
         # Restrict to the configured grid. Superseded m values stay on disk as
@@ -273,7 +301,9 @@ class ProfilingSidecarSource:
     def _frame(self, key: tuple, side: Path | None) -> pd.DataFrame:
         if key not in self._cache:
             self._cache[key] = (
-                load_step_layer_frame(side, self.batch, decode_step_budget(side))
+                load_step_layer_frame(
+                    side, self.batch, decode_step_budget(side), phase=self.phase
+                )
                 if side is not None
                 else pd.DataFrame()
             )

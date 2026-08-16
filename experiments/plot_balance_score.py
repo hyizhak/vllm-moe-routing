@@ -30,6 +30,7 @@ from utils.laser_common import (
     threshold_tag as _tfix_tag,
 )
 from utils.ht_sidecar_source import ProfilingSidecarSource
+from utils.metrics_csv_source import MetricsCsvSource
 from utils.plot_style import (
     BASELINE_COLOR,
     IAGG_LINEWIDTH,
@@ -68,6 +69,13 @@ RUNTIME = {
     "root": "full-results/profiling",
     "batch": None,
     "direction": "fwd",
+    # --from-csv: read the tracked metric tables instead of the untracked
+    # sidecars. Holds the CSV variant label (see export_metrics.py) or None.
+    "csv_variant": None,
+    # Pooled (prefill+decode) by default, matching the reported RF/I_agg
+    # numbers. Mixing bases across figures and text describes two different
+    # quantities as one -- pooled RF runs up to 0.034 above decode-only.
+    "phase": "all",
 }
 PLOT_DIR = "plots"
 
@@ -103,21 +111,45 @@ def _set_plot_style():
     set_plot_style(plt, sns=sns, rc_params=LARGE_RCPARAMS)
 
 
-_SOURCE_CACHE: dict[tuple, ProfilingSidecarSource] = {}
+_SOURCE_CACHE: dict[tuple, object] = {}
 
 
-def _sidecar_source(model: str, dataset_key: str) -> ProfilingSidecarSource:
+def _sidecar_source(model: str, dataset_key: str):
     key = (model, dataset_key)
     if key not in _SOURCE_CACHE:
-        _SOURCE_CACHE[key] = ProfilingSidecarSource(
-            RUNTIME["root"],
-            model,
-            dataset_key,
-            RUNTIME["batch"],
-            RUNTIME["direction"],
-            m_values=MODEL_CONFIGS[model]["values"],
-        )
+        if RUNTIME["csv_variant"]:
+            _SOURCE_CACHE[key] = MetricsCsvSource(
+                RUNTIME["root"],
+                model,
+                dataset_key,
+                RUNTIME["batch"],
+                RUNTIME["csv_variant"],
+                phase=RUNTIME["phase"],
+                m_values=MODEL_CONFIGS[model]["values"],
+            )
+        else:
+            _SOURCE_CACHE[key] = ProfilingSidecarSource(
+                RUNTIME["root"],
+                model,
+                dataset_key,
+                RUNTIME["batch"],
+                RUNTIME["direction"],
+                m_values=MODEL_CONFIGS[model]["values"],
+                phase=RUNTIME["phase"],
+            )
     return _SOURCE_CACHE[key]
+
+
+def _stat(df, name: str, fallback):
+    """Exported statistic from a CSV-backed frame, else recomputed.
+
+    Per-m figures need quantiles over a distribution the metric CSV does not
+    carry, so :class:`MetricsCsvSource` publishes the exported quantiles in
+    ``DataFrame.attrs``. Sidecar frames carry no attrs and fall through to
+    ``fallback``, which computes the same statistic from the raw rows.
+    """
+    value = df.attrs.get(name) if df is not None else None
+    return float(value) if value is not None else fallback()
 
 
 def _plot_m_values(model: str, dataset_key: str) -> list[int]:
@@ -307,8 +339,8 @@ def _collect_stats_for_dataset(
     df_topk = load_topk_log(model, dataset_key)
     if df_topk is not None and "il_rank8" in df_topk.columns:
         step_iagg = df_topk.groupby("step")["il_rank8"].mean()
-        topk_p50 = float(step_iagg.quantile(0.50))
-        topk_p95 = float(step_iagg.quantile(0.95))
+        topk_p50 = _stat(df_topk, "il_rank8_p50", lambda: float(step_iagg.quantile(0.50)))
+        topk_p95 = _stat(df_topk, "il_rank8_p95", lambda: float(step_iagg.quantile(0.95)))
 
     topk_score_path = score_json_path_for_setting(
         model, dataset_key, c_value, m_value=None, mode=mode, tfix=tfix
@@ -329,8 +361,8 @@ def _collect_stats_for_dataset(
         p50 = p95 = None
         if df is not None and "il_rank8" in df.columns:
             step_iagg = df.groupby("step")["il_rank8"].mean()
-            p50 = float(step_iagg.quantile(0.50))
-            p95 = float(step_iagg.quantile(0.95))
+            p50 = _stat(df, "il_rank8_p50", lambda: float(step_iagg.quantile(0.50)))
+            p95 = _stat(df, "il_rank8_p95", lambda: float(step_iagg.quantile(0.95)))
 
         score_path = score_json_path_for_setting(
             model, dataset_key, c_value, m_value=m, mode=mode, tfix=tfix
@@ -923,6 +955,25 @@ def parse_args():
         default=0.4,
         help="t_fix score sweep value for comm-only score plots.",
     )
+    parser.add_argument(
+        "--phase",
+        choices=["all", "decode"],
+        default="all",
+        help="Replay phase to measure: 'all' pools prefill and decode (the "
+             "default, matching the reported numbers), 'decode' keeps only "
+             "autoregressive steps. These differ by up to 0.034 RF.",
+    )
+    parser.add_argument(
+        "--from-csv",
+        nargs="?",
+        const="pb-only-ep8sim-cf1p0",
+        default=None,
+        metavar="VARIANT",
+        help="Read full-results/metrics_per_{config,layer}.csv instead of the "
+             "profiling sidecars, which are not tracked in git. VARIANT is the "
+             "arm label used by export_metrics.py "
+             "(default: pb-only-ep8sim-cf1p0).",
+    )
     return parser.parse_args()
 
 
@@ -932,6 +983,8 @@ if __name__ == "__main__":
     RUNTIME["root"] = args.profiling_root
     RUNTIME["batch"] = args.batch
     RUNTIME["direction"] = args.direction
+    RUNTIME["csv_variant"] = args.from_csv
+    RUNTIME["phase"] = args.phase
     PLOT_DIR = args.outdir or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "new-figures")
 

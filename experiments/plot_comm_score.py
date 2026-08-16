@@ -30,6 +30,7 @@ from utils.laser_common import (
     threshold_tag as _tfix_tag,
 )
 from utils.ht_sidecar_source import ProfilingSidecarSource
+from utils.metrics_csv_source import MetricsCsvSource
 from utils.plot_style import (
     BASELINE_COLOR,
     IAGG_LINEWIDTH,
@@ -154,14 +155,27 @@ def _discover_run_specs(
     candidate count, so the spec's mode is fixed; c labels the run and
     drives the lm-eval score lookup.
     """
-    source = ProfilingSidecarSource(
-        args.profiling_root,
-        args.model,
-        args.dataset,
-        args.batch,
-        args.direction,
-        m_values=MODEL_ROUTING_CONFIGS[args.model]["candidate_m_values"],
-    )
+    m_grid = MODEL_ROUTING_CONFIGS[args.model]["candidate_m_values"]
+    if getattr(args, "from_csv", None):
+        source = MetricsCsvSource(
+            args.profiling_root,
+            args.model,
+            args.dataset,
+            args.batch,
+            args.from_csv,
+            phase=args.phase,
+            m_values=m_grid,
+        )
+    else:
+        source = ProfilingSidecarSource(
+            args.profiling_root,
+            args.model,
+            args.dataset,
+            args.batch,
+            args.direction,
+            m_values=m_grid,
+            phase=args.phase,
+        )
     specs: list[dict] = []
     if not source.m_values:
         return source, specs
@@ -430,22 +444,34 @@ def _has_finite_value(values: list[float] | None) -> bool:
     return bool(np.isfinite(arr).any())
 
 
-def _summary_p50_remote_fraction(summary: dict | None) -> float | None:
+def _summary_remote_fraction_quantile(summary: dict | None, q: float) -> float | None:
+    """RF quantile over the flat (step, layer) distribution.
+
+    Sidecar frames carry every observation, so the quantile is computed here.
+    CSV-backed frames cannot -- averaging layers within a step first would
+    erase the cross-layer spread and pull p95 down by ~0.06 -- so
+    export_metrics.py exports the flat-basis quantiles and MetricsCsvSource
+    republishes them in ``DataFrame.attrs`` under ``rf_flat_p{50,95}``.
+    """
     if summary is None:
         return None
+    frame = summary.get("frame")
+    if frame is not None:
+        exported = frame.attrs.get(f"rf_flat_p{int(q * 100)}")
+        if exported is not None:
+            return float(exported)
     remote_fraction = summary.get("remote_fraction")
     if remote_fraction is None or remote_fraction.empty:
         return None
-    return float(remote_fraction.quantile(0.50))
+    return float(remote_fraction.quantile(q))
+
+
+def _summary_p50_remote_fraction(summary: dict | None) -> float | None:
+    return _summary_remote_fraction_quantile(summary, 0.50)
 
 
 def _summary_p95_remote_fraction(summary: dict | None) -> float | None:
-    if summary is None:
-        return None
-    remote_fraction = summary.get("remote_fraction")
-    if remote_fraction is None or remote_fraction.empty:
-        return None
-    return float(remote_fraction.quantile(0.95))
+    return _summary_remote_fraction_quantile(summary, 0.95)
 
 
 def _plot_remote_fraction_vs_d(
@@ -834,10 +860,16 @@ def _print_run_summary(summary: dict) -> None:
     print(f"Total assignments: {summary['total_assignments']:.0f}")
     remote_fraction = summary["remote_fraction"]
     if not remote_fraction.empty:
+        # Go through the accessor rather than quantiling the series directly:
+        # on a CSV-backed frame the series holds one per-layer mean per row,
+        # whose p95 is a p95 over LAYERS, not over (step, layer) observations.
+        # The accessor returns the exported flat-basis value in that case, so
+        # this line reports the same number the figure plots either way.
+        p95 = _summary_p95_remote_fraction(summary)
+        p95_text = f"{p95:.4f}" if p95 is not None else "n/a"
         print(
             "Remote fraction: "
-            f"mean={remote_fraction.mean():.4f}, "
-            f"p95={remote_fraction.quantile(0.95):.4f}"
+            f"mean={remote_fraction.mean():.4f}, p95={p95_text}"
         )
     print(f"Total inter-rank tokens: {summary['remote_tokens']:.0f}")
     print()
@@ -989,6 +1021,24 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default=None,
         help="Figure output dir (default: experiments/new-figures).",
+    )
+    parser.add_argument(
+        "--phase",
+        choices=["all", "decode"],
+        default="all",
+        help="Replay phase to measure: 'all' pools prefill and decode (the "
+             "default, matching the reported numbers), 'decode' keeps only "
+             "autoregressive steps. These differ by up to 0.034 RF.",
+    )
+    parser.add_argument(
+        "--from-csv",
+        nargs="?",
+        const="comm-only",
+        default=None,
+        metavar="VARIANT",
+        help="Read full-results/metrics_per_{config,layer}.csv instead of the "
+             "profiling sidecars, which are not tracked in git. VARIANT is the "
+             "arm label used by export_metrics.py (default: comm-only).",
     )
     return parser.parse_args()
 
