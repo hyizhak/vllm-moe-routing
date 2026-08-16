@@ -1,3 +1,16 @@
+"""Post-balance (LASER-Load) figures: rank-level balance and pb-arm scores.
+
+Owns, for one (model, dataset, batch) cell:
+  *_pb_only_iagg.pdf   rank-level I_agg vs m
+  *_pb_only_mv.pdf     rank-level MV per layer
+  *_pb_only_score.pdf  lm-eval score vs m, post-balance runs
+
+Reads the pb-only profiling root (default
+full-results/profiling-ll-pb-ep8sim-cf1p0) and the pb-only eval results via the
+{model}-laser-pb-{c}-{m}-results symlinks. Balance is reported at RANK level:
+step time is set by the slowest rank, so per-expert skew inside a rank cannot
+affect latency. The comm arm is plot_comm_score.py.
+"""
 import argparse
 import os
 
@@ -38,13 +51,10 @@ from utils.plot_style import (
     MV_MARKERS,
     MV_MARKERSIZE,
     PLOT_FIGSIZE,
-    QWEN_LEGEND_NCOL,
-    QWEN_LEGEND_PLOT_FIGSIZE,
     SCORE_LINEWIDTH,
     SCORE_MARKERSIZE,
     create_legend_canvas,
     legend_fontsize_for_model,
-    row_major_legend_items,
     routing_variant_colors,
     save_legend_pdf,
     set_plot_style,
@@ -68,6 +78,8 @@ MODE_LABELS = {
     "comm": "LASER-Comm",
     "comm-only": "LASER-Comm",
     "ema-load": "LASER-Load",
+    # post_balance_only: plain top-k assignment, then the hard rank rebalance.
+    "pb-only": "LASER-Load",
 }
 
 MODE_FILENAME_TAGS = {
@@ -75,15 +87,17 @@ MODE_FILENAME_TAGS = {
     "comm": "_comm",
     "comm-only": "_comm_only",
     "ema-load": "_ema_load",
+    "pb-only": "_pb_only",
 }
 
 IAGG_YLIMS = {
     ("deepseek", "laser"): (0.8, 4.4),
 }
 
-MV_LAYER_D_VALUES = {
-    "qwen": [22, 26, 30],
-}
+# Historical per-model overrides for the MV-vs-layer series. qwen used to
+# carry a wider m grid than the other models; it is now [10, 16, 22] like
+# deepseek, so no override is needed and its legend matches the others.
+MV_LAYER_D_VALUES: dict[str, list[int]] = {}
 
 def _set_plot_style():
     set_plot_style(plt, sns=sns, rc_params=LARGE_RCPARAMS)
@@ -101,6 +115,7 @@ def _sidecar_source(model: str, dataset_key: str) -> ProfilingSidecarSource:
             dataset_key,
             RUNTIME["batch"],
             RUNTIME["direction"],
+            m_values=MODEL_CONFIGS[model]["values"],
         )
     return _SOURCE_CACHE[key]
 
@@ -126,7 +141,11 @@ def _mode_color(mode: str) -> str:
 
 
 def _local_only_label(mode: str) -> str:
-    return "Local-only" if mode == "comm-only" else "Load-only (I=1)"
+    if mode == "comm-only":
+        return "Local-only"
+    if mode == "pb-only":
+        return "Balanced (cap)"
+    return "Load-only (I=1)"
 
 
 def _baseline_label(mode: str) -> str:
@@ -143,7 +162,14 @@ def _score_baseline_label(mode: str) -> str:
 
 
 def _iagg_ylim(model: str, mode: str, i_max: float):
-    return IAGG_YLIMS.get((model, mode), ((20 - i_max) / 19, i_max))
+    # I_agg is max/mean, so 1.0 is a hard floor (perfect balance) and anything
+    # below it is unreachable -- a 0-2 axis wastes half its height. Measured
+    # rank-level values span 1.002 (deepseek-humaneval, converged) to 1.884
+    # (mixtral-humaneval, starved), so 1-2 uses 88% of the axis versus 44% for
+    # 0-2 while staying fixed across models, which is what makes "how close to
+    # 1.0 did it get" comparable between cells. It also lines up with the MV
+    # figure's 0-1 window, since MV = I_agg - 1.
+    return IAGG_YLIMS.get((model, mode), (1.0, 2.0))
 
 
 def load_single_log(
@@ -177,6 +203,15 @@ def score_json_path_for_setting(
     mode: str,
     tfix: float,
 ) -> str | None:
+    # pb-only must not fall back to the shared {model}-laser-{c}-{m}-results
+    # tree: that points at the comm-only evals, so the balance figures would
+    # plot comm-only accuracy against pb-only balance.
+    if mode == "pb-only" and m_value is not None:
+        pb_name = f"{model}-laser-pb-{c_value}-{m_value}-results"
+        return _first_existing_path([
+            os.path.join(SCORE_DIR, pb_name, "results_all_tasks.json"),
+        ])
+
     common_path = common_score_json_path_for_setting(
         model, dataset_key, c_value, m_value, score_dir=SCORE_DIR
     )
@@ -270,8 +305,8 @@ def _collect_stats_for_dataset(
     # ---- topk once ----
     topk_p50 = topk_p95 = None
     df_topk = load_topk_log(model, dataset_key)
-    if df_topk is not None and "il" in df_topk.columns:
-        step_iagg = df_topk.groupby("step")["il"].mean()
+    if df_topk is not None and "il_rank8" in df_topk.columns:
+        step_iagg = df_topk.groupby("step")["il_rank8"].mean()
         topk_p50 = float(step_iagg.quantile(0.50))
         topk_p95 = float(step_iagg.quantile(0.95))
 
@@ -292,8 +327,8 @@ def _collect_stats_for_dataset(
         df = load_single_log(model, dataset_key, c_value, m, mode)
 
         p50 = p95 = None
-        if df is not None and "il" in df.columns:
-            step_iagg = df.groupby("step")["il"].mean()
+        if df is not None and "il_rank8" in df.columns:
+            step_iagg = df.groupby("step")["il_rank8"].mean()
             p50 = float(step_iagg.quantile(0.50))
             p95 = float(step_iagg.quantile(0.95))
 
@@ -349,7 +384,7 @@ def save_mv_plot(model: str, dataset_key: str, c_value: int, mode: str):
 
     df_topk = load_topk_log(model, dataset_key)
     if df_topk is not None and "mv" in df_topk.columns:
-        layer_mv_topk = df_topk.groupby("layer")["mv"].mean()
+        layer_mv_topk = df_topk.groupby("layer_idx")["mv_rank8"].mean().sort_index()
         baseline_label = _baseline_label(mode)
         ax.plot(
             layer_mv_topk.index,
@@ -369,7 +404,7 @@ def save_mv_plot(model: str, dataset_key: str, c_value: int, mode: str):
         if df is None or "mv" not in df.columns:
             continue
 
-        layer_mv = df.groupby("layer")["mv"].mean()
+        layer_mv = df.groupby("layer_idx")["mv_rank8"].mean().sort_index()
         ax.plot(
             layer_mv.index,
             layer_mv.values,
@@ -386,6 +421,9 @@ def save_mv_plot(model: str, dataset_key: str, c_value: int, mode: str):
 
     ax.set_xlabel("Layer")
     ax.set_ylabel("MV")
+    # Rank-level MV is I_agg - 1, so it sits near 0 when balanced and stays
+    # well under 1 on every measured cell.
+    ax.set_ylim(0, 1)
     ax.set_xticks(range(0, num_layers, max(1, num_layers // 8)))
 
     plt.tight_layout()
@@ -419,8 +457,7 @@ def save_mv_legend_only(model: str, c_value: int, mode: str):
         plt,
         font_size=legend_fontsize_for_model(model),
     )
-    if model == "qwen":
-        fig.set_size_inches(*QWEN_LEGEND_PLOT_FIGSIZE, forward=True)
+
 
     handles = []
     labels = []
@@ -463,15 +500,11 @@ def save_mv_legend_only(model: str, c_value: int, mode: str):
         handles.append(h)
         labels.append(f"{_mode_label(mode)} (d={m})")
 
-    if model == "qwen":
-        handles = row_major_legend_items(handles, QWEN_LEGEND_NCOL)
-        labels = row_major_legend_items(labels, QWEN_LEGEND_NCOL)
-
     ax.legend(
         handles,
         labels,
         loc="center",
-        ncol=QWEN_LEGEND_NCOL if model == "qwen" else ncol,
+        ncol=ncol,
         frameon=False,
         columnspacing=LEGEND_COLUMNSPACING,
         handlelength=LEGEND_HANDLELENGTH,
@@ -851,7 +884,7 @@ def parse_args():
     parser.add_argument(
         "--profiling-root",
         type=str,
-        default="full-results/profiling",
+        default="full-results/profiling-ll-pb-ep8sim-cf1p0",
         help="Controlled-A/B profiling root holding the HT sidecars.",
     )
     parser.add_argument(
@@ -874,13 +907,15 @@ def parse_args():
         "--outdir",
         type=str,
         default=None,
-        help="Figure output dir (default: <profiling-root>/figures).",
+        help="Figure output dir (default: experiments/new-figures).",
     )
     parser.add_argument(
         "--mode",
-        choices=["laser", "comm", "comm-only", "ema-load"],
-        default="laser",
-        help="LASER log family to plot.",
+        choices=["laser", "comm", "comm-only", "ema-load", "pb-only"],
+        default="pb-only",
+        help="LASER log family to plot. This script is the post-balance arm; "
+             "the comm-only arm lives in plot_comm_score.py, which owns the "
+             "RF and comm-score figures.",
     )
     parser.add_argument(
         "--tfix",
@@ -897,7 +932,8 @@ if __name__ == "__main__":
     RUNTIME["root"] = args.profiling_root
     RUNTIME["batch"] = args.batch
     RUNTIME["direction"] = args.direction
-    PLOT_DIR = args.outdir or os.path.join(args.profiling_root, "figures")
+    PLOT_DIR = args.outdir or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "new-figures")
 
     c_value = args.c
     if c_value is None:

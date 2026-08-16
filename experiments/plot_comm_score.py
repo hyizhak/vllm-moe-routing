@@ -1,3 +1,14 @@
+"""Comm-only (LASER-Comm) figures: remote fraction and comm-arm scores.
+
+Owns, for one (model, dataset, batch) cell:
+  *_mean_remote_fraction_vs_d.pdf      RF vs m, p50 and p95
+  *_mean_remote_fraction_vs_layer.pdf  RF per layer
+  *_score_vs_d.pdf                     lm-eval score vs m, comm-only runs
+
+Reads the comm-only profiling root (default full-results/profiling-ll) and the
+comm-only eval results. The post-balance arm is plot_balance_score.py -- keep
+the two separate; pointing either at the other's root silently mixes arms.
+"""
 import argparse
 import itertools
 import os
@@ -11,6 +22,7 @@ import seaborn as sns
 from utils.laser_common import (
     DATASET_CHOICES,
     MODEL_NUM_LAYERS,
+    MODEL_ROUTING_CONFIGS,
     THROUGHPUT_MODEL_LASER_CM,
     first_existing_path as _first_existing_path,
     load_oracle_scores,
@@ -54,9 +66,11 @@ RF_EXCLUDED_D_VALUES = {
     "deepseek": frozenset({64}),
 }
 
-RF_LAYER_D_VALUES = {
-    "qwen": frozenset({22, 26, 30}),
-}
+# Historical per-model subset for the RF-vs-layer figure. qwen used to carry a
+# wider m grid than the others and needed thinning; it is now [10, 16, 22] like
+# deepseek, and any stale entry here silently drops curves (a {22,26,30} filter
+# against that grid left a single m22 line).
+RF_LAYER_D_VALUES: dict[str, frozenset] = {}
 
 
 def _set_plot_style():
@@ -120,6 +134,14 @@ def _tfix_score_path(spec: dict, tfix: float = 0.4) -> str | None:
             f"{run_name}-results",
             "results_all_tasks.json",
         ),
+        # Standard layout written by score_json_path_for_setting: the 5-task
+        # runs are eps1/t_fix 0.3, so they do not carry the e06-t03 tfix-sweep
+        # naming above.
+        os.path.join(
+            SCORE_DIR,
+            f"{spec['model']}-laser-{spec['c']}-{spec['m']}-results",
+            "results_all_tasks.json",
+        ),
     ])
 
 
@@ -138,6 +160,7 @@ def _discover_run_specs(
         args.dataset,
         args.batch,
         args.direction,
+        m_values=MODEL_ROUTING_CONFIGS[args.model]["candidate_m_values"],
     )
     specs: list[dict] = []
     if not source.m_values:
@@ -174,9 +197,9 @@ def _discover_run_specs(
 def _infer_num_layers(df: pd.DataFrame, model: Optional[str]) -> int:
     if model in MODEL_NUM_LAYERS:
         return MODEL_NUM_LAYERS[model]
-    if df.empty or "layer" not in df:
+    if df.empty or "layer_idx" not in df:
         return 0
-    return int(df["layer"].max()) + 1
+    return int(df["layer_idx"].max()) + 1
 
 
 def _plot_layer_remote_fraction_vs_layer(
@@ -216,7 +239,7 @@ def _plot_layer_remote_fraction_vs_layer(
     ax.set_ylabel("Remote fraction")
     if num_layers > 0:
         ax.set_xticks(range(0, num_layers, max(1, num_layers // 8)))
-    ax.set_ylim(0.3, 0.55)
+    ax.set_ylim(0.2, 0.6)
     if title:
         ax.set_title(title)
 
@@ -231,7 +254,8 @@ def _layer_remote_fraction_series(layer_comm_df: pd.DataFrame) -> pd.Series:
     if layer_comm_df.empty:
         return pd.Series(dtype=np.float64)
 
-    return layer_comm_df.groupby("layer")["remote_fraction"].mean().sort_index()
+    return (layer_comm_df.groupby("layer_idx")["remote_fraction"]
+            .mean().sort_index())
 
 
 def _set_padded_y_limits(ax, values: list[np.ndarray]) -> None:
@@ -328,7 +352,7 @@ def _plot_remote_fraction_summary_vs_layer(
     ax.set_ylabel("Remote fraction")
     if num_layers > 0:
         ax.set_xticks(range(0, num_layers, max(1, num_layers // 8)))
-    ax.set_ylim(0.3, 0.55)
+    ax.set_ylim(0.2, 0.6)
 
     plt.tight_layout()
     sns.despine(fig)
@@ -516,7 +540,7 @@ def _plot_remote_fraction_vs_d(
 
     ax.set_ylabel("Remote fraction")
     ax.set_xlabel(r"$d$")
-    ax.set_ylim(0.3, 0.55)
+    ax.set_ylim(0.2, 0.6)
     ax.set_xticks(x_pos)
     ax.set_xticklabels(x_labels)
 
@@ -774,11 +798,12 @@ def _process_log_spec(
         frame[[
             "step",
             "layer",
+            "layer_idx",
             "tokens_sent",
             "total_assignments",
             "remote_fraction",
         ]]
-        .sort_values(["step", "layer"])
+        .sort_values(["step", "layer_idx"])
         .reset_index(drop=True)
     )
     remote_fraction = pd.to_numeric(
@@ -926,7 +951,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--profiling-root",
         type=str,
-        default="full-results/profiling",
+        default="full-results/profiling-ll",
         help="Controlled-A/B profiling root holding the HT sidecars.",
     )
     parser.add_argument(
@@ -963,7 +988,7 @@ def parse_args() -> argparse.Namespace:
         "--outdir",
         type=str,
         default=None,
-        help="Figure output dir (default: <profiling-root>/figures).",
+        help="Figure output dir (default: experiments/new-figures).",
     )
     return parser.parse_args()
 
@@ -974,7 +999,8 @@ def main() -> None:
     args = parse_args()
     if args.c is None:
         args.c = THROUGHPUT_MODEL_LASER_CM[args.model]["c"]
-    PLOT_DIR = args.outdir or os.path.join(args.profiling_root, "figures")
+    PLOT_DIR = args.outdir or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "new-figures")
     os.makedirs(PLOT_DIR, exist_ok=True)
     _set_plot_style()
 

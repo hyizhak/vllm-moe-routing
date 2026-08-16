@@ -93,6 +93,15 @@ def decode_step_budget(sidecar_dir: Path) -> int | None:
     return None
 
 
+_LAYER_RE = re.compile(r"layers\.(\d+)\.")
+
+
+def _layer_index(layer: str) -> int:
+    """Numeric layer index from a module path like model.layers.7.mlp.experts."""
+    match = _LAYER_RE.search(str(layer))
+    return int(match.group(1)) if match else -1
+
+
 def load_step_layer_frame(
     sidecar_dir: Path, batch: int, decode_steps: int | None = None
 ) -> pd.DataFrame:
@@ -162,10 +171,31 @@ def load_step_layer_frame(
                 denom += sum(send_to)
                 remote += sum(send_to) - send_to[rank]
 
+        # Rank-level load at an 8-rank partition. Latency is set by the
+        # slowest RANK (each GPU runs its local experts sequentially), so skew
+        # among experts inside one rank cannot affect step time. EP=2 aggregates
+        # 32-64 experts per rank and hides the skew, so the 8-rank view is the
+        # informative one; experts sit in contiguous blocks, so re-partitioning
+        # the global count vector reproduces it exactly.
+        il_rank8 = mv_rank8 = float("nan")
+        if len(counts) % 8 == 0:
+            width = len(counts) // 8
+            loads = [sum(counts[i * width:(i + 1) * width]) for i in range(8)]
+            rank_mean = sum(loads) / 8
+            if rank_mean:
+                il_rank8 = max(loads) / rank_mean
+                mv_rank8 = (max(loads) - rank_mean) / rank_mean
+
         records.append(
             {
                 "step": seq,
                 "layer": layer,
+                "il_rank8": il_rank8,
+                "mv_rank8": mv_rank8,
+                # Numeric index parsed from the module path. The raw name sorts
+                # lexicographically (1, 10, 11, ... 2, 20), which scrambles any
+                # per-layer x-axis, so plots should group on this instead.
+                "layer_idx": _layer_index(layer),
                 "il": max(counts) / mean,
                 "mv": (max(counts) - mean) / mean,
                 "tokens_sent": float(remote),
@@ -213,6 +243,7 @@ class ProfilingSidecarSource:
         dataset: str,
         batch: int,
         direction: str = "fwd",
+        m_values: "list[int] | None" = None,
     ) -> None:
         if direction not in ("fwd", "rev"):
             raise ValueError(f"Unknown direction {direction!r}")
@@ -222,6 +253,13 @@ class ProfilingSidecarSource:
         self.batch = int(batch)
         self.suffix = "" if direction == "fwd" else "_r"
         self.m_dirs = discover_cell_dirs(self.root, model, dataset, self.batch)
+        # Restrict to the configured grid. Superseded m values stay on disk as
+        # profiling cells (deepseek/qwen still have m26/m30 from the earlier
+        # [22, 26, 30] sweep), and plotting all of them silently widens every
+        # figure's x-axis past the grid the model is actually configured for.
+        if m_values is not None:
+            keep = {int(m) for m in m_values}
+            self.m_dirs = {m: d for m, d in self.m_dirs.items() if m in keep}
         self._cache: dict[tuple, pd.DataFrame] = {}
 
     @property
