@@ -20,15 +20,18 @@ Definitions match the existing pipeline exactly:
   ``send_per_expert`` vector (runs after 2026-08-11); otherwise the
   copy-level RF (deduplicated token-copies crossing ranks, the
   wire-volume-relevant variant) is reported and labelled as such.
+  The assignment/copy-weighted RF across all retained layers and steps is
+  reported alongside the historical per-step RF quantiles.
   MV = (max - mean) / mean per-expert is reported alongside.
 
 Usage:
   python compute_iagg_rf_from_sidecar.py full-results/profiling/*-m* \
-      [--csv out.csv]
+      [--trim-head 4 --trim-tail 2] [--csv out.csv]
 
 Each config dir contributes rows for baseline (replay_base sidecar) and
 LASER (replay_laser), forward direction by default (--direction rev for the
-reversed replays).
+reversed replays, or --direction avg for the arithmetic mean of both fixed
+token-stream directions).
 """
 
 from __future__ import annotations
@@ -65,7 +68,13 @@ def load_rows(sidecar_dir: Path):
                     yield json.loads(line)
 
 
-def analyze_sidecar(sidecar_dir: Path, batch: int) -> dict | None:
+def analyze_sidecar(
+    sidecar_dir: Path,
+    batch: int,
+    *,
+    trim_head: int = 0,
+    trim_tail: int = 0,
+) -> dict | None:
     """Per-run I_agg / MV / RF with the pipeline's aggregation."""
     # (ep_rank, seq) -> {layer -> row}; decode-only filter by send_rows.
     lo, hi = int(batch * 0.9), int(batch * 1.1) + 2
@@ -83,6 +92,7 @@ def analyze_sidecar(sidecar_dir: Path, batch: int) -> dict | None:
     step_il = defaultdict(list)  # seq -> [il per layer]
     step_mv = defaultdict(list)
     step_rf = defaultdict(list)  # seq -> [rf per layer]
+    step_rf_counts = defaultdict(lambda: [0, 0])  # seq -> [remote, total]
     rf_kind = None
     for (seq, _layer), by_rank in per_layer_step.items():
         ranks = sorted(by_rank)
@@ -127,18 +137,40 @@ def analyze_sidecar(sidecar_dir: Path, batch: int) -> dict | None:
                 remote += sum(send_to) - send_to[rank]
         if denom:
             step_rf[seq].append(remote / denom)
+            step_rf_counts[seq][0] += remote
+            step_rf_counts[seq][1] += denom
 
     if not step_il:
         return None
-    iagg_series = sorted(sum(v) / len(v) for v in step_il.values() if v)
-    mv_series = sorted(sum(v) / len(v) for v in step_mv.values() if v)
-    rf_series = sorted(sum(v) / len(v) for v in step_rf.values() if v)
+    all_steps = sorted(step_il)
+    stop = len(all_steps) - trim_tail if trim_tail else len(all_steps)
+    kept_steps = all_steps[trim_head:stop]
+    if not kept_steps:
+        raise ValueError(
+            f"Trimming head={trim_head}, tail={trim_tail} removes all "
+            f"{len(all_steps)} usable steps from {sidecar_dir}"
+        )
+    iagg_series = sorted(
+        sum(step_il[step]) / len(step_il[step]) for step in kept_steps
+    )
+    mv_series = sorted(
+        sum(step_mv[step]) / len(step_mv[step]) for step in kept_steps
+    )
+    rf_series = sorted(
+        sum(step_rf[step]) / len(step_rf[step])
+        for step in kept_steps
+        if step_rf[step]
+    )
+    rf_remote = sum(step_rf_counts[step][0] for step in kept_steps)
+    rf_total = sum(step_rf_counts[step][1] for step in kept_steps)
     return {
         "steps": len(iagg_series),
+        "untrimmed_steps": len(all_steps),
         "iagg_p50": quantile(iagg_series, 0.50),
         "iagg_p95": quantile(iagg_series, 0.95),
         "mv_p50": quantile(mv_series, 0.50),
         "rf_kind": rf_kind or "n/a",
+        "rf_weighted": rf_remote / rf_total if rf_total else float("nan"),
         "rf_p50": quantile(rf_series, 0.50),
         "rf_p95": quantile(rf_series, 0.95),
     }
@@ -156,39 +188,92 @@ def batch_of(config_dir: Path) -> int:
     return 512
 
 
+def average_direction_results(results: list[dict]) -> dict:
+    """Average scalar summaries after requiring matching coverage/kinds."""
+    for field in ("steps", "untrimmed_steps", "rf_kind"):
+        values = {result[field] for result in results}
+        if len(values) != 1:
+            raise ValueError(
+                f"Cannot average directions with different {field}: {values}"
+            )
+    averaged = {
+        field: results[0][field] for field in ("steps", "untrimmed_steps", "rf_kind")
+    }
+    for field in (
+        "iagg_p50",
+        "iagg_p95",
+        "mv_p50",
+        "rf_weighted",
+        "rf_p50",
+        "rf_p95",
+    ):
+        averaged[field] = sum(float(result[field]) for result in results) / len(
+            results
+        )
+    return averaged
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config_dirs", nargs="+")
-    parser.add_argument("--direction", choices=("fwd", "rev"), default="fwd")
+    parser.add_argument(
+        "--direction", choices=("fwd", "rev", "avg"), default="fwd"
+    )
+    parser.add_argument("--trim-head", type=int, default=0)
+    parser.add_argument("--trim-tail", type=int, default=0)
     parser.add_argument("--csv", type=Path, default=None)
     args = parser.parse_args()
+    if args.trim_head < 0 or args.trim_tail < 0:
+        parser.error("--trim-head and --trim-tail must be non-negative")
 
-    suffix = "" if args.direction == "fwd" else "_r"
+    suffixes = {
+        "fwd": ("",),
+        "rev": ("_r",),
+        "avg": ("", "_r"),
+    }[args.direction]
     rows = []
     header = (
-        f"{'config':<34}{'run':<9}{'n':>5}{'Iagg p50':>10}"
-        f"{'Iagg p95':>10}{'MV p50':>8}{'RF p50':>8}{'RF p95':>8}"
-        f"{'RF kind':>12}"
+        f"{'config':<44}{'run':<9}{'n':>5}{'Iagg p50':>10}"
+        f"{'Iagg p95':>10}{'MV p50':>8}{'RF wtd':>9}{'RF p50':>8}"
+        f"{'RF p95':>8}{'RF kind':>12}"
     )
     print(header)
     for spec in args.config_dirs:
         config_dir = Path(spec).resolve()
-        for run, stage in (
-            ("baseline", f"replay_base{suffix}"),
-            ("laser", f"replay_laser{suffix}"),
+        for run, stage_base in (
+            ("baseline", "replay_base"),
+            ("laser", "replay_laser"),
         ):
-            sidecar = config_dir / stage / "ht_sidecar"
-            if not sidecar.is_dir():
+            direction_results = []
+            for suffix in suffixes:
+                sidecar = config_dir / f"{stage_base}{suffix}" / "ht_sidecar"
+                if not sidecar.is_dir():
+                    direction_results = []
+                    break
+                result = analyze_sidecar(
+                    sidecar,
+                    batch_of(config_dir),
+                    trim_head=args.trim_head,
+                    trim_tail=args.trim_tail,
+                )
+                if result is None:
+                    direction_results = []
+                    break
+                direction_results.append(result)
+            if not direction_results:
+                print(f"{config_dir.name:<44}{run:<9}  (no usable rows)")
                 continue
-            result = analyze_sidecar(sidecar, batch_of(config_dir))
-            if result is None:
-                print(f"{config_dir.name:<34}{run:<9}  (no usable rows)")
-                continue
+            result = (
+                average_direction_results(direction_results)
+                if len(direction_results) > 1
+                else direction_results[0]
+            )
             print(
-                f"{config_dir.name:<34}{run:<9}{result['steps']:>5}"
+                f"{config_dir.name:<44}{run:<9}{result['steps']:>5}"
                 f"{result['iagg_p50']:>10.3f}{result['iagg_p95']:>10.3f}"
-                f"{result['mv_p50']:>8.3f}{result['rf_p50']:>8.3f}"
-                f"{result['rf_p95']:>8.3f}{result['rf_kind']:>12}"
+                f"{result['mv_p50']:>8.3f}{result['rf_weighted']:>9.3f}"
+                f"{result['rf_p50']:>8.3f}{result['rf_p95']:>8.3f}"
+                f"{result['rf_kind']:>12}"
             )
             rows.append(
                 {
