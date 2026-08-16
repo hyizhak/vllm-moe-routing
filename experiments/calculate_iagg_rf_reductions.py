@@ -20,8 +20,8 @@ DEFAULT_OUTPUT = (
 )
 MODEL_CONFIGS = {
     "mixtral": {"c": 6, "d_values": [3, 4, 5]},
-    "deepseek": {"c": 32, "d_values": [22, 26, 30]},
-    "qwen": {"c": 32, "d_values": [22, 26, 30]},
+    "deepseek": {"c": 32, "d_values": [10, 16, 22]},
+    "qwen": {"c": 32, "d_values": [10, 16, 22]},
 }
 
 

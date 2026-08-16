@@ -43,9 +43,9 @@ probe() {
 
 sweep mixtral  gsm8k     "3 4 5"    "2 4 6 8 10"
 sweep mixtral  humaneval "3 4 5"    "2 4 6 8 10"
-sweep deepseek gsm8k     "22 26 30" "2 4 8 12 16 20"
-sweep deepseek humaneval "22 26 30" "2 4 8 12 16 20"
-sweep qwen     gsm8k     "22 26 30" "2 4 8 12 16 20"
-sweep qwen     humaneval "22 26 30" "2 4 8 12 16 20"
+sweep deepseek gsm8k     "10 16 22" "2 4 8 12 16 20"
+sweep deepseek humaneval "10 16 22" "2 4 8 12 16 20"
+sweep qwen     gsm8k     "10 16 22" "2 4 8 12 16 20"
+sweep qwen     humaneval "10 16 22" "2 4 8 12 16 20"
 
 echo "[suite $(date +%H:%M:%S)] SUITE-COMPLETE"
