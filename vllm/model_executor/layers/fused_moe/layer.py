@@ -2481,6 +2481,8 @@ class LaserRoutingMixin:
 
         self._laser_subsample_noise_cache: torch.Tensor | None = None
         self._laser_select_noise_cache: torch.Tensor | None = None
+        # Cached empty tensor marking "generate the select noise in-kernel".
+        self._laser_empty_select_noise_ref: torch.Tensor | None = None
         self._laser_chunk_counts_cache: torch.Tensor | None = None
         self._laser_normalized_loads_cache: torch.Tensor | None = None
         self._laser_rank_loads_cache: torch.Tensor | None = None
@@ -3146,6 +3148,14 @@ class LaserRoutingMixin:
         self._laser_torch_subsample_noise = (
             os.environ.get("VLLM_LASER_USE_TORCH_SUBSAMPLE_NOISE") == "1"
         )
+        # Random mode's select noise is generated inside the CUDA op (an empty
+        # select_noise tensor selects it), which removes the per-layer
+        # [num_tokens, num_experts] uniform_() fill and its TP/DP broadcast.
+        # Setting this forces the dense tensor back, which also keeps random
+        # mode off the single-launch fast path (that path has no broadcast).
+        self._laser_torch_select_noise = (
+            os.environ.get("VLLM_LASER_USE_TORCH_SELECT_NOISE") == "1"
+        )
 
         self._laser_needs_cross_rank_load_sync = (
             bool(getattr(self, "is_sequence_parallel", False))
@@ -3246,7 +3256,12 @@ class LaserRoutingMixin:
 
         self._laser_fast_path_static_ok = (
             comm_cost_only
-            and not self._laser_is_random_mode
+            # Random mode rides the fast path only with generated select
+            # noise: the fast path does no collective, so a dense per-rank
+            # noise tensor could not be kept identical across ranks.
+            and not (
+                self._laser_is_random_mode and self._laser_torch_select_noise
+            )
             and not self._laser_log_metrics
             and not self._laser_debug_sync
             and not self._laser_debug_validate
@@ -4272,10 +4287,20 @@ class LaserRoutingMixin:
                 # top-k assignment, use the generated device-counter path. A
                 # compact noise tensor has only one row stride, so it cannot
                 # safely serve two different candidate widths in one op call.
-                force_generated_subsample = post_balance_needs_subsample and (
-                    pb_c_param != c_param or pb_m_param != m_param
-                )
-                if use_all_laser_candidates and not post_balance_needs_subsample:
+                force_generated_subsample = (
+                    post_balance_needs_subsample
+                    and (pb_c_param != c_param or pb_m_param != m_param)
+                ) or is_random_mode
+                # Random mode derives its generated select noise from the same
+                # per-row seed as the subsample stream, so it needs the device
+                # counter even when no subsample is taken: the counter advances
+                # per launch and therefore survives CUDA graph replay, while a
+                # host seed would be captured and replay identical noise.
+                if (
+                    use_all_laser_candidates
+                    and not post_balance_needs_subsample
+                    and not force_generated_subsample
+                ):
                     subsample_noise_c = gating_output_c
                 elif (
                     self._laser_torch_subsample_noise
@@ -4327,6 +4352,23 @@ class LaserRoutingMixin:
                         )
                         self._laser_post_balance_capacity_ref = pb_capacity
 
+                # An empty select_noise tells the op to generate the random
+                # select noise per (row, expert) from the seed stream; the
+                # non-random fast path never reads this argument, so it keeps
+                # passing gating_output to avoid a second tensor.
+                fast_select_noise = gating_output_c
+                if is_random_mode:
+                    fast_select_noise = self._laser_empty_select_noise_ref
+                    if (
+                        fast_select_noise is None
+                        or fast_select_noise.device != device
+                        or fast_select_noise.dtype != gating_output.dtype
+                    ):
+                        fast_select_noise = torch.empty(
+                            0, device=device, dtype=gating_output.dtype
+                        )
+                        self._laser_empty_select_noise_ref = fast_select_noise
+
                 # Positional call into the raw op (see torch_bindings.cpp);
                 # bypasses the kwargs wrapper on the per-layer hot path.
                 self._laser_cuda_op(
@@ -4338,7 +4380,7 @@ class LaserRoutingMixin:
                     locality_costs,
                     expert_locality_ranks,
                     fast_token_owner_ranks,
-                    gating_output_c,
+                    fast_select_noise,
                     subsample_noise_c,
                     topk,
                     c_param,
@@ -4347,7 +4389,7 @@ class LaserRoutingMixin:
                     t_fix,
                     0.0,
                     locality_penalty_scale,
-                    False,
+                    is_random_mode,
                     fast_use_token_locality,
                     scoring_func_id,
                     self._laser_token_rank_node_ids,

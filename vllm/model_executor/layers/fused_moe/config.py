@@ -1131,6 +1131,20 @@ class LaserConfig:
     post_balance_capacity_factor: float = 1.0
     post_balance_only: bool = False
 
+    def __post_init__(self):
+        # additional_config arrives as JSON, so laser_configs carries mode as
+        # a plain string ("random"). LaserMode is a value Enum, so an
+        # un-coerced string never equals LaserMode.RANDOM and the mode would
+        # silently stay TOP; coerce here where every construction path lands.
+        if isinstance(self.mode, str):
+            try:
+                self.mode = LaserMode(self.mode.lower())
+            except ValueError:
+                raise ValueError(
+                    f"Unknown LASER mode {self.mode!r}; valid modes: "
+                    f"{[m.value for m in LaserMode]}"
+                ) from None
+
 
 COMM_COST_TIER_NAMES = ("local", "intra_node", "inter_node")
 
