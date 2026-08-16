@@ -17,7 +17,11 @@ Definitions match ``compute_iagg_rf_from_sidecar.py`` exactly:
   carries the send-side ``send_per_expert`` vector (runs after 2026-08-11),
   otherwise the copy-level fraction (deduplicated token-copies crossing
   ranks via ``send_to_rank``); ``rf_kind`` labels which one it is.
-- Decode-only filter: ``send_rows`` within ±10% of the per-rank batch size.
+- Decode-only filter: ``send_rows`` within ±10% of the per-rank batch size,
+  then the last ``sampling.max_tokens`` steps. The second stage matters for
+  DeepEP LL traces, where ``VLLM_MOE_DP_CHUNK_SIZE`` caps every dispatch at
+  256 tokens so bs256 prefill chunks are indistinguishable from decode steps
+  by ``send_rows`` alone (they inflated rf_p50 by ~0.011 and il_p50 by ~0.17).
 
 Aggregation (per-step means, quantiles, per-layer means) is left to the
 callers so each plot keeps its historical semantics.
@@ -37,6 +41,7 @@ import pandas as pd
 __all__ = [
     "load_rows",
     "load_step_layer_frame",
+    "decode_step_budget",
     "discover_cell_dirs",
     "ProfilingSidecarSource",
 ]
@@ -65,13 +70,44 @@ def _expected_rank_count(by_rank: dict) -> int:
     return max(max(by_rank) + 1, 2)
 
 
-def load_step_layer_frame(sidecar_dir: Path, batch: int) -> pd.DataFrame:
+def decode_step_budget(sidecar_dir: Path) -> int | None:
+    """Number of decode steps the replay generated, from the stage's
+    ``run_meta.json`` (``sampling.max_tokens``).
+
+    Needed because the ``send_rows`` decode filter alone is ambiguous under
+    DeepEP LL: ``VLLM_MOE_DP_CHUNK_SIZE`` (default 256) caps every dispatch
+    at 256 tokens, so at bs256 a chunked-prefill call carries exactly as many
+    rows as a decode step and passes the filter. Under HT there is no such
+    cap -- prefill calls carry the whole chunk and fall outside the window --
+    which is why this only matters for LL traces.
+    """
+    meta_path = Path(sidecar_dir).parent / "run_meta.json"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    for worker in (meta.get("workers") or {}).values():
+        max_tokens = (worker.get("sampling") or {}).get("max_tokens")
+        if max_tokens:
+            return int(max_tokens)
+    return None
+
+
+def load_step_layer_frame(
+    sidecar_dir: Path, batch: int, decode_steps: int | None = None
+) -> pd.DataFrame:
     """One row per (decode step, MoE layer) with balance + comm metrics.
 
     Columns: ``step``, ``layer``, ``il``, ``mv``, ``tokens_sent`` (remote
     assignments/copies), ``total_assignments``, ``remote_fraction``,
     ``rf_kind``. Rows where not every EP rank reported are dropped (global
     counts would be incomplete).
+
+    ``decode_steps`` keeps only the last N distinct step ids, dropping the
+    prefill chunks that the ``send_rows`` window cannot exclude on LL traces
+    (see :func:`decode_step_budget`). Decode always follows prefill, so the
+    tail is the decode phase. A no-op when fewer steps than that survive the
+    filter, so HT traces are unaffected.
     """
     lo, hi = int(batch * 0.9), int(batch * 1.1) + 2
     per_layer_step: dict[tuple, dict] = defaultdict(dict)
@@ -84,6 +120,16 @@ def load_step_layer_frame(sidecar_dir: Path, batch: int) -> pd.DataFrame:
         if not row.get("per_expert"):
             continue
         per_layer_step[(row["seq"], row["layer"])][row["ep_rank"]] = row
+
+    if decode_steps:
+        steps = sorted({seq for seq, _layer in per_layer_step})
+        if len(steps) > decode_steps:
+            keep = set(steps[-decode_steps:])
+            per_layer_step = {
+                key: value
+                for key, value in per_layer_step.items()
+                if key[0] in keep
+            }
 
     records = []
     for (seq, layer), by_rank in sorted(per_layer_step.items()):
@@ -189,7 +235,7 @@ class ProfilingSidecarSource:
     def _frame(self, key: tuple, side: Path | None) -> pd.DataFrame:
         if key not in self._cache:
             self._cache[key] = (
-                load_step_layer_frame(side, self.batch)
+                load_step_layer_frame(side, self.batch, decode_step_budget(side))
                 if side is not None
                 else pd.DataFrame()
             )

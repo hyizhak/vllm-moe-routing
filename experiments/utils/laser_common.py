@@ -112,7 +112,10 @@ MODEL_ROUTING_CONFIGS = {
             "noise_multiplier": 0.0,
             "chunk_size": 32,
         },
-        "candidate_m_values": [22, 26, 30],
+        # RF saturates at m~16 (pooled over 5 datasets: m10 -15.6%, m16 -20.5%,
+        # m22 -20.8%, m30 -20.8%); the old [22, 26, 30] grid sampled three
+        # points on the plateau. This brackets the knee instead.
+        "candidate_m_values": [10, 16, 22],
         "num_layers": 28,
         "warmup_steps": 5,
         "I_max": 12,
@@ -146,7 +149,10 @@ MODEL_ROUTING_CONFIGS = {
             "noise_multiplier": 0.0,
             "chunk_size": 32,
         },
-        "candidate_m_values": [22, 26, 30],
+        # RF saturates at m~22 (pooled: m10 -9.1%, m16 -21.4%, m22 -23.4%,
+        # m30 -23.6%). Steeper low-m curve than deepseek -- 10 of 128 experts
+        # rarely contains a local one -- so the knee sits higher.
+        "candidate_m_values": [10, 16, 22],
         "num_layers": 48,
         "warmup_steps": 5,
         "I_max": 12.2,

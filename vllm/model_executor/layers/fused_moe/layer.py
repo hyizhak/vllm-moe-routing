@@ -122,6 +122,27 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
 logger = init_logger(__name__)
 
 
+def _laser_pb_virtual_ranks() -> int:
+    """Virtual EP-rank count for the post-balance stage (0/1 = off).
+
+    Set VLLM_LASER_PB_VIRTUAL_RANKS=8 to make post-balancing reason about an
+    8-rank expert partition while the engine physically runs whatever ep_size
+    it has. Only the post-balance capacity rule and its expert->rank map are
+    affected; dispatch, locality costs and remote-fraction are untouched.
+
+    Exists because post_balance sheds load from ranks above
+    capacity_factor * mean_rank_load, and at EP=2 rank load is nearly balanced
+    (measured 1.03-1.15 vs a 1.1 factor) since each rank aggregates 32-64
+    experts. The rule therefore almost never fires and pb-only measures as a
+    no-op. Splitting the same recorded routing across more ranks reproduces the
+    load skew of a larger deployment on a 2-GPU box.
+    """
+    try:
+        return int(os.environ.get("VLLM_LASER_PB_VIRTUAL_RANKS", "0"))
+    except ValueError:
+        return 0
+
+
 class FusedMoeWeightScaleSupported(Enum):
     TENSOR = "tensor"
     CHANNEL = "channel"
@@ -2643,6 +2664,23 @@ class LaserRoutingMixin:
                 dtype=torch.long,
             )
         )
+        # VLLM_LASER_PB_VIRTUAL_RANKS: pretend the experts are spread over N
+        # ranks for the POST-BALANCE stage only. Physical dispatch, locality
+        # costs and RF are untouched -- this re-partitions the expert->rank map
+        # the capacity rule reads, so an EP=8 rank-load distribution can be
+        # driven on a 2-GPU box. At EP=2 measured rank imbalance is 1.03-1.15,
+        # mostly under the 1.1 capacity factor, so post-balance almost never
+        # fires; more ranks means fewer experts per rank, less averaging, and a
+        # genuinely loaded rank for the water-fill to shed from.
+        virtual = _laser_pb_virtual_ranks()
+        if virtual > 1:
+            n = int(self.global_num_experts)
+            per_rank = max(n // virtual, 1)
+            ep_owner_ranks = torch.clamp(
+                torch.div(ep_owner_ranks.new_tensor(range(n)), per_rank,
+                          rounding_mode="floor"),
+                max=virtual - 1,
+            ).to(dtype=torch.long)
         if hasattr(self, "laser_expert_ep_ranks"):
             self.laser_expert_ep_ranks.copy_(ep_owner_ranks)
         else:
@@ -3009,7 +3047,19 @@ class LaserRoutingMixin:
             and ep_size > 1
         )
         self._laser_post_balance_factor = post_balance_factor
-        self._laser_post_balance_num_ranks = ep_size
+        # Virtual-rank override (see _laser_pb_virtual_ranks): the capacity
+        # rule divides by this rank count, so it must match the expert->rank
+        # map built in _refresh_laser_locality_state.
+        _pb_virtual = _laser_pb_virtual_ranks()
+        self._laser_post_balance_num_ranks = (
+            _pb_virtual if _pb_virtual > 1 else ep_size
+        )
+        if _pb_virtual > 1 and self._laser_post_balance:
+            logger.warning_once(
+                "[%s] post-balance is simulating %d virtual EP ranks "
+                "(physical ep_size=%d); dispatch and RF are unaffected.",
+                self.__class__.__name__, _pb_virtual, ep_size,
+            )
         # post_balance_only forces comm_cost_only, so this warns only when a
         # bare post_balance is set on a non-comm-only (chunked) config.
         if bool(getattr(cfg, "post_balance", False)) and not comm_cost_only:

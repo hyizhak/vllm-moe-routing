@@ -50,9 +50,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from utils.laser_common import (  # noqa: E402
+    DATASET_CHOICES,
+    DATASET_SPECS,
     MODEL_ROUTING_CONFIGS,
     build_server_laser_config,
 )
+from utils.dataset_utils import format_mcq_prompt  # noqa: E402
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 WORKER = SCRIPT_DIR / "controlled_ab_worker.py"
@@ -116,8 +119,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--model", default="deepseek",
                         help="Key into MODEL_ROUTING_CONFIGS.")
-    parser.add_argument("--dataset", choices=("gsm8k", "humaneval"),
-                        default="gsm8k")
+    parser.add_argument("--dataset", choices=tuple(DATASET_CHOICES),
+                        default="gsm8k",
+                        help="Prompt source. gsm8k/humaneval are the original "
+                        "profiling datasets; arc_easy/arc_challenge/mmlu are "
+                        "multiple-choice and use the shared MCQ formatter.")
     parser.add_argument("--dp-size", type=int, default=2)
     parser.add_argument("--prompts-per-rank", type=int, default=32)
     parser.add_argument("--warmup-per-rank", type=int, default=4)
@@ -125,8 +131,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-num-seqs", type=int, default=32)
     parser.add_argument("--laser-max-candidates", type=int, default=None)
     parser.add_argument("--laser-m-choices", type=int, default=None,
-                        help="Default: first entry of the model's "
-                        "candidate_m_values (e.g. deepseek -> 22).")
+                        help="Default: LAST entry of the model's "
+                        "candidate_m_values -- the widest/saturated pool "
+                        "(deepseek, qwen -> 22; mixtral -> 5).")
     parser.add_argument("--t-fix", type=float, default=None)
     parser.add_argument("--all2all-backend",
                         default="deepep_high_throughput",
@@ -137,6 +144,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--master-port-base", type=int, default=13245)
     parser.add_argument("--no-nsys", action="store_true",
                         help="Run measurement stages without nsys (debug).")
+    parser.add_argument("--post-balance-capacity-factor", type=float, default=None,
+                        help="Capacity multiple of mean rank load above which "
+                        "a rank sheds (default 1.1 in LaserConfig; must be "
+                        ">= 1.0). Lower = more aggressive rebalancing, at the "
+                        "cost of displacing more tokens off their top-scoring "
+                        "expert. Only meaningful with --laser-variant pb-only.")
+    parser.add_argument("--laser-variant", default="comm-only",
+                        choices=("comm-only", "pb-only"),
+                        help="LASER arm for the replay_laser stages: the "
+                        "comm/locality-aware assignment (default), or "
+                        "post_balance_only ('plain top-k, then rebalance'). "
+                        "pb-only carries no comm term, so the server rejects "
+                        "enable_locality for it; build_server_laser_config "
+                        "omits it.")
     parser.add_argument("--analyze-trim-head", type=int, default=0,
                         help="--paired-trim-head passed to the analyzer "
                         "(racy chunked-prefill flight at large batch).")
@@ -158,14 +179,18 @@ def laser_config_json(args: argparse.Namespace) -> str:
     cfg = model_config(args)
     common = cfg["laser_common_params"]
     stage_params = cfg["laser_stage_params"]["early"]
+    pb_only = getattr(args, "laser_variant", "comm-only") == "pb-only"
     laser = build_server_laser_config(
         max_candidates=args.laser_max_candidates or common["max_candidates"],
-        m_choices=args.laser_m_choices or cfg["candidate_m_values"][0],
+        m_choices=args.laser_m_choices or cfg["candidate_m_values"][-1],
         epsilon_high=stage_params.get("epsilon_high", 1.0),
         t_fix=args.t_fix if args.t_fix is not None
         else stage_params.get("t_fix", 0.3),
         mode="comm-only",
         chunk_size=common.get("chunk_size"),
+        post_balance_only=pb_only,
+        post_balance_capacity_factor=getattr(
+            args, "post_balance_capacity_factor", None),
     )
     return json.dumps(laser)
 
@@ -179,9 +204,18 @@ def build_prompts(args: argparse.Namespace) -> None:
     if args.dataset == "gsm8k":
         dataset = load_dataset("openai/gsm8k", "main", split="train")
         texts = [f"Question: {row['question']}\nAnswer:" for row in dataset]
-    else:
+    elif args.dataset == "humaneval":
         dataset = load_dataset("openai/openai_humaneval", split="test")
         texts = [row["prompt"] for row in dataset]
+    else:
+        # arc_easy / arc_challenge / mmlu: multiple-choice, loaded from the
+        # shared DATASET_SPECS so the profiling prompts match the rest of the
+        # pipeline. The answer text is irrelevant here -- the replay forces
+        # recorded tokens, so only the routing the prompt induces matters.
+        spec = DATASET_SPECS[args.dataset]
+        dataset = load_dataset(spec["name"], spec["config"], split=spec["split"])
+        question_key = "question"
+        texts = [format_mcq_prompt(row[question_key]) for row in dataset]
     if needed > len(texts):
         # HumanEval has only 164 prompts; cycle deterministically for large
         # batches (prefix caching is off, so repeats still do full work).

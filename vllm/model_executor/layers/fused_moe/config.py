@@ -1082,7 +1082,15 @@ class LaserConfig:
         post_balance_capacity_factor (float): Capacity multiple of the mean
             per-rank load above which a rank is "too heavy" and sheds excess.
             Must be >= 1.0 (a value below the mean cannot be satisfied by the
-            water-fill). Default 1.1.
+            water-fill). Default 1.0, i.e. shed until every rank is at the
+            mean. Measured against the previous 1.1 default on
+            deepseek-humaneval (8 EP ranks, m22): rank imbalance 1.1016 ->
+            1.0000 and rank MV 0.1016 -> ~0, for the same routing cost
+            (+1.222 vs +1.224 ms/step -- the stage's cost is dominated by
+            rebuilding candidate pools, which happens regardless of how many
+            slots actually move) and no measurable accuracy change (MMLU
+            -0.0006 vs -0.0005 vs vanilla). Raise it toward 1.1 to displace
+            fewer tokens off their top-scoring expert.
         post_balance_only (bool): "Plain top-k assignment, then balance" as
             a single flag. Routes each batch in one comm-only launch with a
             plain top-k first-stage assignment (no comm/locality term, no
@@ -1120,7 +1128,7 @@ class LaserConfig:
     load_ema_weight: float = 0.0
     cost_quantum: float = 0.0625
     post_balance: bool = False
-    post_balance_capacity_factor: float = 1.1
+    post_balance_capacity_factor: float = 1.0
     post_balance_only: bool = False
 
 

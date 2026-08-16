@@ -1986,7 +1986,7 @@ def laser_routing(
     token_tier_inter: float = 1.0,
     t_fix_use_topk_ref: bool = False,
     post_balance: bool = False,
-    post_balance_capacity_factor: float = 1.1,
+    post_balance_capacity_factor: float = 1.0,
     post_balance_num_ranks: int = 0,
     post_balance_expert_ranks: torch.Tensor | None = None,
     post_balance_capacity: torch.Tensor | None = None,

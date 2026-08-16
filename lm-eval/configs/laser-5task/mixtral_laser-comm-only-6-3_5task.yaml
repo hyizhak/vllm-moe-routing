@@ -1,0 +1,57 @@
+# 5-task LASER eval: mixtral m=3 variant=comm-only
+# Generated -- t_fix 0.3 / epsilon_high 1 (MODEL_ROUTING_CONFIGS pairing).
+evaluation:
+  model: vllm
+  tasks:
+    - gsm8k
+    - arc_easy
+    - arc_challenge
+    - mmlu
+    - humaneval_instruct
+  batch_size: auto
+  limit: null
+  num_fewshot: 0
+  system_prompt: |
+    You are a highly knowledgeable assistant. When answering multiple-choice questions,
+    only output the final answer as a single capital letter (A, B, C, or D).
+    For math word problems, output only the final numeric answer.
+  task_system_prompts:
+    gsm8k: |
+      You are a helpful assistant. Solve the following problem step-by-step and you must provide the final answer in the end.
+      Reminder: only include the final numeric answer on the last line
+    arc_easy: |
+      You are a highly knowledgeable assistant. Please choose the best answer to the following question.
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+    arc_challenge: |
+      You are a highly knowledgeable assistant. Please choose the best answer to the following question.
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+    mmlu: |
+      You are a highly knowledgeable assistant. Please choose the best answer to the following question.
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+  output_path: /home/yizhan/vllm-moe-routing/lm-eval/full-results/mixtral-comm-only-m3
+
+vllm_args:
+  pretrained: neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8
+  tensor_parallel_size: 1
+  data_parallel_size: 2
+  enable_expert_parallel: true
+  dtype: auto
+  gpu_memory_utilization: 0.9
+  trust_remote_code: true
+  max_model_len: 4096
+  additional_config:
+    laser_configs:
+      early:
+        epsilon_high: 1
+        t_fix: 0.3
+      middle:
+        epsilon_high: 1
+        t_fix: 0.3
+      final:
+        epsilon_high: 1
+        t_fix: 0.3
+      max_candidates: 6
+      m_choices: 3
+      enable_locality: true
+      locality_bias: 5.0
+      comm_cost_only: true
