@@ -193,8 +193,8 @@ MODEL_NUM_LAYERS = {
 # Default throughput/analyze layouts used by the plotting scripts.
 THROUGHPUT_MODEL_LASER_CM = {
     "mixtral": {"c": 6, "m_list": [3, 4, 5]},
-    "deepseek": {"c": 32, "m_list": [22, 26, 30]},
-    "qwen": {"c": 32, "m_list": [22, 26, 30]},
+    "deepseek": {"c": 32, "m_list": [10, 16, 22]},
+    "qwen": {"c": 32, "m_list": [10, 16, 22]},
     "llama4": {"c": 8, "m_list": [2, 3, 4]},
 }
 
@@ -207,15 +207,15 @@ ANALYZE_MODEL_VARIANTS = {
     ],
     "deepseek": [
         "",
+        "laser-32-10",
+        "laser-32-16",
         "laser-32-22",
-        "laser-32-26",
-        "laser-32-30",
     ],
     "qwen": [
         "",
+        "laser-32-10",
+        "laser-32-16",
         "laser-32-22",
-        "laser-32-26",
-        "laser-32-30",
     ],
     "llama4": [
         "",
@@ -355,6 +355,7 @@ def build_server_laser_config(
     post_balance_only: bool = False,
     post_balance_capacity_factor: float | None = None,
     comm_cost_tiers: dict[str, float] | None = None,
+    select_mode: str = "top",
 ) -> dict[str, Any]:
     laser_config: dict[str, Any] = {
         stage: {"epsilon_high": epsilon_high, "t_fix": t_fix}
@@ -364,6 +365,13 @@ def build_server_laser_config(
         "max_candidates": max_candidates,
         "m_choices": m_choices,
     })
+    # LaserConfig.mode (LaserMode): how the m_choices experts are picked out
+    # of the candidate pool -- "top" by score, or "random" (uniform subsample,
+    # driven by per-token select noise). Distinct from this function's `mode`
+    # argument, which selects the LASER assignment strategy. Emitted before
+    # the post_balance_only early return so it is never silently dropped.
+    if select_mode != "top":
+        laser_config["mode"] = select_mode
     if chunk_size is not None:
         laser_config["chunk_size"] = chunk_size
 

@@ -43,9 +43,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DRIVER = SCRIPT_DIR / "run_controlled_ab.py"
 
 MODEL_MS = {
-    "deepseek": [22, 26, 30],
+    "deepseek": [10, 16, 22],
     "mixtral": [3, 4, 5],
-    "qwen": [22, 26, 30],
+    "qwen": [10, 16, 22],
 }
 DATASET_BATCHES = {
     "gsm8k": [32, 256],

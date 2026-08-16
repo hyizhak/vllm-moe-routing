@@ -27,7 +27,7 @@ from utils.laser_common import (
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 RUN_SWEEP_SCRIPT = SCRIPT_DIR / "run_sweep.py"
-SUMMARY_SCRIPT = SCRIPT_DIR / "summarize_laser_wins.py"
+SUMMARY_SCRIPT = SCRIPT_DIR / "summarize_serving_metrics.py"
 TIME_BREAKDOWN_ANALYZER = SCRIPT_DIR / "analyze_time_breakdown.py"
 DEFAULT_CONFIG_TEMPLATE = SCRIPT_DIR / "combos.yaml"
 
@@ -985,51 +985,19 @@ def run_sweep(config_path: Path, result_dir: Path) -> None:
     subprocess.run(cmd, cwd=SCRIPT_DIR, check=True)
 
 
-def run_win_summary(
-    args: argparse.Namespace,
-    *,
-    model_tag: str,
-    max_candidates: int,
-    m_values: list[int],
-) -> None:
-    if not args.include_vanilla and not args.include_topk:
-        print(
-            "Skipping LASER win summary because neither --include-vanilla "
-            "nor --include-topk is enabled."
-        )
-        return
+def run_metrics_summary(args: argparse.Namespace) -> None:
+    """Report every key metric for every arm at every arrival rate.
 
-    baseline_kind = "topk" if args.include_topk else "vanilla"
+    The summarizer discovers arms from the result root, so it needs no
+    baseline arm and no m-value list: whatever has been measured into the
+    root is reported, including m-values added by an earlier sweep.
+    """
     cmd = [
         sys.executable,
         SUMMARY_SCRIPT.name,
-        "--model",
-        args.model,
-        "--model-tag",
-        model_tag,
-        "--result-root",
         str(args.result_root),
-        "--parallelism-label",
-        parallelism_label(args),
-        "--baseline-kind",
-        baseline_kind,
-        "--mode",
-        summary_mode(args.mode),
-        "--max-candidates",
-        str(max_candidates),
-        "--m-values",
-        ",".join(str(value) for value in m_values),
-        "--dataset",
-        args.dataset,
-        "--output-dir",
-        str(args.result_root / "summaries"),
-        "--output-prefix",
-        (
-            f"{model_tag}_{parallelism_label(args)}_"
-            f"{summary_mode(args.mode)}_{args.dataset}_median"
-        ),
     ]
-    print(f"Summarizing LASER wins: {shlex.join(cmd)}")
+    print(f"Summarizing serving metrics: {shlex.join(cmd)}")
     subprocess.run(cmd, cwd=SCRIPT_DIR, check=True)
 
 
@@ -1112,6 +1080,17 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--epsilon-high", type=float, default=1.0)
     parser.add_argument("--t-fix", type=float, default=0.3)
+    parser.add_argument(
+        "--select-mode",
+        choices=("top", "random"),
+        default="top",
+        help=(
+            "LaserConfig.mode: how the m_choices experts are picked from the "
+            "candidate pool. top = highest scoring; random = uniform "
+            "subsample. Orthogonal to --mode (the assignment strategy). "
+            "random disables the single-launch comm-only CUDA fast path."
+        ),
+    )
     parser.add_argument("--locality-bias", type=float, default=5.0)
     parser.add_argument(
         "--comm-hierarchical",
@@ -1495,8 +1474,10 @@ def parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            "After measured runs, write relative LASER-vs-vanilla "
-            "serving summaries under RESULT_ROOT/summaries. Enabled by default."
+            "After measured runs, write the per-(arm, arrival-rate) serving "
+            "metrics report under RESULT_ROOT/summaries. Enabled by default. "
+            "(Flag name kept for backwards compatibility with callers that "
+            "pass --no-summarize-wins.)"
         ),
     )
     parser.add_argument(
@@ -1855,6 +1836,7 @@ def main() -> None:
                     else None
                 ),
                 comm_cost_tiers=comm_cost_tiers,
+                select_mode=args.select_mode,
             )
             run_setting(
                 setting_label=f"m={m_choices}",
@@ -1865,12 +1847,7 @@ def main() -> None:
             )
 
         if args.summarize_wins and not args.dry_run:
-            run_win_summary(
-                args,
-                model_tag=model_tag,
-                max_candidates=max_candidates,
-                m_values=m_values,
-            )
+            run_metrics_summary(args)
 
 
 if __name__ == "__main__":

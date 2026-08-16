@@ -6,6 +6,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
+
+# Single source of truth for legend wording, shared with the MV/RF per-layer
+# figures so both carry the same variant names.
+from plot_balance_score import MODE_LABELS as MV_MODE_LABELS
 from utils.laser_common import (
     GOODPUT_SLO_KEYS,
     LASER_MODE_CONFIG,
@@ -220,6 +224,18 @@ def parallelism_candidates(p: str):
     return candidates
 
 
+# LASER_MODE_CONFIG keys this mode "post-balance-only"; MODE_LABELS uses
+# "pb-only" for the same variant.
+MV_MODE_ALIASES = {"post-balance-only": "pb-only"}
+
+
+def legend_label_prefix(mode: str, mode_config: dict) -> str:
+    """MV/RF legend wording, falling back to the mode's own label_prefix."""
+    return MV_MODE_LABELS.get(
+        MV_MODE_ALIASES.get(mode, mode), mode_config["label_prefix"]
+    )
+
+
 def build_paths(
     model: str,
     p: str,
@@ -275,7 +291,7 @@ def build_paths(
     ]
 
     laser_legends = [
-        f"{mode_config['label_prefix']} (d={m})" for m in m_list
+        f"{legend_label_prefix(mode, mode_config)} (d={m})" for m in m_list
     ]
 
     return baseline_sources, laser_sources, laser_legends
