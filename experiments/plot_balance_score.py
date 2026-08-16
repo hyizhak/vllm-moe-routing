@@ -195,13 +195,13 @@ def _score_baseline_label(mode: str) -> str:
 
 def _iagg_ylim(model: str, mode: str, i_max: float):
     # I_agg is max/mean, so 1.0 is a hard floor (perfect balance) and anything
-    # below it is unreachable -- a 0-2 axis wastes half its height. Measured
-    # rank-level values span 1.002 (deepseek-humaneval, converged) to 1.884
-    # (mixtral-humaneval, starved), so 1-2 uses 88% of the axis versus 44% for
-    # 0-2 while staying fixed across models, which is what makes "how close to
-    # 1.0 did it get" comparable between cells. It also lines up with the MV
-    # figure's 0-1 window, since MV = I_agg - 1.
-    return IAGG_YLIMS.get((model, mode), (1.0, 2.0))
+    # below it is unreachable -- a 0-2 axis wastes half its height. On the
+    # pooled basis the plotted rank-level values span 1.009 (deepseek, pb-only
+    # p50) to 2.223 (mixtral-humaneval, top-k p95), so the top is 2.3: 2.0
+    # clipped that one baseline off the figure. Kept fixed across models,
+    # which is what makes "how close to 1.0 did it get" comparable between
+    # cells.
+    return IAGG_YLIMS.get((model, mode), (1.0, 2.3))
 
 
 def load_single_log(
