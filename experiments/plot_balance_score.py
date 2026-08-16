@@ -194,14 +194,12 @@ def _score_baseline_label(mode: str) -> str:
 
 
 def _iagg_ylim(model: str, mode: str, i_max: float):
-    # I_agg is max/mean, so 1.0 is a hard floor (perfect balance) and anything
-    # below it is unreachable -- a 0-2 axis wastes half its height. On the
-    # pooled basis the plotted rank-level values span 1.009 (deepseek, pb-only
-    # p50) to 2.223 (mixtral-humaneval, top-k p95), so the top is 2.3: 2.0
-    # clipped that one baseline off the figure. Kept fixed across models,
-    # which is what makes "how close to 1.0 did it get" comparable between
-    # cells.
-    return IAGG_YLIMS.get((model, mode), (1.0, 2.3))
+    # 0-2.3, fixed across models so bar heights stay comparable between cells.
+    # The top is 2.3 because the largest plotted value on the pooled basis is
+    # 2.223 (mixtral-humaneval, top-k p95), which a 2.0 ceiling clipped off
+    # the figure. I_agg is max/mean, so the curves live in [1.0, 2.223] and
+    # the lower half of the axis stays empty by construction.
+    return IAGG_YLIMS.get((model, mode), (0.0, 2.3))
 
 
 def load_single_log(
