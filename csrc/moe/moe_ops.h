@@ -33,7 +33,8 @@ void laser_routing(torch::Tensor& topk_weights, torch::Tensor& topk_indices,
                    const std::optional<torch::Tensor>&
                        post_balance_pool_ids_workspace,
                    const std::optional<torch::Tensor>&
-                       post_balance_pool_prob_workspace);
+                       post_balance_pool_prob_workspace,
+                   int64_t freeze_top_slots, bool locality_stratified_pool);
 
 void moe_sum(torch::Tensor& input, torch::Tensor& output);
 

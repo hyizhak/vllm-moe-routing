@@ -1103,6 +1103,35 @@ class LaserConfig:
             load_ema_weight > 0, and load_ema_only (all describe an
             assignment this mode deliberately does not use). A no-op unless
             ep_size > 1.
+        freeze_top_slots (int): Pin the leading j top-k slots to native
+            routing; only slots j..top_k-1 may be redirected. One t_fix
+            charges a swap of the strongest expert the same as a swap of the
+            weakest even though their accuracy costs differ by an order of
+            magnitude, so a single threshold has to stay tight for everyone.
+            Freezing bounds the loss explicitly ("the top j experts are never
+            touched") and lets t_fix be loosened for the remaining slots,
+            which is where the locality headroom is.
+        locality_stratified_pool (bool): Bias the C-to-M subsample toward
+            experts on the token's own node (its own rank when no node map is
+            configured), keeping the baseline top-k anchored. Every candidate
+            in C already cleared t_fix, so which of them survive the M-cut is
+            free accuracy-wise; the default uniform noise discards locality
+            information for nothing. Inert while the qualified pool is
+            narrower than m_choices, so it pairs with a loosened t_fix.
+        comm_virtual_ranks (int): Compute locality costs against a virtual
+            EP-rank partition of this size instead of the physical one
+            (0/1 = off). The locality analogue of VLLM_LASER_PB_VIRTUAL_RANKS.
+            At ep_size 2 a token already finds half the experts local, so
+            comm-aware routing barely deviates from top-k and an accuracy
+            measurement there says nothing about a 32-rank deployment, where a
+            node owns a small slice of the experts and routing must swap much
+            harder. Only the locality cost and the token owner map change;
+            physical dispatch, remote-fraction accounting and post-balancing
+            are untouched, so this reproduces which experts get CHOSEN without
+            pretending to measure a real all-to-all.
+        comm_virtual_gpus_per_node (int): GPUs per node inside the virtual
+            partition, so comm_virtual_ranks / this = node count. Must divide
+            comm_virtual_ranks. Only meaningful with comm_cost_tiers.
     """
     epsilon_high: float = 0.7
     t_fix: float = 0.3
@@ -1130,8 +1159,37 @@ class LaserConfig:
     post_balance: bool = False
     post_balance_capacity_factor: float = 1.0
     post_balance_only: bool = False
+    freeze_top_slots: int = 0
+    locality_stratified_pool: bool = False
+    comm_virtual_ranks: int = 0
+    comm_virtual_gpus_per_node: int = 1
 
     def __post_init__(self):
+        if self.freeze_top_slots < 0:
+            raise ValueError(
+                f"freeze_top_slots must be >= 0, got {self.freeze_top_slots}"
+            )
+        if self.comm_virtual_ranks < 0:
+            raise ValueError(
+                "comm_virtual_ranks must be >= 0, got "
+                f"{self.comm_virtual_ranks}"
+            )
+        if self.comm_virtual_gpus_per_node < 1:
+            raise ValueError(
+                "comm_virtual_gpus_per_node must be >= 1, got "
+                f"{self.comm_virtual_gpus_per_node}"
+            )
+        if self.comm_virtual_ranks > 1 and (
+            self.comm_virtual_ranks % self.comm_virtual_gpus_per_node
+        ):
+            raise ValueError(
+                f"comm_virtual_ranks ({self.comm_virtual_ranks}) must be a "
+                "multiple of comm_virtual_gpus_per_node "
+                f"({self.comm_virtual_gpus_per_node})"
+            )
+        self.__post_init_mode__()
+
+    def __post_init_mode__(self):
         # additional_config arrives as JSON, so laser_configs carries mode as
         # a plain string ("random"). LaserMode is a value Enum, so an
         # un-coerced string never equals LaserMode.RANDOM and the mode would

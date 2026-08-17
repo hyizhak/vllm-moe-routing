@@ -943,3 +943,167 @@ def test_laser_post_balance_wide_pool_uses_compact_prefix():
     assert topk_ids.min().item() >= 0
     assert topk_ids.max().item() < num_experts
     assert torch.isfinite(topk_weights).all()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not torch.cuda.is_available(),
+    reason="This test requires a CUDA platform with an available GPU.",
+)
+@pytest.mark.parametrize("freeze_top_slots", [0, 1, 3])
+@pytest.mark.parametrize("locality_stratified_pool", [False, True])
+@pytest.mark.parametrize("num_experts", [64, 128])
+def test_laser_pool_rules_keep_slots_and_pool_contract(
+    freeze_top_slots: int,
+    locality_stratified_pool: bool,
+    num_experts: int,
+):
+    """freeze_top_slots pins the leading slots; neither rule may duplicate.
+
+    The frozen slots must equal native top-k exactly, every token must still
+    receive top_k distinct experts, and the weights must match the gating
+    probabilities of the experts actually chosen.
+    """
+    current_platform.seed_everything(0)
+    device = "cuda"
+    num_tokens, top_k = 512, 6
+    num_ranks, gpus_per_node = 32, 4
+    max_candidates, m_choices = 32, 22
+
+    gating_output = torch.randn(
+        (num_tokens, num_experts), device=device, dtype=torch.float32
+    )
+    probs = F.softmax(gating_output, dim=-1)
+    native = torch.topk(probs, top_k, dim=-1).indices.to(torch.int32)
+
+    expert_ranks = (
+        torch.arange(num_experts, device=device) * num_ranks // num_experts
+    ).to(torch.int32)
+    rank_nodes = (
+        torch.arange(num_ranks, device=device) // gpus_per_node
+    ).to(torch.int32)
+    owners = (
+        torch.arange(num_tokens, device=device, dtype=torch.int32) % num_ranks
+    )
+
+    topk_weights = torch.empty(
+        (num_tokens, top_k), device=device, dtype=torch.float32
+    )
+    topk_ids = torch.empty((num_tokens, top_k), device=device, dtype=torch.int32)
+    counts = torch.zeros((num_experts,), device=device, dtype=torch.float32)
+    unused = torch.zeros((num_experts,), device=device, dtype=torch.float32)
+
+    ops.laser_routing(
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        counts=counts,
+        gating_output=gating_output,
+        loads=unused,
+        locality_costs=unused,
+        select_noise=gating_output,
+        subsample_noise=torch.empty(
+            (num_tokens, 0), device=device, dtype=torch.float32
+        ),
+        top_k=top_k,
+        max_candidates=max_candidates,
+        m_choices=m_choices,
+        epsilon_high=1.0,
+        t_fix=0.05,
+        load_scale_factor=0.0,
+        locality_penalty_scale=8.0,
+        is_random_mode=False,
+        expert_locality_ranks=expert_ranks,
+        token_owner_ranks=owners,
+        use_token_locality=True,
+        scoring_func=0,
+        rank_node_ids=rank_nodes,
+        token_tier_local=0.0,
+        token_tier_intra=1.0,
+        token_tier_inter=2.0,
+        minimize_fanout=True,
+        fanout_source_rank=0,
+        fanout_num_ranks=num_ranks,
+        freeze_top_slots=freeze_top_slots,
+        locality_stratified_pool=locality_stratified_pool,
+    )
+
+    if freeze_top_slots:
+        torch.testing.assert_close(
+            topk_ids[:, :freeze_top_slots],
+            native[:, :freeze_top_slots],
+            atol=0,
+            rtol=0,
+        )
+    for row in topk_ids.tolist():
+        assert len(set(row)) == top_k
+
+    expected = torch.gather(probs, 1, topk_ids.to(torch.int64))
+    torch.testing.assert_close(topk_weights, expected, atol=5e-4, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not torch.cuda.is_available(),
+    reason="This test requires a CUDA platform with an available GPU.",
+)
+def test_laser_stratified_pool_increases_node_local_routing():
+    """Stratifying the C-to-M cut must not make locality worse."""
+    current_platform.seed_everything(0)
+    device = "cuda"
+    num_tokens, num_experts, top_k = 1024, 64, 6
+    num_ranks, gpus_per_node = 32, 4
+
+    gating_output = torch.randn(
+        (num_tokens, num_experts), device=device, dtype=torch.float32
+    )
+    expert_ranks = (
+        torch.arange(num_experts, device=device) * num_ranks // num_experts
+    ).to(torch.int32)
+    rank_nodes = (
+        torch.arange(num_ranks, device=device) // gpus_per_node
+    ).to(torch.int32)
+    owners = (
+        torch.arange(num_tokens, device=device, dtype=torch.int32) % num_ranks
+    )
+
+    def inter_node(stratified: bool) -> float:
+        weights = torch.empty(
+            (num_tokens, top_k), device=device, dtype=torch.float32
+        )
+        ids = torch.empty((num_tokens, top_k), device=device, dtype=torch.int32)
+        counts = torch.zeros((num_experts,), device=device, dtype=torch.float32)
+        unused = torch.zeros((num_experts,), device=device, dtype=torch.float32)
+        ops.laser_routing(
+            topk_weights=weights,
+            topk_ids=ids,
+            counts=counts,
+            gating_output=gating_output,
+            loads=unused,
+            locality_costs=unused,
+            select_noise=gating_output,
+            subsample_noise=torch.empty(
+                (num_tokens, 0), device=device, dtype=torch.float32
+            ),
+            top_k=top_k,
+            max_candidates=32,
+            m_choices=22,
+            epsilon_high=1.0,
+            t_fix=0.05,
+            load_scale_factor=0.0,
+            locality_penalty_scale=8.0,
+            is_random_mode=False,
+            expert_locality_ranks=expert_ranks,
+            token_owner_ranks=owners,
+            use_token_locality=True,
+            scoring_func=0,
+            rank_node_ids=rank_nodes,
+            token_tier_local=0.0,
+            token_tier_intra=1.0,
+            token_tier_inter=2.0,
+            minimize_fanout=True,
+            fanout_source_rank=0,
+            fanout_num_ranks=num_ranks,
+            locality_stratified_pool=stratified,
+        )
+        dest_node = rank_nodes[expert_ranks[ids.to(torch.int64)].to(torch.int64)]
+        return (dest_node != rank_nodes[owners.to(torch.int64)].unsqueeze(1)).float().mean().item()
+
+    assert inter_node(True) < inter_node(False)

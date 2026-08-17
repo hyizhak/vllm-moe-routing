@@ -54,6 +54,7 @@ __device__ __forceinline__ float toFloat(T value) {
 }
 
 constexpr float kNegInf = -1.0e20f;
+constexpr float kPosInf = 1.0e20f;
 constexpr int kMaxTopKSupported = 16;
 constexpr int kMaxCandidatesSupported = 16;
 constexpr int kMaxMChoicesSupported = 16;
@@ -113,6 +114,82 @@ __device__ __forceinline__ int laser_token_node(
     return (tiers.rank_node_ids != nullptr && token_owner_rank >= 0)
                ? tiers.rank_node_ids[token_owner_rank]
                : -1;
+}
+
+// Priority class for the locality-stratified C-to-M cut, added onto the
+// subsample noise. Every candidate reaching this point already cleared the
+// t_fix threshold, so preferring the token's own node spends no accuracy
+// budget; the default uniform cut just discards the locality information.
+// Noise is in [0, 1), so integer class offsets order the classes strictly and
+// the noise only breaks ties inside a class. The baseline top-k sits highest
+// so the cut can never evict the accuracy anchor.
+__device__ __forceinline__ float laser_stratify_bonus(
+    const int expert,
+    const int* __restrict__ baseline_idx,
+    const int top_k,
+    const int* __restrict__ expert_locality_ranks,
+    const int token_owner_rank,
+    const int token_node,
+    const LaserTokenTierParams& tiers,
+    const bool use_token_locality) {
+    for (int i = 0; i < top_k; ++i) {
+        if (baseline_idx[i] == expert) {
+            return 3.0f;
+        }
+    }
+    if (!use_token_locality) {
+        return 0.0f;
+    }
+    const int rank = expert_locality_ranks[expert];
+    if (rank == token_owner_rank) {
+        return 2.0f;
+    }
+    if (tiers.rank_node_ids != nullptr && token_node >= 0 &&
+        tiers.rank_node_ids[rank] == token_node) {
+        return 1.0f;
+    }
+    return 0.0f;
+}
+
+// Warp-path pool bonus, added onto the C-to-M subsample noise. The
+// wide warp path extracts candidates in probability-descending order, so
+// candidate position c_idx < top_k IS the baseline top-k membership test and
+// c_idx < freeze_top_slots is a frozen slot. Noise lies in [0, 1), so integer
+// class offsets order the classes strictly. Frozen candidates get an offset
+// above every other class: a frozen slot that the M-cut had evicted could not
+// be honoured later.
+__device__ __forceinline__ float laser_warp_pool_bonus(
+    const int c_idx,
+    const int expert,
+    const int top_k,
+    const int freeze_top_slots,
+    const bool stratified_pool,
+    const int* __restrict__ expert_locality_ranks,
+    const int token_owner_rank,
+    const int token_node,
+    const LaserTokenTierParams& tiers,
+    const bool use_token_locality) {
+    if (c_idx < freeze_top_slots) {
+        return 8.0f;
+    }
+    if (!stratified_pool) {
+        return 0.0f;
+    }
+    if (c_idx < top_k) {
+        return 3.0f;
+    }
+    if (!use_token_locality) {
+        return 0.0f;
+    }
+    const int rank = expert_locality_ranks[expert];
+    if (rank == token_owner_rank) {
+        return 2.0f;
+    }
+    if (tiers.rank_node_ids != nullptr && token_node >= 0 &&
+        tiers.rank_node_ids[rank] == token_node) {
+        return 1.0f;
+    }
+    return 0.0f;
 }
 
 // Two register-resident words cover the practical EP/DP locality domain while
@@ -388,7 +465,9 @@ __launch_bounds__(
         const bool subsample_noise_is_generated,
         const bool subsample_noise_is_device_counter,
         const uint64_t subsample_seed,
-        const int scoring_func)
+        const int scoring_func,
+        const int freeze_top_slots,
+        const bool stratified_pool)
 {
     static_assert(std::is_same_v<InputType, float> || std::is_same_v<InputType, __nv_bfloat16> ||
                       std::is_same_v<InputType, __half>,
@@ -520,6 +599,23 @@ __launch_bounds__(
             const int fast_start_col = first_elt_read_by_thread;
             static constexpr int FAST_COLS_PER_GROUP_LDG =
                 ELTS_PER_LDG * THREADS_PER_ROW;
+
+            // A thread's expert columns are fixed by its lane, so the owner
+            // ranks for them are loop-invariant. The scoring pass and the
+            // per-slot fan-out pass both used to re-gather them from global
+            // memory for every slot: top_k * VPT scattered loads per row.
+            int thread_expert_ranks[VPT];
+            if (use_token_locality || minimize_fanout) {
+#pragma unroll
+                for (int ldg = 0, col = fast_start_col; ldg < LDG_PER_THREAD;
+                     ++ldg, col += FAST_COLS_PER_GROUP_LDG) {
+#pragma unroll
+                    for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+                        thread_expert_ranks[ldg * ELTS_PER_LDG + ii] =
+                            expert_locality_ranks[col + ii];
+                    }
+                }
+            }
             // t_fix anchor: extraction is score-descending, so index
             // top_k-1 is s(k); index 0 is s(1). The first top_k
             // extractions bypass the threshold, so it is always set
@@ -592,98 +688,170 @@ __launch_bounds__(
                 }
             }
 
-            const bool use_all_candidates =
-                m_choices >= max_candidates || candidate_count <= m_choices;
-            if (!use_all_candidates) {
-                subset_local_mask = 0u;
-                // Round 22: track selected candidate ranks in a register
-                // bitmask instead of clearing cand_scores[best_pos] at a
-                // runtime index, so cand_scores stays register-resident.
-                uint32_t selected_mask = 0u;
-                float cand_scores[WARP_MAX_CANDIDATES];
-                const int candidate_scan_count =
-                    FAST_COMM_ONLY_EPS_ONE_ONLY ? candidate_count
-                                                : max_candidates;
-                if (subsample_noise_is_generated) {
-#pragma unroll
-                    for (int c_idx = 0; c_idx < WARP_MAX_CANDIDATES;
-                         ++c_idx) {
-                        if (c_idx < candidate_scan_count) {
-                            const int idx = candidate_idx[c_idx];
-                            cand_scores[c_idx] =
-                                idx >= 0
-                                    ? laser_generated_subsample_noise(
-                                          generated_row_seed,
-                                          safe_thread_row,
-                                          c_idx)
-                                    : kNegInf;
-                        } else {
-                            cand_scores[c_idx] = kNegInf;
-                        }
-                    }
-                } else {
-                    const int sub_row_stride =
-                        subsample_noise_is_compact ? max_candidates
-                                                   : ELTS_PER_ROW;
-                    const InputType* sub_row_ptr =
-                        subsample_noise + safe_thread_row * sub_row_stride;
-#pragma unroll
-                    for (int c_idx = 0; c_idx < WARP_MAX_CANDIDATES;
-                         ++c_idx) {
-                        if (c_idx < candidate_scan_count) {
-                            const int idx = candidate_idx[c_idx];
-                            const int sub_idx =
-                                subsample_noise_is_compact ? c_idx : idx;
-                            cand_scores[c_idx] =
-                                idx >= 0 ? toFloat(sub_row_ptr[sub_idx])
-                                         : kNegInf;
-                        } else {
-                            cand_scores[c_idx] = kNegInf;
-                        }
-                    }
-                }
-
-#pragma unroll 1
-                for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
-                    float best_val = kNegInf;
-                    int best_pos = -1;
-#pragma unroll
-                    for (int c_idx = 0; c_idx < WARP_MAX_CANDIDATES; ++c_idx) {
-                        const bool avail =
-                            ((selected_mask >> c_idx) & 1u) == 0u;
-                        float val = avail ? cand_scores[c_idx] : kNegInf;
-                        // c_idx ascends, so strict > keeps the first (lowest
-                        // index) maximum; an equality tie-break is dead code.
-                        if (val > best_val) {
-                            best_val = val;
-                            best_pos = c_idx;
-                        }
-                    }
-                    if (best_pos >= 0 && best_val > kNegInf * 0.5f) {
-                        selected_mask |= (1u << best_pos);
-                        const int idx = candidate_idx[best_pos];
-                        const int owner_thread =
-                            (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
-                        if (thread_group_idx == owner_thread) {
-                            const int ldg = idx / FAST_COLS_PER_GROUP_LDG;
-                            const int offset = idx % ELTS_PER_LDG;
-                            const int local_idx =
-                                ldg * ELTS_PER_LDG + offset;
-                            subset_local_mask |= (1u << local_idx);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-
             const int token_owner_rank =
                 (row_valid && use_token_locality)
                     ? token_owner_ranks[safe_thread_row]
                     : -1;
+            const int token_node =
+                use_token_locality
+                    ? laser_token_node(token_owner_rank, token_tiers)
+                    : -1;
+            const bool use_all_candidates =
+                m_choices >= max_candidates || candidate_count <= m_choices;
+            if (!use_all_candidates) {
+                subset_local_mask = 0u;
+                const int candidate_scan_count =
+                    FAST_COMM_ONLY_EPS_ONE_ONLY ? candidate_count
+                                                : max_candidates;
+                // Warp-parallel C-to-M selection, mirroring the shape the
+                // post-balance pool kernel already uses. The old form kept a
+                // WARP_MAX_CANDIDATES-wide score array in every lane and had
+                // each lane redundantly scan all of it once per round, so the
+                // work was O(rounds * C) per lane. Here lane L owns candidates
+                // L, L + THREADS_PER_ROW, ... so a round costs
+                // O(C / THREADS_PER_ROW) compares plus one butterfly, and the
+                // C-wide array is gone.
+                static constexpr int CANDS_PER_LANE =
+                    (WARP_MAX_CANDIDATES + THREADS_PER_ROW - 1) /
+                    THREADS_PER_ROW;
+                float my_score[CANDS_PER_LANE];
+                int my_pos[CANDS_PER_LANE];
+                const int sub_row_stride =
+                    subsample_noise_is_compact ? max_candidates : ELTS_PER_ROW;
+                const InputType* sub_row_ptr =
+                    subsample_noise + safe_thread_row * sub_row_stride;
+#pragma unroll
+                for (int j = 0; j < CANDS_PER_LANE; ++j) {
+                    const int c_idx = thread_group_idx + j * THREADS_PER_ROW;
+                    my_pos[j] = c_idx;
+                    float value = kNegInf;
+                    if (c_idx < candidate_scan_count) {
+                        const int idx = candidate_idx[c_idx];
+                        if (idx >= 0) {
+                            value = subsample_noise_is_generated
+                                        ? laser_generated_subsample_noise(
+                                              generated_row_seed,
+                                              safe_thread_row, c_idx)
+                                        : toFloat(sub_row_ptr[
+                                              subsample_noise_is_compact
+                                                  ? c_idx
+                                                  : idx]);
+                            value += laser_warp_pool_bonus(
+                                c_idx, idx, top_k, freeze_top_slots,
+                                stratified_pool, expert_locality_ranks,
+                                token_owner_rank, token_node, token_tiers,
+                                use_token_locality);
+                        }
+                    }
+                    my_score[j] = value;
+                }
+
+                // Keeping M of C by repeated argmax costs M rounds. When M is
+                // more than half of C -- which a loosened t_fix makes the norm,
+                // e.g. 22 of 32 -- dropping the weakest C - M is the same
+                // subset in a third of the rounds. The fast pool is a
+                // contiguous valid prefix (extraction is score-descending and
+                // the threshold monotonic), so a survivor scan is exact there.
+                const int evict_count = candidate_scan_count - m_choices;
+                const bool evict_is_cheaper =
+                    FAST_COMM_ONLY_EPS_ONE_ONLY && evict_count > 0 &&
+                    evict_count < m_choices;
+                const int rounds = evict_is_cheaper ? evict_count : m_choices;
+                uint32_t taken_mask = 0u;
+#pragma unroll 1
+                for (int r = 0; r < rounds; ++r) {
+                    float best = evict_is_cheaper ? kPosInf : kNegInf;
+                    int best_pos = -1;
+#pragma unroll
+                    for (int j = 0; j < CANDS_PER_LANE; ++j) {
+                        const int c_idx = my_pos[j];
+                        if (c_idx >= candidate_scan_count ||
+                            ((taken_mask >> c_idx) & 1u) != 0u) {
+                            continue;
+                        }
+                        const float value = my_score[j];
+                        if (evict_is_cheaper) {
+                            // Selecting top-M keeps the lowest index on a tie,
+                            // so eviction drops the highest index on a tie.
+                            if (best_pos < 0 || value < best ||
+                                (value == best && c_idx > best_pos)) {
+                                best = value;
+                                best_pos = c_idx;
+                            }
+                        } else if (value > kNegInf * 0.5f &&
+                                   (best_pos < 0 || value > best ||
+                                    (value == best && c_idx < best_pos))) {
+                            best = value;
+                            best_pos = c_idx;
+                        }
+                    }
+#pragma unroll
+                    for (int off = THREADS_PER_ROW / 2; off > 0; off >>= 1) {
+                        const float other = VLLM_SHFL_XOR_SYNC_WIDTH(
+                            best, off, THREADS_PER_ROW);
+                        const int other_pos = VLLM_SHFL_XOR_SYNC_WIDTH(
+                            best_pos, off, THREADS_PER_ROW);
+                        if (other_pos < 0) {
+                            continue;
+                        }
+                        const bool other_wins =
+                            best_pos < 0 ||
+                            (evict_is_cheaper
+                                 ? (other < best ||
+                                    (other == best && other_pos > best_pos))
+                                 : (other > best ||
+                                    (other == best && other_pos < best_pos)));
+                        if (other_wins) {
+                            best = other;
+                            best_pos = other_pos;
+                        }
+                    }
+                    if (best_pos < 0) {
+                        break;
+                    }
+                    taken_mask |= (1u << best_pos);
+                    if (!evict_is_cheaper) {
+                        const int idx = candidate_idx[best_pos];
+                        const int owner_thread =
+                            (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
+                        if (thread_group_idx == owner_thread) {
+                            subset_local_mask |=
+                                (1u << ((idx / FAST_COLS_PER_GROUP_LDG) *
+                                            ELTS_PER_LDG +
+                                        (idx % ELTS_PER_LDG)));
+                        }
+                    }
+                }
+                if (evict_is_cheaper) {
+                    // Survivors are everything the eviction rounds left.
+#pragma unroll
+                    for (int c_idx = 0; c_idx < WARP_MAX_CANDIDATES; ++c_idx) {
+                        if (c_idx >= candidate_scan_count) {
+                            break;
+                        }
+                        if (((taken_mask >> c_idx) & 1u) != 0u) {
+                            continue;
+                        }
+                        const int idx = candidate_idx[c_idx];
+                        if (idx < 0) {
+                            continue;
+                        }
+                        const int owner_thread =
+                            (idx / ELTS_PER_LDG) % THREADS_PER_ROW;
+                        if (thread_group_idx == owner_thread) {
+                            subset_local_mask |=
+                                (1u << ((idx / FAST_COLS_PER_GROUP_LDG) *
+                                            ELTS_PER_LDG +
+                                        (idx % ELTS_PER_LDG)));
+                        }
+                    }
+                }
+            }
+
+            // Sort key for the surviving subset: score minus locality cost.
+            // Restored after the C-to-M rewrite above; deleting it silently
+            // left row_work holding raw probabilities.
             if (use_token_locality) {
-                const int token_node =
-                    laser_token_node(token_owner_rank, token_tiers);
 #pragma unroll
                 for (int ldg = 0, col = fast_start_col; ldg < LDG_PER_THREAD;
                      ++ldg, col += FAST_COLS_PER_GROUP_LDG) {
@@ -696,7 +864,7 @@ __launch_bounds__(
                         if (in_subset) {
                             const float locality_cost =
                                 laser_token_locality_cost(
-                                    expert_locality_ranks[col + ii],
+                                    thread_expert_ranks[local_idx],
                                     token_owner_rank, token_node,
                                     token_tiers);
                             val = row_probs[local_idx] -
@@ -722,6 +890,35 @@ __launch_bounds__(
                         }
                         row_work[local_idx] = val;
                     }
+                }
+            }
+
+            if (freeze_top_slots > 0) {
+                // Bias the frozen baseline experts so they win the first
+                // argmax rounds in baseline order. Walking the frozen slots
+                // (at most top_k) beats testing every local expert against
+                // every frozen slot, and the payload weight still comes from
+                // row_probs, which is never biased.
+                constexpr float kFreezeStep = 64.0f;
+#pragma unroll
+                for (int f = 0; f < kMaxTopKSupported; ++f) {
+                    if (f >= freeze_top_slots) {
+                        break;
+                    }
+                    const int frozen = candidate_idx[f];
+                    if (frozen < 0) {
+                        continue;
+                    }
+                    const int owner_thread =
+                        (frozen / ELTS_PER_LDG) % THREADS_PER_ROW;
+                    if (thread_group_idx != owner_thread) {
+                        continue;
+                    }
+                    const int local_idx =
+                        (frozen / FAST_COLS_PER_GROUP_LDG) * ELTS_PER_LDG +
+                        (frozen % ELTS_PER_LDG);
+                    row_work[local_idx] +=
+                        kFreezeStep * static_cast<float>(freeze_top_slots - f);
                 }
             }
 
@@ -804,7 +1001,7 @@ __launch_bounds__(
                                     continue;
                                 }
                                 const int candidate_rank =
-                                    expert_locality_ranks[col + ii];
+                                    thread_expert_ranks[local_idx];
                                 if (k_idx == 0) {
                                     if (laser_fanout_opens_remote_peer(
                                             candidate_rank,
@@ -1279,7 +1476,9 @@ void laserRoutingGeneric(
     const bool subsample_noise_is_generated,
     const bool subsample_noise_is_device_counter,
     const uint64_t subsample_seed,
-    const int scoring_func)
+    const int scoring_func,
+    const int freeze_top_slots,
+    const bool stratified_pool)
 {
     const int row = blockIdx.x;
     if (row >= num_rows) {
@@ -1511,13 +1710,19 @@ void laserRoutingGeneric(
                 }
                 const int sub_idx =
                     subsample_noise_is_compact ? c_idx : idx;
-                const float val =
+                float val =
                     subsample_noise_is_generated
                         ? laser_generated_subsample_noise(
                               generated_row_seed,
                               row,
                               c_idx)
                         : toFloat(sub_row_ptr[sub_idx]);
+                if (stratified_pool) {
+                    val += laser_stratify_bonus(
+                        idx, baseline_idx, top_k, expert_locality_ranks,
+                        token_owner_rank, token_node, token_tiers,
+                        use_token_locality);
+                }
                 if (val > best_val || (val == best_val && (best_pos < 0 || idx < cand_idx[best_pos]))) {
                     best_val = val;
                     best_pos = c_idx;
@@ -1535,6 +1740,32 @@ void laserRoutingGeneric(
         // cost of opening a new remote destination rank.
         LaserFanoutState fanout_state{0ULL, 0ULL};
         for (int k_idx = 0; k_idx < top_k; ++k_idx) {
+            if (k_idx < freeze_top_slots) {
+                // Frozen slot: keep native routing. Swapping the strongest
+                // expert costs far more score mass than swapping the weakest,
+                // but one t_fix charges them the same, so pinning the leading
+                // slots is what lets the threshold be loosened for the rest.
+                const int forced = baseline_idx[k_idx];
+                if (forced >= 0) {
+                    out_w_row[k_idx] = probs[forced];
+                    out_i_row[k_idx] = static_cast<IndType>(forced);
+                    if (minimize_fanout) {
+                        laser_fanout_mark_rank(
+                            fanout_state, expert_locality_ranks[forced]);
+                    }
+                    if constexpr (!COMM_ONLY) {
+                        atomicAdd(counts + forced, 1.0f);
+                    }
+                    // Retire it from the pool so a later slot cannot repeat it.
+                    for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
+                        if (subset_idx[s_idx] == forced) {
+                            subset_idx[s_idx] = -1;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
             float best_val = kNegInf;
             int best_pos = -1;
             for (int s_idx = 0; s_idx < m_choices; ++s_idx) {
@@ -1645,6 +1876,8 @@ void laserRoutingLauncherHelper(
     const bool subsample_noise_is_device_counter,
     const uint64_t subsample_seed,
     const int scoring_func,
+    const int freeze_top_slots,
+    const bool stratified_pool,
     cudaStream_t stream)
 {
     static constexpr int BYTES_PER_LDG = MIN(MAX_BYTES_PER_LDG, sizeof(InputType) * EXPERTS);
@@ -1669,7 +1902,7 @@ void laserRoutingLauncherHelper(
             minimize_fanout, fanout_source_rank, token_tiers,
             t_fix_use_topk_ref, subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, scoring_func);
+            subsample_seed, scoring_func, freeze_top_slots, stratified_pool);
 }
 
 #ifndef USE_ROCM
@@ -1688,7 +1921,8 @@ void laserRoutingLauncherHelper(
         use_token_locality, minimize_fanout, fanout_source_rank,          \
         token_tiers, t_fix_use_topk_ref, subsample_noise_is_compact,      \
         subsample_noise_is_generated, subsample_noise_is_device_counter,  \
-        subsample_seed, scoring_func, stream);
+        subsample_seed, scoring_func, freeze_top_slots, stratified_pool,  \
+        stream);
 #else
 #define LAUNCH_LASER_CONFIG(                                              \
     NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES, MAX_C, MAX_M, FAST_ONLY)        \
@@ -1705,7 +1939,7 @@ void laserRoutingLauncherHelper(
             t_fix_use_topk_ref, subsample_noise_is_compact,                \
             subsample_noise_is_generated,                                  \
             subsample_noise_is_device_counter, subsample_seed,             \
-            scoring_func, stream);                                         \
+            scoring_func, freeze_top_slots, stratified_pool, stream);      \
     } else if (WARP_SIZE == 32) {                                         \
         laserRoutingLauncherHelper<                                       \
             COMM_ONLY, EPSILON_HIGH_IS_ONE, NUM_EXPERTS, WARPS_PER_TB,    \
@@ -1719,7 +1953,7 @@ void laserRoutingLauncherHelper(
             t_fix_use_topk_ref, subsample_noise_is_compact,                \
             subsample_noise_is_generated,                                  \
             subsample_noise_is_device_counter, subsample_seed,             \
-            scoring_func, stream);                                         \
+            scoring_func, freeze_top_slots, stratified_pool, stream);      \
     } else {                                                              \
         assert(false && "Unsupported warp size. Only 32 and 64 are supported"); \
     }
@@ -1779,6 +2013,8 @@ void laserRoutingKernelLauncherImpl(
     const bool subsample_noise_is_device_counter,
     const uint64_t subsample_seed,
     const int scoring_func,
+    const int freeze_top_slots,
+    const bool stratified_pool,
     cudaStream_t stream)
 {
     static constexpr int WARPS_PER_TB = 4;
@@ -1787,6 +2023,14 @@ void laserRoutingKernelLauncherImpl(
     static constexpr int BYTES_PER_LDG_MULTIPLE_64 =
         (std::is_same_v<InputType, __nv_bfloat16> || std::is_same_v<InputType, __half>) ? 4 : 8;
 #endif
+
+    // freeze_top_slots and locality-stratified pooling are implemented in the
+    // generic one-block-per-token kernel only. The warp-specialized paths
+    // below would silently ignore them -- and silently returning a different
+    // routing rule than the caller asked for is worse than losing the fast
+    // path -- so those configurations take the generic route.
+    const bool experimental_pool_rules =
+        freeze_top_slots > 0 || stratified_pool;
 
     // C=32 is a common DeepSeek serving configuration. Keep it off the
     // one-block-per-token generic fallback when the compile-time/runtime
@@ -1806,7 +2050,7 @@ void laserRoutingKernelLauncherImpl(
         // general warp branch at width 32 rather than falling all the way to
         // the one-block-per-token generic kernel.
         const bool use_wide32_general_kernel =
-            wide32_width_ok && is_random_mode;
+            wide32_width_ok && is_random_mode && !experimental_pool_rules;
         if (use_wide32_warp_kernel) {
             switch (num_experts) {
                 case 32:
@@ -1854,7 +2098,7 @@ void laserRoutingKernelLauncherImpl(
         (max_candidates <= kMaxCandidatesSupported) &&
         (m_choices <= kMaxMChoicesSupported);
 
-    if (use_warp_kernel) {
+    if (use_warp_kernel && !experimental_pool_rules) {
         switch (num_experts) {
             case 1:
                 LAUNCH_LASER(1, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
@@ -1924,7 +2168,7 @@ void laserRoutingKernelLauncherImpl(
         minimize_fanout, fanout_source_rank, token_tiers,
         t_fix_use_topk_ref, subsample_noise_is_compact,
         subsample_noise_is_generated, subsample_noise_is_device_counter,
-        subsample_seed, scoring_func);
+        subsample_seed, scoring_func, freeze_top_slots, stratified_pool);
 }
 
 #undef LAUNCH_LASER_WIDE32_GENERAL
@@ -1964,6 +2208,8 @@ void laserRoutingKernelLauncher(
     const bool subsample_noise_is_device_counter,
     const uint64_t subsample_seed,
     const int scoring_func,
+    const int freeze_top_slots,
+    const bool stratified_pool,
     cudaStream_t stream)
 {
     if (epsilon_high == 1.0f) {
@@ -1976,7 +2222,8 @@ void laserRoutingKernelLauncher(
             fanout_source_rank, token_tiers, t_fix_use_topk_ref,
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, scoring_func, stream);
+            subsample_seed, scoring_func, freeze_top_slots,
+            stratified_pool, stream);
     } else {
         laserRoutingKernelLauncherImpl<COMM_ONLY, false, IndType, InputType>(
             input, select_noise, subsample_noise, loads, locality_costs,
@@ -1987,7 +2234,8 @@ void laserRoutingKernelLauncher(
             fanout_source_rank, token_tiers, t_fix_use_topk_ref,
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, scoring_func, stream);
+            subsample_seed, scoring_func, freeze_top_slots,
+            stratified_pool, stream);
     }
 }
 
@@ -2046,6 +2294,18 @@ __device__ __forceinline__ int laser_post_balance_cap(
     cap_d = cap_d > static_cast<double>(n) ? static_cast<double>(n) : cap_d;
     cap_d = cap_d < 1.0 ? 1.0 : cap_d;
     return static_cast<int>(cap_d);
+}
+
+// Relaxed read of a live rank load. The scan that uses it only ranks
+// candidates; the binding reservation is still an atomic claim that rolls back
+// on failure, so a slightly stale value costs at most one retry. Reading via
+// atomicAdd(ptr, 0) instead makes every candidate inspection a full atomic RMW
+// on a num_ranks-sized histogram shared by every token in flight, which is
+// where post-balance placement spent most of its time.
+__device__ __forceinline__ int laser_read_rank_load(
+    const int* __restrict__ rank_load,
+    const int rank) {
+    return *reinterpret_cast<const volatile int*>(rank_load + rank);
 }
 
 // Atomically increment a rank load only while it is below cap. Reserve once
@@ -2731,6 +2991,78 @@ __global__ void laserPostBalanceDerivePoolsWide(
         noise1 = kNegInf;
     }
 
+    // Keeping M of C by repeated argmax costs M butterfly rounds, and lane 0
+    // then writes all M entries serially. When M is more than half of C -- the
+    // served pb-only pool is 22 of 32 -- evicting the weakest C - M yields the
+    // same pool membership in a third of the rounds, and the survivors can be
+    // placed in parallel with a ballot prefix count. Pool order becomes
+    // probability-descending rather than noise-descending; placement ranks
+    // candidates by (rank load, probability), so order only breaks exact ties.
+    const int evict_count = candidate_count - m_choices;
+    if (evict_count > 0 && evict_count < m_choices) {
+        bool evicted0 = false;
+        bool evicted1 = false;
+        for (int e = 0; e < evict_count; ++e) {
+            float worst = kPosInf;
+            int cc = -1;
+            if (owns0 && !evicted0) {
+                worst = noise0;
+                cc = lane;
+            }
+            if (owns1 && !evicted1 &&
+                (cc < 0 || noise1 < worst ||
+                 (noise1 == worst && c1 > cc))) {
+                worst = noise1;
+                cc = c1;
+            }
+#pragma unroll
+            for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
+                const float on = VLLM_SHFL_XOR_SYNC(worst, off);
+                const int oc = VLLM_SHFL_XOR_SYNC(cc, off);
+                // Selecting top-M keeps the lowest index on a tie, so
+                // eviction drops the highest index on a tie.
+                if (oc >= 0 &&
+                    (cc < 0 || on < worst || (on == worst && oc > cc))) {
+                    worst = on;
+                    cc = oc;
+                }
+            }
+            if (cc < 0) {
+                break;
+            }
+            const int owner = cc & (WARP_SIZE - 1);
+            if (lane == owner) {
+                if (cc < WARP_SIZE) {
+                    evicted0 = true;
+                } else {
+                    evicted1 = true;
+                }
+            }
+        }
+        const uint32_t survivors0 =
+            __ballot_sync(0xffffffffu, owns0 && !evicted0);
+        const uint32_t survivors1 =
+            __ballot_sync(0xffffffffu, owns1 && !evicted1);
+        const uint32_t below = (1u << lane) - 1u;
+        const int survivors0_count = __popc(survivors0);
+        if (owns0 && !evicted0) {
+            const int out = __popc(survivors0 & below);
+            pool_ids[out_base + out] = cand_id0;
+            pool_prob[out_base + out] = cand_prob0;
+        }
+        if (owns1 && !evicted1) {
+            const int out = survivors0_count + __popc(survivors1 & below);
+            pool_ids[out_base + out] = cand_id1;
+            pool_prob[out_base + out] = cand_prob1;
+        }
+        const int written = survivors0_count + __popc(survivors1);
+        for (int s = written + lane; s < m_choices; s += WARP_SIZE) {
+            pool_ids[out_base + s] = -1;
+            pool_prob[out_base + s] = 0.0f;
+        }
+        return;
+    }
+
     bool selected0 = false;
     bool selected1 = false;
     for (int s = 0; s < m_choices; ++s) {
@@ -2894,6 +3226,15 @@ void launchLaserPostBalanceDerivePools(
 #undef LAUNCH_POST_BALANCE_DERIVE
 }
 
+// One thread per token. A warp-per-token variant that parallelised the pool
+// scan across lanes was tried and reverted: it cut placement from 212us to
+// 97us but badly degraded rebalancing quality (Qwen 32-rank post-balance
+// imbalance drifted 2.24 from the deterministic reference instead of 0.03),
+// because spreading each token over a warp changes the order in which tokens
+// claim rank capacity. The unit tests did not catch it -- they check the
+// capacity contract and conservation, not how well the stage actually
+// balances -- so validate_kernel_vs_replay is the gate for any retry.
+//
 // One thread per token. Consider that token's current slots from weakest to
 // strongest. For each slot on a rank still above cap, choose the highest-prob
 // nonduplicate pool expert on the currently least-loaded rank with room. The
@@ -2963,13 +3304,21 @@ __global__ void laserPostBalancePlace(
         }
         const int src = rank_of_expert[cur];
         if (src < 0 || src >= num_ranks ||
-            atomicAdd(&rank_load[src], 0) <= cap) {
+            laser_read_rank_load(rank_load, src) <= cap) {
             continue;
         }
 
         // A failed claim means another token filled that room. Re-scan live
         // loads so a different rank can be tried in this same pass.
         for (int attempt = 0; attempt < pool_width; ++attempt) {
+            // Snapshot the token's current slots once per attempt rather than
+            // re-reading them for every pool entry examined.
+            int selected[kMaxTopKSupported];
+#pragma unroll
+            for (int kk = 0; kk < kMaxTopKSupported; ++kk) {
+                selected[kk] =
+                    kk < top_k ? static_cast<int>(topk_ids[id_base + kk]) : -1;
+            }
             int best_rank = -1;
             int best_load = 0;
             int best_e = -1;
@@ -2990,16 +3339,16 @@ __global__ void laserPostBalancePlace(
                     continue;
                 }
                 bool dup = false;
-                for (int kk = 0; kk < top_k; ++kk) {
-                    if (static_cast<int>(topk_ids[id_base + kk]) == e) {
+#pragma unroll
+                for (int kk = 0; kk < kMaxTopKSupported; ++kk) {
+                    if (selected[kk] == e) {
                         dup = true;
-                        break;
                     }
                 }
                 if (dup) {
                     continue;
                 }
-                const int load = atomicAdd(&rank_load[rr], 0);
+                const int load = laser_read_rank_load(rank_load, rr);
                 if (load >= cap) {
                     continue;
                 }
@@ -3088,6 +3437,8 @@ void dispatch_laser_routing_launch(
     bool subsample_noise_is_device_counter,
     uint64_t subsample_seed,
     int scoring_func,
+    int freeze_top_slots,
+    bool stratified_pool,
     cudaStream_t stream)
 {
     // An empty select_noise means the kernel generates it per (row, expert)
@@ -3113,7 +3464,8 @@ void dispatch_laser_routing_launch(
                 fanout_source_rank, token_tiers, t_fix_use_topk_ref,
                 subsample_noise_is_compact,
                 subsample_noise_is_generated, subsample_noise_is_device_counter,
-                subsample_seed, scoring_func, stream);
+                subsample_seed, scoring_func, freeze_top_slots,
+            stratified_pool, stream);
             return;
         }
         vllm::moe::laserRoutingKernelLauncher<false, int, ComputeType>(
@@ -3133,7 +3485,8 @@ void dispatch_laser_routing_launch(
             fanout_source_rank, token_tiers, t_fix_use_topk_ref,
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, scoring_func, stream);
+            subsample_seed, scoring_func, freeze_top_slots,
+            stratified_pool, stream);
     } else if (topk_indices.scalar_type() == at::ScalarType::UInt32) {
         if (comm_cost_only) {
             vllm::moe::laserRoutingKernelLauncher<true, uint32_t, ComputeType>(
@@ -3153,7 +3506,8 @@ void dispatch_laser_routing_launch(
                 fanout_source_rank, token_tiers, t_fix_use_topk_ref,
                 subsample_noise_is_compact,
                 subsample_noise_is_generated, subsample_noise_is_device_counter,
-                subsample_seed, scoring_func, stream);
+                subsample_seed, scoring_func, freeze_top_slots,
+            stratified_pool, stream);
             return;
         }
         vllm::moe::laserRoutingKernelLauncher<false, uint32_t, ComputeType>(
@@ -3173,7 +3527,8 @@ void dispatch_laser_routing_launch(
             fanout_source_rank, token_tiers, t_fix_use_topk_ref,
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, scoring_func, stream);
+            subsample_seed, scoring_func, freeze_top_slots,
+            stratified_pool, stream);
     } else {
         TORCH_CHECK(topk_indices.scalar_type() == at::ScalarType::Long);
         if (comm_cost_only) {
@@ -3194,7 +3549,8 @@ void dispatch_laser_routing_launch(
                 fanout_source_rank, token_tiers, t_fix_use_topk_ref,
                 subsample_noise_is_compact,
                 subsample_noise_is_generated, subsample_noise_is_device_counter,
-                subsample_seed, scoring_func, stream);
+                subsample_seed, scoring_func, freeze_top_slots,
+            stratified_pool, stream);
             return;
         }
         vllm::moe::laserRoutingKernelLauncher<false, int64_t, ComputeType>(
@@ -3214,7 +3570,8 @@ void dispatch_laser_routing_launch(
             fanout_source_rank, token_tiers, t_fix_use_topk_ref,
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, scoring_func, stream);
+            subsample_seed, scoring_func, freeze_top_slots,
+            stratified_pool, stream);
     }
 }
 
@@ -3407,7 +3764,9 @@ void laser_routing(
     int64_t fanout_num_ranks,
     const std::optional<torch::Tensor>& post_balance_rank_load_workspace,
     const std::optional<torch::Tensor>& post_balance_pool_ids_workspace,
-    const std::optional<torch::Tensor>& post_balance_pool_prob_workspace)
+    const std::optional<torch::Tensor>& post_balance_pool_prob_workspace,
+    int64_t freeze_top_slots,
+    bool locality_stratified_pool)
 {
     TORCH_CHECK(gating_output.dim() == 2 && gating_output.size(1) > 0,
                 "gating_output must have shape [num_rows, num_experts] with "
@@ -3597,6 +3956,14 @@ void laser_routing(
         static_cast<float>(token_tier_local),
         static_cast<float>(token_tier_intra),
         static_cast<float>(token_tier_inter)};
+    TORCH_CHECK(freeze_top_slots >= 0,
+                "freeze_top_slots must be >= 0, got ", freeze_top_slots);
+    // Freezing every slot would make LASER a no-op rather than an error, but
+    // it is far more likely to be a misconfiguration, so clamp loudly.
+    TORCH_CHECK(freeze_top_slots < top_k,
+                "freeze_top_slots (", freeze_top_slots,
+                ") must be < top_k (", top_k, ")");
+    const int safe_freeze_top_slots = static_cast<int>(freeze_top_slots);
     const int safe_scoring_func = static_cast<int>(scoring_func);
     TORCH_CHECK(safe_scoring_func == vllm::moe::kLaserScoringSoftmax ||
                     safe_scoring_func == vllm::moe::kLaserScoringSigmoid,
@@ -3617,7 +3984,8 @@ void laser_routing(
             comm_cost_only,
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, safe_scoring_func, stream);
+            subsample_seed, safe_scoring_func, safe_freeze_top_slots,
+            locality_stratified_pool, stream);
     } else if (gating_output.scalar_type() == at::ScalarType::Half) {
         dispatch_laser_routing_launch<__half>(
             topk_weights, topk_indices, counts, gating_output, loads,
@@ -3632,7 +4000,8 @@ void laser_routing(
             comm_cost_only,
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, safe_scoring_func, stream);
+            subsample_seed, safe_scoring_func, safe_freeze_top_slots,
+            locality_stratified_pool, stream);
     } else if (gating_output.scalar_type() == at::ScalarType::BFloat16) {
         dispatch_laser_routing_launch<__nv_bfloat16>(
             topk_weights, topk_indices, counts, gating_output, loads,
@@ -3647,7 +4016,8 @@ void laser_routing(
             comm_cost_only,
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, safe_scoring_func, stream);
+            subsample_seed, safe_scoring_func, safe_freeze_top_slots,
+            locality_stratified_pool, stream);
     } else {
         TORCH_CHECK(false, "Unsupported gating_output data type: ", gating_output.scalar_type());
     }

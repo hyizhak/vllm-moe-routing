@@ -2230,6 +2230,8 @@ class LaserRoutingMixin:
     _laser_post_balance_only = False
     _laser_post_balance_factor = 1.1
     _laser_post_balance_num_ranks = 1
+    _laser_freeze_top_slots = 0
+    _laser_stratified_pool = False
     _laser_post_balance_max_candidates = 0
     _laser_post_balance_m_choices = 0
     _laser_post_balance_capable = False
@@ -2630,6 +2632,36 @@ class LaserRoutingMixin:
         costs.masked_fill_(owner_nodes == my_node, intra)
         costs.masked_fill_(local_experts, tiers.get("local", 0.0))
 
+    @property
+    def _laser_comm_virtual_ranks(self) -> int:
+        """Virtual EP-rank count for the comm cost, or 0 when disabled.
+
+        Read straight off the config rather than cached on the plan: the
+        locality buffers are refreshed before the routing plan is built.
+        """
+        cfg = getattr(self, "laser_config", None)
+        ranks = int(getattr(cfg, "comm_virtual_ranks", 0) or 0)
+        return ranks if ranks > 1 else 0
+
+    @property
+    def _laser_comm_virtual_gpus_per_node(self) -> int:
+        cfg = getattr(self, "laser_config", None)
+        return max(int(getattr(cfg, "comm_virtual_gpus_per_node", 1) or 1), 1)
+
+    def _laser_virtual_token_owner_ranks(
+        self, num_rows: int, device: torch.device
+    ) -> torch.Tensor:
+        """Round-robin token -> virtual EP rank, matching the offline replay.
+
+        The physical DP ranks are a handful of the virtual ranks, so reusing
+        them would let one virtual node's experts serve the whole batch and
+        would bias locality and accuracy together.
+        """
+        return (
+            torch.arange(num_rows, device=device, dtype=torch.int32)
+            % self._laser_comm_virtual_ranks
+        )
+
     def _refresh_laser_locality_state(self):
         if not hasattr(self, "laser_locality_costs"):
             return
@@ -2650,6 +2682,16 @@ class LaserRoutingMixin:
                     ranks_per_dp,
                     rounding_mode="floor",
                 ).clamp(max=int(self.dp_size) - 1)
+            virtual_ranks = self._laser_comm_virtual_ranks
+            if virtual_ranks > 1:
+                # Same linear placement the offline replay uses:
+                # expert e -> floor(e * V / E). Replaces the DP-collapsed
+                # physical map above, which this mode is deliberately
+                # standing in for.
+                n = int(self.global_num_experts)
+                expert_locality_ranks = torch.div(
+                    expert_ids * virtual_ranks, n, rounding_mode="floor"
+                ).clamp(max=virtual_ranks - 1)
             self.laser_expert_locality_ranks.copy_(
                 expert_locality_ranks.to(dtype=torch.int32),
             )
@@ -3225,11 +3267,18 @@ class LaserRoutingMixin:
             intra = tiers.get("intra_node", 1.0)
             inter = tiers.get("inter_node", intra)
             self._laser_token_tiers = (tiers.get("local", 0.0), intra, inter)
-            node_ids = self._laser_lookup_rank_node_ids()
-            ranks_per_dp = max(int(self.ep_size) // int(self.dp_size), 1)
-            dp_node_ids = [
-                node_ids[d * ranks_per_dp] for d in range(int(self.dp_size))
-            ]
+            virtual_ranks = self._laser_comm_virtual_ranks
+            if virtual_ranks > 1:
+                # The virtual partition is already in locality-rank
+                # coordinates, so it is not DP-collapsed a second time.
+                gpus_per_node = self._laser_comm_virtual_gpus_per_node
+                dp_node_ids = [r // gpus_per_node for r in range(virtual_ranks)]
+            else:
+                node_ids = self._laser_lookup_rank_node_ids()
+                ranks_per_dp = max(int(self.ep_size) // int(self.dp_size), 1)
+                dp_node_ids = [
+                    node_ids[d * ranks_per_dp] for d in range(int(self.dp_size))
+                ]
             self._laser_token_rank_node_ids = torch.tensor(
                 dp_node_ids,
                 dtype=torch.int32,
@@ -3254,6 +3303,12 @@ class LaserRoutingMixin:
                     max_tier,
                 )
 
+        self._laser_freeze_top_slots = max(
+            int(getattr(cfg, "freeze_top_slots", 0) or 0), 0
+        )
+        self._laser_stratified_pool = bool(
+            getattr(cfg, "locality_stratified_pool", False)
+        )
         self._laser_fast_path_static_ok = (
             comm_cost_only
             # Random mode rides the fast path only with generated select
@@ -3267,6 +3322,27 @@ class LaserRoutingMixin:
             and not self._laser_debug_validate
             and self.tp_size == 1
         )
+
+        if (
+            self._laser_comm_virtual_ranks > 1
+            and not self._laser_token_locality_possible
+        ):
+            # Without per-token locality the op scores against one rank's
+            # costs, so a virtual partition would silently measure nothing.
+            raise ValueError(
+                "comm_virtual_ranks requires per-token locality (comm-only "
+                "LASER on an all2all EP backend)"
+            )
+        if (
+            self._laser_freeze_top_slots or self._laser_stratified_pool
+        ) and not self._laser_fast_path_static_ok:
+            # Both rules live in the CUDA op. The torch route would drop them
+            # silently and report numbers for a different algorithm.
+            raise ValueError(
+                "freeze_top_slots/locality_stratified_pool require the "
+                "comm-only CUDA routing path (comm_cost_only, tp_size 1, no "
+                "log_metrics/debug flags)"
+            )
 
         # Bind the overload directly: skips OverloadPacket dispatch per call.
         self._laser_cuda_op = (
@@ -4230,7 +4306,16 @@ class LaserRoutingMixin:
         token_locality_possible = self._laser_token_locality_possible
         minimize_fanout = self._laser_minimize_fanout and topk > 1
         fanout_source_rank = self._laser_current_expert_locality_rank()
-        if self.dp_size > 1 and self.ep_size % self.dp_size == 0:
+        if self._laser_comm_virtual_ranks > 1:
+            # Unused under token locality (the op reads each token's owner),
+            # but the physical rank id may sit outside the virtual domain the
+            # op range-checks against.
+            fanout_source_rank = 0
+        if self._laser_comm_virtual_ranks > 1:
+            # The op only range-checks this, but it must describe the same
+            # rank domain the locality map now uses.
+            fanout_num_ranks = self._laser_comm_virtual_ranks
+        elif self.dp_size > 1 and self.ep_size % self.dp_size == 0:
             fanout_num_ranks = int(self.dp_size)
         else:
             fanout_num_ranks = int(self.ep_size)
@@ -4280,6 +4365,11 @@ class LaserRoutingMixin:
                         device,
                         use_token_locality=True,
                     )
+                    if self._laser_comm_virtual_ranks > 1:
+                        fast_token_owner_ranks = (
+                            self._laser_virtual_token_owner_ranks(M, device)
+                        )
+                        fast_use_token_locality = True
 
                 # contiguous() returns the same tensor when already contiguous.
                 gating_output_c = gating_output.contiguous()
@@ -4408,6 +4498,8 @@ class LaserRoutingMixin:
                     pb_rank_load_workspace,
                     pb_pool_ids_workspace,
                     pb_pool_prob_workspace,
+                    self._laser_freeze_top_slots,
+                    self._laser_stratified_pool,
                 )
                 if renormalize:
                     row_sums = self._get_laser_exact_scratch(
@@ -4447,6 +4539,9 @@ class LaserRoutingMixin:
             )
         else:
             token_owner_ranks = expert_locality_ranks
+        if self._laser_comm_virtual_ranks > 1:
+            token_owner_ranks = self._laser_virtual_token_owner_ranks(M, device)
+            use_token_locality = True
         dynamic_load_scale_factor = self._laser_dynamic_load_scale
         # Router logits are replicated across TP ranks in the common Mixtral
         # path (no SP/DP/PCP sharding), so the per-chunk expert counts are
