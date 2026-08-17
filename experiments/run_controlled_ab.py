@@ -151,13 +151,15 @@ def parse_args() -> argparse.Namespace:
                         "cost of displacing more tokens off their top-scoring "
                         "expert. Only meaningful with --laser-variant pb-only.")
     parser.add_argument("--laser-variant", default="comm-only",
-                        choices=("comm-only", "pb-only"),
+                        choices=("comm-only", "comm-tail", "pb-only"),
                         help="LASER arm for the replay_laser stages: the "
-                        "comm/locality-aware assignment (default), or "
-                        "post_balance_only ('plain top-k, then rebalance'). "
-                        "pb-only carries no comm term, so the server rejects "
-                        "enable_locality for it; build_server_laser_config "
-                        "omits it.")
+                        "comm/locality-aware assignment (default), comm-tail "
+                        "(comm_tail_only -- comm-aware routing that only "
+                        "reroutes the top-k tail, pinning the strongest slots "
+                        "and widening the pool), or post_balance_only ('plain "
+                        "top-k, then rebalance'). pb-only carries no comm "
+                        "term, so the server rejects enable_locality for it; "
+                        "build_server_laser_config omits it.")
     parser.add_argument("--analyze-trim-head", type=int, default=0,
                         help="--paired-trim-head passed to the analyzer "
                         "(racy chunked-prefill flight at large batch).")
@@ -179,14 +181,15 @@ def laser_config_json(args: argparse.Namespace) -> str:
     cfg = model_config(args)
     common = cfg["laser_common_params"]
     stage_params = cfg["laser_stage_params"]["early"]
-    pb_only = getattr(args, "laser_variant", "comm-only") == "pb-only"
+    variant = getattr(args, "laser_variant", "comm-only")
+    pb_only = variant == "pb-only"
     laser = build_server_laser_config(
         max_candidates=args.laser_max_candidates or common["max_candidates"],
         m_choices=args.laser_m_choices or cfg["candidate_m_values"][-1],
         epsilon_high=stage_params.get("epsilon_high", 1.0),
         t_fix=args.t_fix if args.t_fix is not None
         else stage_params.get("t_fix", 0.3),
-        mode="comm-only",
+        mode="comm-tail" if variant == "comm-tail" else "comm-only",
         chunk_size=common.get("chunk_size"),
         post_balance_only=pb_only,
         post_balance_capacity_factor=getattr(
