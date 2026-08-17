@@ -175,8 +175,11 @@ Artifacts land in `results/topology_matrix_4gpn/`: `REPORT.md` (per-arm tables
 and gains versus top-k), `samples.csv` (per launch), `summary.csv`
 (token-weighted, per model/M/topology/phase/arm) and `metadata.json`.
 
-Arms are `topk`, `pb-only` (LASER load), `comm-flat` (committed binary
-local/remote cost) and `comm-hier` (node-tiered cost, multi-node rows only).
+Arms are `topk`, `pb-only` (LASER load), `comm-flat` (binary local/remote
+cost) and `comm-hier` (node-tiered cost, multi-node rows only). Note the
+server now picks `comm-hier` behaviour by default on multi-node and
+`comm-flat` on a single node, so `comm-flat` multi-node rows describe an
+explicit `comm_cost_tiers` override rather than the default.
 pb-only runs once per EP rank over that rank's own tokens, as in serving.
 
 ## Multi-model, multi-dataset topology matrix

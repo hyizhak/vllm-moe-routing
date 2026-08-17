@@ -410,6 +410,9 @@ def build_server_laser_config(
         # inside each per-stage config: the server's laser_configs parser
         # treats any dict at the top level of laser_configs as a *named phase
         # config* (LaserConfig(**value)) and would crash on the tier keys.
+        # Passing tiers is now only needed to OVERRIDE the default: the server
+        # goes node-aware on its own whenever the deployment spans more than one
+        # node, and keeps the binary cost on a single node.
         if comm_cost_tiers is not None:
             for stage in LASER_STAGE_KEYS:
                 laser_config[stage]["comm_cost_tiers"] = comm_cost_tiers

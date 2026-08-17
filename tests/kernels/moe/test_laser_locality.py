@@ -1300,3 +1300,86 @@ def test_comm_tail_only_rejects_conflicting_modes() -> None:
         kwargs = {"comm_tail_only": True, field: value}
         with pytest.raises(ValueError, match="comm_tail_only"):
             LaserConfig(**kwargs)
+
+
+def test_multi_node_defaults_to_hierarchical_tiers() -> None:
+    """Comm-aware routing goes node-aware by default on multiple nodes.
+
+    Crossing a node boundary is the expensive hop; charging it the same as any
+    remote rank leaves most of the available reduction unclaimed.
+    """
+    router = _DummyLaserRouter(
+        num_experts=8,
+        expert_map=torch.tensor([0, 1, -1, -1, -1, -1, -1, -1]),
+        enable_locality=True,
+        use_all2all_kernels=True,
+    )
+    assert router.laser_config.comm_cost_tiers is None
+    router.ep_size = 4
+    router.ep_rank = 0
+    router._laser_rank_node_ids_cache = [0, 0, 1, 1]
+    router._laser_rebuild_routing_plan()
+    router._refresh_laser_locality_state()
+
+    assert router._laser_comm_tiers == {
+        "local": 0.0,
+        "intra_node": 1.0,
+        "inter_node": 2.0,
+    }
+    torch.testing.assert_close(
+        router.laser_locality_costs,
+        torch.tensor([0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0]),
+    )
+
+
+def test_single_node_silently_keeps_binary_costs() -> None:
+    """One node must stay on the exact old path, not a degenerate tier table.
+
+    With a single node `inter_node` can never apply, so tiers would collapse to
+    the binary cost anyway; returning None keeps the penalty-scale branch and
+    the node-id lookup untouched.
+    """
+    router = _DummyLaserRouter(
+        num_experts=4,
+        expert_map=torch.tensor([0, 1, -1, -1]),
+        enable_locality=True,
+        use_all2all_kernels=True,
+    )
+    router.ep_size = 2
+    router.ep_rank = 0
+    router._laser_rank_node_ids_cache = [0, 0]
+    router._laser_rebuild_routing_plan()
+    router._refresh_laser_locality_state()
+
+    assert router._laser_comm_tiers is None
+    torch.testing.assert_close(
+        router.laser_locality_costs,
+        torch.tensor([0.0, 0.0, 1.0, 1.0]),
+    )
+
+
+def test_comm_tail_only_is_node_aware_by_default() -> None:
+    router = _DummyLaserRouter(
+        num_experts=8,
+        expert_map=torch.tensor([0, 1, -1, -1, -1, -1, -1, -1]),
+        enable_locality=None,
+        use_all2all_kernels=True,
+    )
+    router.laser_config.comm_tail_only = True
+    router.laser_config.t_fix = 0.05
+    router.ep_size = 4
+    router.ep_rank = 0
+    router._laser_rank_node_ids_cache = [0, 0, 1, 1]
+    router._laser_rebuild_routing_plan()
+    router._refresh_laser_locality_state()
+
+    assert router._laser_comm_tiers == {
+        "local": 0.0,
+        "intra_node": 1.0,
+        "inter_node": 2.0,
+    }
+    # comm-tail implies locality even with enable_locality unset.
+    torch.testing.assert_close(
+        router.laser_locality_costs,
+        torch.tensor([0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0]),
+    )

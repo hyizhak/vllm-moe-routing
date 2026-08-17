@@ -24,10 +24,15 @@ should center on them:
   straggler EP rank → lower MoE step time under load imbalance. `ep_size > 1`
   only.
 - **LASER comm = locality** (`comm_cost_only` + `enable_locality`). Routes
-  tokens toward experts local to the token's owner rank (binary local/remote on
-  a single node; `minimize_fanout` trims all-to-all peer fan-out). **Planned:
-  extend to hierarchical (intra_node / inter_node) locality tiers for multi-node
-  deployment.** Gain source: less cross-GPU all-to-all traffic → lower
+  tokens toward experts local to the token's owner rank; `minimize_fanout` trims
+  all-to-all peer fan-out. **Hierarchical (local / intra_node / inter_node)
+  tiers are now the default** whenever the deployment spans more than one node,
+  because crossing a node boundary is the expensive hop and charging it the same
+  as any remote rank leaves most of the reduction unclaimed. A single-node
+  deployment silently keeps the binary local/remote cost — with one node
+  `inter_node` can never apply, so the tiers would collapse to it anyway. Set
+  `comm_cost_tiers` explicitly (e.g. `intra_node == inter_node`) to force flat
+  costs across nodes. Gain source: less cross-GPU all-to-all traffic → lower
   dispatch/combine time.
 - **LASER comm-tail = comm-aware routing of the top-k TAIL only**
   (`comm_tail_only`; sweep mode `comm-tail`; result folder `laser-comm-tail`;

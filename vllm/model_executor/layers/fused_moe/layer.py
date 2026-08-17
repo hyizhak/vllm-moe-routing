@@ -2559,10 +2559,24 @@ class LaserRoutingMixin:
         return bool(explicit)
 
     def _laser_resolve_comm_tiers(self):
-        """Cost tiers from the config (inline > profile file), or None for
-        the original binary local/remote cost. With comm_cost_continuous
-        the values are continuous relative magnitudes (profile-measured)
-        instead of lexicographic ordinals."""
+        """Cost tiers from the config (inline > profile file > node-aware
+        default), or None for the original binary local/remote cost. With
+        comm_cost_continuous the values are continuous relative magnitudes
+        (profile-measured) instead of lexicographic ordinals.
+
+        Comm-aware routing defaults to hierarchical tiers on a multi-node
+        deployment: crossing a node boundary is the expensive hop, and treating
+        it the same as any remote rank leaves most of the available reduction on
+        the table. On a single node the default falls back to binary
+        local/remote, which is not an approximation -- with one node
+        `inter_node` can never apply, so {local: 0, intra_node: 1} IS the binary
+        cost. Returning None there keeps single-node deployments on exactly the
+        old path, including its penalty-scale branch, and skips the node-id
+        lookup entirely.
+
+        Set comm_cost_tiers explicitly (e.g. intra_node == inter_node) to force
+        flat costs on a multi-node deployment.
+        """
         cfg = self.laser_config
         continuous = self._laser_continuous_enabled()
         tiers = getattr(cfg, "comm_cost_tiers", None)
@@ -2573,7 +2587,19 @@ class LaserRoutingMixin:
         profile_path = getattr(cfg, "comm_cost_profile", None)
         if profile_path:
             return load_comm_cost_profile(profile_path, continuous)
-        return None
+        if continuous:
+            # Continuous mode already derives its own node-aware magnitudes.
+            return None
+        if not self._laser_locality_requested():
+            return None
+        node_ids = self._laser_lookup_rank_node_ids()
+        if node_ids is None or len(set(node_ids)) <= 1:
+            return None
+        return normalize_comm_cost_tiers(
+            {"local": 0.0, "intra_node": 1.0, "inter_node": 2.0},
+            "multi-node default",
+            continuous=False,
+        )
 
     def _laser_lookup_rank_node_ids(self) -> list[int]:
         """EP rank -> node id, computed once via gloo collectives (mirrors
