@@ -8,7 +8,8 @@ zero added synchronisation) replaces it. This module turns a sidecar
 directory into a per-(decode step, MoE layer) metrics frame and locates the
 sidecars inside a ``full-results/profiling`` cell.
 
-Definitions match ``compute_iagg_rf_from_sidecar.py`` exactly:
+This module is the authoritative definition, consumed by ``export_metrics``
+and the plotters:
 
 - ``il``  = max / mean over the GLOBAL per-expert assignment counts (the
   per-rank ``per_expert`` receive vectors concatenated across EP ranks).
