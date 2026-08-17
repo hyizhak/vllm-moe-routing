@@ -4,6 +4,7 @@
 
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.config import LaserConfig, LaserMode
@@ -1255,3 +1256,47 @@ def test_post_balance_only_rejects_conflicts() -> None:
         raise AssertionError("expected enable_locality conflict rejection")
     except ValueError:
         pass
+
+
+def test_comm_tail_only_expands_to_the_full_variant() -> None:
+    """comm_tail_only stands for the whole LASER comm-tail variant.
+
+    It must imply the comm-only launch, locality, and the stratified pool, and
+    resolve the frozen depth as a FRACTION of top_k -- a fixed count guards
+    4 of DeepSeek's 6 slots but only 4 of Qwen's 8.
+    """
+    router = _DummyLaserRouter(
+        num_experts=8,
+        expert_map=torch.tensor([0, 1, -1, -1, -1, -1, -1, -1]),
+        enable_locality=None,
+        use_all2all_kernels=True,
+    )
+    router.laser_config.comm_tail_only = True
+    router.laser_config.t_fix = 0.05
+    router.ep_size = 4
+    router.ep_rank = 0
+    router._laser_rebuild_routing_plan()
+
+    assert router._laser_comm_cost_only is True
+    assert router._laser_stratified_pool is True
+    assert router._laser_locality_requested() is True
+    # 0.75 * top_k, and never all of top_k.
+    assert router._laser_resolved_freeze_slots(6) == 4
+    assert router._laser_resolved_freeze_slots(8) == 6
+    assert router._laser_resolved_freeze_slots(2) == 1
+
+    # An explicit depth wins over the fraction.
+    router.laser_config.freeze_top_slots = 3
+    router._laser_rebuild_routing_plan()
+    assert router._laser_resolved_freeze_slots(8) == 3
+
+
+def test_comm_tail_only_rejects_conflicting_modes() -> None:
+    for field, value in (
+        ("post_balance_only", True),
+        ("load_ema_only", True),
+        ("enable_locality", False),
+    ):
+        kwargs = {"comm_tail_only": True, field: value}
+        with pytest.raises(ValueError, match="comm_tail_only"):
+            LaserConfig(**kwargs)

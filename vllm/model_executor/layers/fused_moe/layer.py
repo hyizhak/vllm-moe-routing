@@ -2231,6 +2231,7 @@ class LaserRoutingMixin:
     _laser_post_balance_factor = 1.1
     _laser_post_balance_num_ranks = 1
     _laser_freeze_top_slots = 0
+    _laser_freeze_auto = False
     _laser_stratified_pool = False
     _laser_post_balance_max_candidates = 0
     _laser_post_balance_m_choices = 0
@@ -2548,6 +2549,10 @@ class LaserRoutingMixin:
             return False
         if bool(getattr(cfg, "post_balance_only", False)):
             return False
+        if bool(getattr(cfg, "comm_tail_only", False)):
+            # comm-tail IS comm-aware routing; the config rejects an explicit
+            # enable_locality: false alongside it.
+            return True
         explicit = getattr(cfg, "enable_locality", None)
         if explicit is None:
             return bool(getattr(cfg, "comm_cost_only", False))
@@ -2631,6 +2636,12 @@ class LaserRoutingMixin:
         costs.fill_(inter)
         costs.masked_fill_(owner_nodes == my_node, intra)
         costs.masked_fill_(local_experts, tiers.get("local", 0.0))
+
+    def _laser_resolved_freeze_slots(self, top_k: int) -> int:
+        """Frozen slot count, resolving comm-tail's 0.75 fraction of top_k."""
+        if not self._laser_freeze_auto:
+            return min(self._laser_freeze_top_slots, max(top_k - 1, 0))
+        return min(max(int(round(0.75 * top_k)), 1), max(top_k - 1, 0))
 
     @property
     def _laser_comm_virtual_ranks(self) -> int:
@@ -3024,11 +3035,13 @@ class LaserRoutingMixin:
                     "drop post_balance_only)"
                 )
         # load_ema_only / post_balance_only imply single-launch
-        # batch-preserving routing.
+        # batch-preserving routing. comm_tail_only is a comm-aware mode, so it
+        # implies the comm-only launch too.
         comm_cost_only = (
             bool(getattr(cfg, "comm_cost_only", False))
             or ema_load_only
             or post_balance_only
+            or bool(getattr(cfg, "comm_tail_only", False))
         )
         self._laser_comm_cost_only = comm_cost_only
         self._laser_is_random_mode = cfg.mode == LaserMode.RANDOM
@@ -3303,12 +3316,33 @@ class LaserRoutingMixin:
                     max_tier,
                 )
 
+        # LASER comm-tail: comm-aware routing that only reroutes the tail of
+        # top-k. One flag stands for the whole variant, as post_balance_only
+        # does for LASER load.
+        comm_tail_only = bool(getattr(cfg, "comm_tail_only", False))
+        self._laser_comm_tail_only = comm_tail_only
         self._laser_freeze_top_slots = max(
             int(getattr(cfg, "freeze_top_slots", 0) or 0), 0
         )
         self._laser_stratified_pool = bool(
             getattr(cfg, "locality_stratified_pool", False)
         )
+        # An unset freeze depth resolves per call, because the 0.75 fraction
+        # needs top_k. A fixed count cannot serve both models: 4 guards 4 of
+        # DeepSeek's 6 slots but only 4 of Qwen's 8, and the Qwen arm lost
+        # accuracy accordingly.
+        self._laser_freeze_auto = comm_tail_only and not self._laser_freeze_top_slots
+        if comm_tail_only:
+            self._laser_stratified_pool = True
+            if self._laser_t_fix > 0.15:
+                logger.warning_once(
+                    "[%s] comm_tail_only with t_fix=%.3f: above ~0.15 the "
+                    "candidate pool is too narrow for locality to choose from "
+                    "and the inter-node reduction collapses toward top-k. "
+                    "0.02-0.05 is the useful range.",
+                    self.__class__.__name__,
+                    self._laser_t_fix,
+                )
         self._laser_fast_path_static_ok = (
             comm_cost_only
             # Random mode rides the fast path only with generated select
@@ -3334,7 +3368,9 @@ class LaserRoutingMixin:
                 "LASER on an all2all EP backend)"
             )
         if (
-            self._laser_freeze_top_slots or self._laser_stratified_pool
+            self._laser_freeze_top_slots
+            or self._laser_freeze_auto
+            or self._laser_stratified_pool
         ) and not self._laser_fast_path_static_ok:
             # Both rules live in the CUDA op. The torch route would drop them
             # silently and report numbers for a different algorithm.
@@ -4498,7 +4534,7 @@ class LaserRoutingMixin:
                     pb_rank_load_workspace,
                     pb_pool_ids_workspace,
                     pb_pool_prob_workspace,
-                    self._laser_freeze_top_slots,
+                    self._laser_resolved_freeze_slots(topk),
                     self._laser_stratified_pool,
                 )
                 if renormalize:

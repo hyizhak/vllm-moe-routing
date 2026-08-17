@@ -1103,6 +1103,19 @@ class LaserConfig:
             load_ema_weight > 0, and load_ema_only (all describe an
             assignment this mode deliberately does not use). A no-op unless
             ep_size > 1.
+        comm_tail_only (bool): "LASER comm-tail" as a single flag: comm-aware
+            routing that only reroutes the TAIL of top-k. Implies
+            comm_cost_only, enable_locality and locality_stratified_pool, and
+            defaults freeze_top_slots to round(0.75 * top_k) so the strongest
+            slots keep native routing. Where plain LASER comm lets any slot move
+            and therefore needs a tight t_fix, comm-tail pins the slots whose
+            reassignment costs the most score mass and spends the freed budget
+            on a much wider candidate pool, which is where the locality
+            headroom is. Pair it with t_fix around 0.02-0.05; above ~0.15 the
+            pool is too narrow for locality to have anything to choose from and
+            the inter-node reduction collapses toward plain top-k. Set
+            freeze_top_slots explicitly to override the 0.75 default. A no-op
+            unless ep_size > 1.
         freeze_top_slots (int): Pin the leading j top-k slots to native
             routing; only slots j..top_k-1 may be redirected. One t_fix
             charges a swap of the strongest expert the same as a swap of the
@@ -1159,6 +1172,7 @@ class LaserConfig:
     post_balance: bool = False
     post_balance_capacity_factor: float = 1.0
     post_balance_only: bool = False
+    comm_tail_only: bool = False
     freeze_top_slots: int = 0
     locality_stratified_pool: bool = False
     comm_virtual_ranks: int = 0
@@ -1187,6 +1201,22 @@ class LaserConfig:
                 "multiple of comm_virtual_gpus_per_node "
                 f"({self.comm_virtual_gpus_per_node})"
             )
+        if self.comm_tail_only:
+            if self.post_balance_only:
+                raise ValueError(
+                    "comm_tail_only and post_balance_only are mutually "
+                    "exclusive routing modes; pick one"
+                )
+            if self.load_ema_only:
+                raise ValueError(
+                    "comm_tail_only routes on a comm term; load_ema_only "
+                    "removes it — pick one"
+                )
+            if self.enable_locality is False:
+                raise ValueError(
+                    "comm_tail_only is comm-aware routing; it cannot be "
+                    "combined with enable_locality: false"
+                )
         self.__post_init_mode__()
 
     def __post_init_mode__(self):

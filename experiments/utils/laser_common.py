@@ -262,6 +262,15 @@ LASER_MODE_CONFIG = {
         "label_prefix": "TopK+PB",
         "filename_tag": "_pb_only",
     },
+    # LASER comm-tail: comm-aware routing that only reroutes the top-k tail
+    # (LaserConfig.comm_tail_only). Implies comm_cost_only + enable_locality +
+    # locality_stratified_pool, with freeze_top_slots defaulting to
+    # round(0.75 * top_k).
+    "comm-tail": {
+        "folder_prefix": "laser-comm-tail",
+        "label_prefix": "TopK+CommTail",
+        "filename_tag": "_comm_tail",
+    },
     # Comm-only base with the online tuner (additional_config["laser_tuner"])
     # picking post-balance on/off per decode/prefill context.
     "tuner": {
@@ -355,6 +364,7 @@ def build_server_laser_config(
     post_balance_only: bool = False,
     post_balance_capacity_factor: float | None = None,
     comm_cost_tiers: dict[str, float] | None = None,
+    freeze_top_slots: int | None = None,
     select_mode: str = "top",
 ) -> dict[str, Any]:
     laser_config: dict[str, Any] = {
@@ -388,7 +398,7 @@ def build_server_laser_config(
             )
         return laser_config
 
-    if mode in {"comm", "comm-only"}:
+    if mode in {"comm", "comm-only", "comm-tail"}:
         laser_config["enable_locality"] = True
         laser_config["locality_bias"] = locality_bias
         # Hierarchical (node-aware) comm cost: replaces the default binary
@@ -405,6 +415,12 @@ def build_server_laser_config(
                 laser_config[stage]["comm_cost_tiers"] = comm_cost_tiers
     if mode == "comm-only":
         laser_config["comm_cost_only"] = True
+    if mode == "comm-tail":
+        # One flag; the server expands it to comm_cost_only + enable_locality +
+        # locality_stratified_pool and resolves the frozen depth from top_k.
+        laser_config["comm_tail_only"] = True
+        if freeze_top_slots is not None:
+            laser_config["freeze_top_slots"] = int(freeze_top_slots)
     if mode == "ema-load":
         laser_config["load_ema_only"] = True
     if load_decay is not None:

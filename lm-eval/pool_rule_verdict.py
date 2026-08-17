@@ -107,7 +107,16 @@ def main() -> None:
         + f"{'worst':>9}{'cut%':>8}{'cost':>7}  verdict"
     )
     print(f"\nbar: every task within {args.max_drop:.2f} absolute of vanilla; "
-          f"routing cost <= {args.max_cost_ratio:.2f}x at {args.tokens} tokens\n")
+          f"routing cost <= {args.max_cost_ratio:.2f}x at {args.tokens} tokens")
+    print(
+        "CAUTION: LASER arms are NOT reproducible run to run. The C-to-M\n"
+        "subsample noise comes from a device counter consumed per launch, and\n"
+        "lm-eval batches requests concurrently, so launch composition and\n"
+        "therefore routing differ between runs. One config measured three\n"
+        "times gave gsm8k 39.50 / 40.86 / 41.24 -- a 1.7pp spread against a\n"
+        "3pp bar. Treat single-task verdicts within ~1pp of the bar as ties;\n"
+        "only arms clearing by a wide margin are safe calls.\n"
+    )
     print(header)
     print("-" * len(header))
 

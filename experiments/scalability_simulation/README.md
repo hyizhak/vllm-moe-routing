@@ -35,14 +35,16 @@ Result ([`results/kernel_validation/REPORT.md`](results/kernel_validation/REPORT
 tiered comm cost, incremental fan-out, capacity formula) and `kernel_driver.py`
 drives the op offline at an arbitrary rank count.
 
-## Candidate-pool rules for comm-only (freeze + stratify)
+## LASER comm-tail (comm-aware routing of the top-k tail)
 
 `t_fix`, not `m_choices`, is what caps comm-only's inter-node reduction. At the
 served `t_fix=0.3` the score-thresholded pool holds only ~7.7 of DeepSeek's 64
 experts and ~13.5 of Qwen's 128, so `m_choices=22` never binds and the greedy
 already achieves the best assignment its pool allows (measured: achieved ==
 oracle bound, and `minimize_fanout` on/off is bit-identical). Two LaserConfig
-fields make a wider pool affordable:
+fields make a wider pool affordable, and `comm_tail_only` turns the pair plus
+comm-only locality into one flag (the variant named **LASER comm-tail**, label
+`TopK+CommTail`):
 
 - `freeze_top_slots` pins the leading top-k slots to native routing, bounding
   the accuracy loss explicitly instead of relying on one threshold to charge a

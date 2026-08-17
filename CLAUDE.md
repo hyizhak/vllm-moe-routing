@@ -29,6 +29,16 @@ should center on them:
   extend to hierarchical (intra_node / inter_node) locality tiers for multi-node
   deployment.** Gain source: less cross-GPU all-to-all traffic → lower
   dispatch/combine time.
+- **LASER comm-tail = comm-aware routing of the top-k TAIL only**
+  (`comm_tail_only`; sweep mode `comm-tail`; result folder `laser-comm-tail`;
+  label `TopK+CommTail`). Implies `comm_cost_only` + `enable_locality` +
+  `locality_stratified_pool`, and defaults `freeze_top_slots` to
+  `round(0.75 * top_k)`. Where LASER comm lets any slot move and so needs a
+  tight `t_fix`, comm-tail pins the slots whose reassignment costs the most
+  score mass and spends the freed budget on a much wider pool, which is where
+  the locality headroom is. Gain source: same as LASER comm, but several times
+  more of it — measured 27.6% (deepseek) / 18.7% (qwen) inter-node reduction at
+  8 nodes versus 3.4% / 5.5% for LASER comm.
 
 ## Tuning & evaluation conventions
 
@@ -36,6 +46,13 @@ should center on them:
   every token, so `t_fix` alone sets the accuracy-preserving candidate-pool
   width (larger `t_fix` = tighter pool = safer accuracy, less rebalancing
   freedom).
+- For **LASER comm-tail** the pair to tune is `freeze_top_slots` (as a fraction
+  of `top_k`, not a count — the same count guards 4 of deepseek's 6 slots but
+  only 4 of qwen's 8) and `t_fix`. They barely interact: below `t_fix ≈ 0.05`
+  the threshold stops binding because `m_choices` takes over, and above
+  ≈ 0.15 the pool is too narrow for locality to choose from and the gain
+  collapses toward top-k. Useful range 0.02–0.15; 0.75 × `top_k` frozen at
+  `t_fix` 0.02–0.05 is the unified setting that passes on both models.
 - **"Scores" / "maintaining performance" = lm-eval accuracy results.** A `t_fix`
   setting is acceptable only if lm-eval accuracy stays at parity with the
   top-k baseline.
