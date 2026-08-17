@@ -66,8 +66,6 @@ apply the acceptance bar with:
 ```bash
 CUDA_VISIBLE_DEVICES=0 .venv/bin/python \
   experiments/scalability_simulation/verify_pool_rules.py
-CUDA_VISIBLE_DEVICES=0 .venv/bin/python \
-  experiments/scalability_simulation/benchmark_pool_rules.py
 cd lm-eval && ../.venv/bin/python pool_rule_verdict.py   # scores + cut + cost
 ```
 
@@ -111,7 +109,7 @@ count instead of one serial writer) accounts for that 3-5%.
 
 ### Optimizing pb-only
 
-Per-kernel profiling (`profile_pb_stages.py`) put **82.6% of pb-only in the
+Per-kernel profiling (`kernel_optimization/profile_pb_stages.py`) put **82.6% of pb-only in the
 placement kernel**, not in the pool derivation, so the pool work was the wrong
 target. Two safe fixes to placement:
 
@@ -138,7 +136,8 @@ imbalance drifted 2.24 from the deterministic reference instead of 0.03.
 Spreading a token across a warp changes the order in which tokens claim rank
 capacity. The unit tests cannot catch this (they check the contract and
 conservation, not balance quality), so `validate_kernel_vs_replay.py` is the
-gate for any retry. Speed is not worth it if pb-only stops balancing.
+gate for any retry. `kernel_optimization/verify_pb_pool_semantics.py` covers the
+pool rewrite's membership, dense-prefix and id/prob-pairing invariants. Speed is not worth it if pb-only stops balancing.
 
 **pb-only remains the most expensive routing arm by a wide margin** -- 150-264us
 against comm-only's 55-58us and plain top-k's 7-10us, i.e. up to 27x the
@@ -148,7 +147,7 @@ Benchmark both shipped arms with:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 .venv/bin/python \
-  experiments/scalability_simulation/benchmark_baseline_arms.py --tag current
+  experiments/kernel_optimization/bench_shipped_arms.py --tag current
 ```
 
 **Setting `m_choices == max_candidates` skips the C-to-M subsample stage

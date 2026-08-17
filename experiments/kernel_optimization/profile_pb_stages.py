@@ -20,7 +20,10 @@ from torch.profiler import ProfilerActivity, profile
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-sys.path.insert(0, str(HERE))
+# The kernel-faithful replay primitives, the op driver and the captured router
+# logits live with the simulation study; only the timing lives here.
+SIM_DIR = REPO / "experiments" / "scalability_simulation"
+sys.path.insert(0, str(SIM_DIR))
 sys.path.insert(0, str(REPO))
 
 import kernel_replay_core as core  # noqa: E402
@@ -39,7 +42,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--layers", type=int, default=8)
     parser.add_argument("--iters", type=int, default=40)
     parser.add_argument(
-        "--trace-dir", type=Path, default=HERE / "score_traces" / "humaneval"
+        "--trace-dir", type=Path, default=SIM_DIR / "score_traces" / "humaneval"
     )
     return parser.parse_args()
 
@@ -139,19 +142,47 @@ def main() -> None:
             run()
         torch.cuda.synchronize()
 
+        # The first profiling session in a process can come back with no device
+        # events at all (CUPTI initialises lazily), which previously showed up
+        # as a table of zeros. Burn one session before measuring.
+        with profile(activities=[ProfilerActivity.CUDA]):
+            run()
+            torch.cuda.synchronize()
+
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
             for _ in range(args.iters):
                 run()
             torch.cuda.synchronize()
 
+        # Attribute names for device self-time have moved around across torch
+        # releases, and reading a missing one yields 0 for every kernel -- a
+        # profile of all zeros rather than an error. Try each and fail loudly.
+        def device_us(event) -> float:
+            for attr in (
+                "self_device_time_total",
+                "self_cuda_time_total",
+                "device_time_total",
+                "cuda_time_total",
+            ):
+                value = getattr(event, attr, 0) or 0
+                if value:
+                    return float(value)
+            return 0.0
+
         totals: dict[str, float] = defaultdict(float)
         calls: dict[str, int] = defaultdict(int)
         for event in prof.key_averages():
-            if event.self_device_time_total <= 0:
+            micros = device_us(event)
+            if micros <= 0:
                 continue
             key = short(event.key)
-            totals[key] += event.self_device_time_total
+            totals[key] += micros
             calls[key] += event.count
+        if not totals:
+            raise SystemExit(
+                "profiler returned no device timings; none of the known "
+                "self-time attributes were populated"
+            )
         launches = args.iters * len(gatings)
         grand = sum(totals.values())
         print(f"\n=== {model} pb-only, {tokens} tokens, {ranks} ranks, "

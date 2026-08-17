@@ -31,7 +31,10 @@ import torch
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-sys.path.insert(0, str(HERE))
+# The kernel-faithful replay primitives, the op driver and the captured router
+# logits live with the simulation study; only the timing lives here.
+SIM_DIR = REPO / "experiments" / "scalability_simulation"
+sys.path.insert(0, str(SIM_DIR))
 sys.path.insert(0, str(REPO))
 
 import kernel_replay_core as core  # noqa: E402
@@ -50,7 +53,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--layers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=20260710)
     parser.add_argument(
-        "--trace-dir", type=Path, default=HERE / "score_traces" / "humaneval"
+        "--trace-dir", type=Path, default=SIM_DIR / "score_traces" / "humaneval"
     )
     return parser.parse_args()
 
