@@ -3,7 +3,7 @@
 This is the status and artifact index for the LASER serving-gain campaign. It
 separates results that are ready to cite from partial or exploratory results.
 The detailed mechanism report remains in
-[`writeup/profiling_report.md`](writeup/profiling_report.md).
+[`writeup/profiling/profiling_report.md`](writeup/profiling/profiling_report.md).
 
 **Status snapshot:** 2026-08-12 15:48 EDT. The repeated serving sweep is still
 running, so the status in Section 3 is a point-in-time record.
@@ -209,7 +209,7 @@ non-MoE kernel-signature, near-zero non-MoE delta, and zero-preemption gates.
 
 `Delta wall` is LASER minus baseline; negative values are wins. These are the
 selected pool widths used in the paper-style figures. The full 36-row table is
-[`writeup/sweep_delta_wall.csv`](writeup/sweep_delta_wall.csv).
+[`writeup/sweep_delta_wall.csv`](writeup/profiling/sweep_delta_wall.csv).
 
 | Model | Dataset | Seqs/rank | Selected `m` | Baseline wall (ms) | Delta wall fwd (ms) | E2E change fwd | Delta wall rev (ms) |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -239,7 +239,7 @@ The result has two regimes:
   cliff, not increased bytes or load imbalance; Section 6.4 keeps the causal
   microbenchmark open.
 
-Read the [full profiling report](writeup/profiling_report.md) for the accounting
+Read the [full profiling report](writeup/profiling/profiling_report.md) for the accounting
 identity, confidence checks, and limitations, or the compact
 [execution-time breakdown](writeup/execution_time_breakdown.md).
 
@@ -247,18 +247,18 @@ identity, confidence checks, and limitations, or the compact
 
 | Evidence | PNG | PDF | What it shows |
 |---|---|---|---|
-| DeepSeek/GSM8K, batch 32 | [PNG](writeup/figures/fig1a_deepseek_gsm8k_bs32_breakdown.png) | [PDF](writeup/figures/fig1a_deepseek_gsm8k_bs32_breakdown.pdf) | Small-batch gain appears mainly as reclaimed idle time. |
-| DeepSeek/GSM8K, batch 256 | [PNG](writeup/figures/fig1b_deepseek_gsm8k_bs256_breakdown.png) | [PDF](writeup/figures/fig1b_deepseek_gsm8k_bs256_breakdown.pdf) | Large-batch gain appears mainly as less exposed communication. |
-| DeepSeek/GSM8K waterfall | [PNG](writeup/figures/fig2_deepseek_gsm8k_bs256_waterfall.png) | [PDF](writeup/figures/fig2_deepseek_gsm8k_bs256_waterfall.pdf) | Term-by-term accounting of the batch-256 win. |
-| DeepSeek/HumanEval waterfall | [PNG](writeup/figures/fig3_deepseek_humaneval_bs256_waterfall.png) | [PDF](writeup/figures/fig3_deepseek_humaneval_bs256_waterfall.pdf) | Exposed comm and SM-contention relief both contribute. |
-| Qwen and Mixtral, batch 256 | [Qwen PNG](writeup/figures/fig4a_qwen_gsm8k_bs256_breakdown.png), [Mixtral PNG](writeup/figures/fig4b_mixtral_gsm8k_bs256_breakdown.png) | [Qwen PDF](writeup/figures/fig4a_qwen_gsm8k_bs256_breakdown.pdf), [Mixtral PDF](writeup/figures/fig4b_mixtral_gsm8k_bs256_breakdown.pdf) | Cross-model generalization and architecture-dependent comm exposure. |
-| HumanEval, batch 256 | [DeepSeek](writeup/figures/fig5a_deepseek_humaneval_bs256_breakdown.png), [Qwen](writeup/figures/fig5b_qwen_humaneval_bs256_breakdown.png), [Mixtral](writeup/figures/fig5c_mixtral_humaneval_bs256_breakdown.png) | [DeepSeek PDF](writeup/figures/fig5a_deepseek_humaneval_bs256_breakdown.pdf), [Qwen PDF](writeup/figures/fig5b_qwen_humaneval_bs256_breakdown.pdf), [Mixtral PDF](writeup/figures/fig5c_mixtral_humaneval_bs256_breakdown.pdf) | Lower achievable remote fraction gives larger HumanEval wins. |
-| Qwen and Mixtral, batch 32 | [Qwen PNG](writeup/figures/fig6a_qwen_gsm8k_bs32_breakdown.png), [Mixtral PNG](writeup/figures/fig6b_mixtral_gsm8k_bs32_breakdown.png) | [Qwen PDF](writeup/figures/fig6a_qwen_gsm8k_bs32_breakdown.pdf), [Mixtral PDF](writeup/figures/fig6b_mixtral_gsm8k_bs32_breakdown.pdf) | Routing/idle costs offset the small communication saving. |
-| Per-step delta CDFs | [DeepSeek PNG](writeup/figures/fig7a_deepseek_gsm8k_bs256_cdf.png), [Qwen PNG](writeup/figures/fig7b_qwen_humaneval_bs256_cdf.png) | [DeepSeek PDF](writeup/figures/fig7a_deepseek_gsm8k_bs256_cdf.pdf), [Qwen PDF](writeup/figures/fig7b_qwen_humaneval_bs256_cdf.pdf) | Wins are distributed across steps rather than driven by outliers. |
+| DeepSeek/GSM8K, batch 32 | [PNG](writeup/profiling/figures/fig1a_deepseek_gsm8k_bs32_breakdown.png) | [PDF](writeup/profiling/figures/fig1a_deepseek_gsm8k_bs32_breakdown.pdf) | Small-batch gain appears mainly as reclaimed idle time. |
+| DeepSeek/GSM8K, batch 256 | [PNG](writeup/profiling/figures/fig1b_deepseek_gsm8k_bs256_breakdown.png) | [PDF](writeup/profiling/figures/fig1b_deepseek_gsm8k_bs256_breakdown.pdf) | Large-batch gain appears mainly as less exposed communication. |
+| DeepSeek/GSM8K waterfall | [PNG](writeup/profiling/figures/fig2_deepseek_gsm8k_bs256_waterfall.png) | [PDF](writeup/profiling/figures/fig2_deepseek_gsm8k_bs256_waterfall.pdf) | Term-by-term accounting of the batch-256 win. |
+| DeepSeek/HumanEval waterfall | [PNG](writeup/profiling/figures/fig3_deepseek_humaneval_bs256_waterfall.png) | [PDF](writeup/profiling/figures/fig3_deepseek_humaneval_bs256_waterfall.pdf) | Exposed comm and SM-contention relief both contribute. |
+| Qwen and Mixtral, batch 256 | [Qwen PNG](writeup/profiling/figures/fig4a_qwen_gsm8k_bs256_breakdown.png), [Mixtral PNG](writeup/profiling/figures/fig4b_mixtral_gsm8k_bs256_breakdown.png) | [Qwen PDF](writeup/profiling/figures/fig4a_qwen_gsm8k_bs256_breakdown.pdf), [Mixtral PDF](writeup/profiling/figures/fig4b_mixtral_gsm8k_bs256_breakdown.pdf) | Cross-model generalization and architecture-dependent comm exposure. |
+| HumanEval, batch 256 | [DeepSeek](writeup/profiling/figures/fig5a_deepseek_humaneval_bs256_breakdown.png), [Qwen](writeup/profiling/figures/fig5b_qwen_humaneval_bs256_breakdown.png), [Mixtral](writeup/profiling/figures/fig5c_mixtral_humaneval_bs256_breakdown.png) | [DeepSeek PDF](writeup/profiling/figures/fig5a_deepseek_humaneval_bs256_breakdown.pdf), [Qwen PDF](writeup/profiling/figures/fig5b_qwen_humaneval_bs256_breakdown.pdf), [Mixtral PDF](writeup/profiling/figures/fig5c_mixtral_humaneval_bs256_breakdown.pdf) | Lower achievable remote fraction gives larger HumanEval wins. |
+| Qwen and Mixtral, batch 32 | [Qwen PNG](writeup/profiling/figures/fig6a_qwen_gsm8k_bs32_breakdown.png), [Mixtral PNG](writeup/profiling/figures/fig6b_mixtral_gsm8k_bs32_breakdown.png) | [Qwen PDF](writeup/profiling/figures/fig6a_qwen_gsm8k_bs32_breakdown.pdf), [Mixtral PDF](writeup/profiling/figures/fig6b_mixtral_gsm8k_bs32_breakdown.pdf) | Routing/idle costs offset the small communication saving. |
+| Per-step delta CDFs | [DeepSeek PNG](writeup/profiling/figures/fig7a_deepseek_gsm8k_bs256_cdf.png), [Qwen PNG](writeup/profiling/figures/fig7b_qwen_humaneval_bs256_cdf.png) | [DeepSeek PDF](writeup/profiling/figures/fig7a_deepseek_gsm8k_bs256_cdf.pdf), [Qwen PDF](writeup/profiling/figures/fig7b_qwen_humaneval_bs256_cdf.pdf) | Wins are distributed across steps rather than driven by outliers. |
 
 Derived, reviewable tables live beside the report:
 
-- [`sweep_delta_wall.csv`](writeup/sweep_delta_wall.csv): all wall-time deltas;
+- [`sweep_delta_wall.csv`](writeup/profiling/sweep_delta_wall.csv): all wall-time deltas;
 - [`breakdown_segments.csv`](writeup/breakdown_segments.csv): mutually exclusive
   GPU states;
 - [`waterfall_terms.csv`](writeup/waterfall_terms.csv): attribution terms and

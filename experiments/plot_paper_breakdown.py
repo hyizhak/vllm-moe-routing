@@ -24,10 +24,10 @@ Usage:
   python plot_paper_breakdown.py [--direction fwd|rev] [--figures 1 2 3]
 
   # One shared key for every breakdown panel:
-  python plot_paper_breakdown.py --legend-only --outdir writeup/figures
+  python plot_paper_breakdown.py --legend-only --outdir writeup/profiling/figures
 
   # Complete figure set used by the profiling report and paper section:
-  python plot_paper_breakdown.py --writeup --outdir writeup/figures
+  python plot_paper_breakdown.py --writeup --outdir writeup/profiling/figures
 
   # Per-config figures written into <config-dir>/figures/ (named by the
   # config directory, i.e. model/dataset/batch/m):
