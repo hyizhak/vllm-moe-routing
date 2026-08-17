@@ -14,8 +14,14 @@ Usage:
 """
 import csv, json, statistics as st, sys, pathlib
 
-root = pathlib.Path(sys.argv[1])
-variants = sys.argv[2:] or ["comm-only", "comm-tail"]
+argv = sys.argv[1:]
+csv_out = None
+if "--csv" in argv:
+    i = argv.index("--csv")
+    csv_out = pathlib.Path(argv[i + 1])
+    del argv[i:i + 2]
+root = pathlib.Path(argv[0])
+variants = argv[1:] or ["comm-only", "comm-tail"]
 
 def cell(d, which):
     out = {}
@@ -49,6 +55,7 @@ hdr = (f"{'variant':11}{'dir':5}{'n':5}{'prefill A/B ms':18}"
 print("\n" + hdr)
 print("-" * len(hdr))
 summary = {}
+csv_rows = []
 for v in variants:
     d = root / f"deepseek-gsm8k-bs256-m22-{v}"
     if not d.exists():
@@ -60,6 +67,18 @@ for v in variants:
         ds = pct(c["A_step_med"], c["B_step_med"])
         dc = pct(c["A_comm_med"], c["B_comm_med"])
         summary.setdefault(v, []).append((dm, ds, dc))
+        csv_rows.append({
+            "variant": v, "direction": lbl, "decode_steps": c["A_n"],
+            "moe_med_base_ms": round(c["A_moe_med"], 3),
+            "moe_med_laser_ms": round(c["B_moe_med"], 3),
+            "step_med_base_ms": round(c["A_step_med"], 3),
+            "step_med_laser_ms": round(c["B_step_med"], 3),
+            "comm_med_base_ms": round(c["A_comm_med"], 3),
+            "comm_med_laser_ms": round(c["B_comm_med"], 3),
+            "moe_delta_pct": round(dm, 2),
+            "step_delta_pct": round(ds, 2),
+            "comm_delta_pct": round(dc, 2),
+        })
         print(f"{v:11}{lbl:5}{c['A_n']:<5}"
               f"{c['A_prefill']:.0f}/{c['B_prefill']:.0f}".ljust(11)
               + " " * 7
@@ -76,3 +95,13 @@ for v, rows in summary.items():
           f"MoE {st.mean(r[0] for r in rows):+.1f}%  "
           f"step {st.mean(r[1] for r in rows):+.1f}%  "
           f"comm {st.mean(r[2] for r in rows):+.1f}%")
+
+if csv_out and csv_rows:
+    # Both directions per variant, so a report can quote the mean and a reader
+    # can still see fwd/rev separately.
+    csv_out.parent.mkdir(parents=True, exist_ok=True)
+    with csv_out.open("w", newline="", encoding="utf-8") as handle:
+        w = csv.DictWriter(handle, fieldnames=list(csv_rows[0]))
+        w.writeheader()
+        w.writerows(csv_rows)
+    print(f"\nwrote {csv_out}")
