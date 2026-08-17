@@ -47,14 +47,20 @@ def laser_comm_ids_hier(
     native_ids=None,
     epsilon_high=1.0,
 ):
-    """Hierarchical comm cost: prefer same-rank, then same-node, then cross-node."""
+    """Hierarchical comm cost: prefer same-rank, then same-node, then cross-node.
+
+    The incremental fan-out term marks destination *ranks*, not nodes, matching
+    ``laser_fanout_opens_remote_peer`` in the CUDA kernel: a second remote rank
+    inside the same node still opens a new all-to-all peer. Marking nodes here
+    instead disagreed with the kernel on 16% (DeepSeek) to 31% (Qwen) of slots.
+    """
     node = expert_ranks // gpus_per_node
     out = np.empty((probs.shape[0], top_k), dtype=np.int32)
     for row in range(probs.shape[0]):
         cands = subset[row][subset[row] >= 0].tolist()
         src = int(sources[row])
         src_node = src // gpus_per_node
-        opened_nodes: set[int] = set()
+        opened_ranks: set[int] = set()
         for slot in range(top_k):
 
             def key(
@@ -63,21 +69,18 @@ def laser_comm_ids_hier(
                 src=src,
                 src_node=src_node,
                 slot=slot,
-                opened_nodes=opened_nodes,
+                opened_ranks=opened_ranks,
                 row=row,
             ):
                 er = int(expert_ranks[e])
                 en = int(node[e])
                 tier = 0 if er == src else (1 if en == src_node else 2)
-                # incremental fan-out: opening a NEW remote node costs extra
-                fan = (
-                    1 if (slot > 0 and en != src_node and en not in opened_nodes) else 0
-                )
+                fan = 1 if (slot > 0 and er != src and er not in opened_ranks) else 0
                 return (tier + fan, -float(probs[row, e]), e)
 
             best = min(cands, key=key)
             out[row, slot] = best
-            opened_nodes.add(int(node[best]))
+            opened_ranks.add(int(expert_ranks[best]))
             cands.remove(best)
     if native_ids is not None:
         native_mass = np.take_along_axis(probs, native_ids, axis=1).sum(axis=1)
