@@ -27,14 +27,39 @@ import kernel_replay_core as core  # noqa: E402
 from kernel_driver import run_laser_routing  # noqa: E402
 from simulate_from_scores import MODEL_SPECS, ScoreTrace, native_topk_ids  # noqa: E402
 
-# (label, t_fix, freeze_top_slots, stratified)
-ARMS = [
-    ("topk", None, 0, False),
-    ("control t_fix=0.30", 0.30, 0, False),
-    ("uniform t_fix=0.05", 0.05, 0, False),
-    ("freeze4 + 0.05 + strat", 0.05, 4, True),
-    ("freeze3 + 0.05 + strat", 0.05, 3, True),
-]
+# One entry per lm-eval arm, named after its results directory so the cut here
+# and the accuracy there refer to the same configuration. This is the source for
+# SIM_CUT in lm-eval/pool_rule_verdict.py and the Cut column of report Table 5.
+# (arm, t_fix, freeze_top_slots, stratified, m_choices override)
+ARMS = {
+    "deepseek": [
+        ("topk", None, 0, False, None),
+        ("control-tfix0p3", 0.30, 0, False, None),
+        ("control-tfix0p3-m32", 0.30, 0, False, 32),
+        ("uniform-tfix0p05", 0.05, 0, False, None),
+        ("frz3-tfix0p05-strat", 0.05, 3, True, None),
+        ("frz3-tfix0p1-strat", 0.10, 3, True, None),
+        ("frz3-tfix0p15-strat", 0.15, 3, True, None),
+        ("frz4-tfix0p02-strat", 0.02, 4, True, None),
+        ("frz4-tfix0p05-strat", 0.05, 4, True, None),
+        ("frz4-tfix0p1-strat", 0.10, 4, True, None),
+        ("frz4-tfix0p05-m32", 0.05, 4, True, 32),
+    ],
+    "qwen": [
+        ("topk", None, 0, False, None),
+        ("control-tfix0p3", 0.30, 0, False, None),
+        ("control-tfix0p3-m32", 0.30, 0, False, 32),
+        ("uniform-tfix0p05", 0.05, 0, False, None),
+        ("frz4-tfix0p05-strat", 0.05, 4, True, None),
+        ("frz4-tfix0p15-strat", 0.15, 4, True, None),
+        ("frz5-tfix0p05-strat", 0.05, 5, True, None),
+        ("frz5-tfix0p1-strat", 0.10, 5, True, None),
+        ("frz6-tfix0p02-strat", 0.02, 6, True, None),
+        ("frz6-tfix0p05-strat", 0.05, 6, True, None),
+        ("frz6-tfix0p1-strat", 0.10, 6, True, None),
+        ("frz6-tfix0p05-m32", 0.05, 6, True, 32),
+    ],
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -63,7 +88,8 @@ def main() -> None:
         f"\n=== production op, {ranks // gpn} nodes x {gpn} GPUs "
         f"= {ranks} ranks, M={args.m_choices} ===\n"
     )
-    header = f"{'model':9}{'arm':24}{'xnode':9}{'cut%':8}{'mass%':9}{'retain%':9}"
+    header = (f"{'model':9}{'arm':22}{'M':5}{'xnode':9}{'cut%':8}{'mass%':9}"
+              f"{'retain%':9}")
     print(header)
     print("-" * len(header))
 
@@ -88,7 +114,7 @@ def main() -> None:
             launches.append((index, record, values))
 
         baseline_inter = None
-        for label, t_fix, freeze, stratified in ARMS:
+        for label, t_fix, freeze, stratified, m_override in ARMS[model]:
             totals = np.zeros(4)
             for index, record, values in launches:
                 top_k = int(record["top_k"])
@@ -106,7 +132,9 @@ def main() -> None:
                     ids = native
                 else:
                     c_param = max(top_k, min(base.max_candidates, experts))
-                    m_param = max(top_k, min(args.m_choices, c_param))
+                    m_param = max(
+                        top_k, min(m_override or args.m_choices, c_param)
+                    )
                     ids = run_laser_routing(
                         torch.from_numpy(values).to(device),
                         torch.from_numpy(noise).to(device),
@@ -155,7 +183,8 @@ def main() -> None:
                 baseline_inter = avg[0]
             cut = (baseline_inter - avg[0]) / baseline_inter * 100
             print(
-                f"{model:9}{label:24}{avg[0]:<9.3f}{cut:<8.1f}"
+                f"{model:9}{label:22}{m_override or args.m_choices:<5}"
+                f"{avg[0]:<9.3f}{cut:<8.1f}"
                 f"{avg[1] * 100:<9.2f}{avg[2] * 100:<9.2f}"
             )
         baseline_inter = None

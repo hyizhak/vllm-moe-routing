@@ -19,6 +19,7 @@ CUDA-event benchmark. Sources:
 from __future__ import annotations
 
 import argparse
+import csv
 from pathlib import Path
 
 from summarize_5task import HEADLINE, scores  # noqa: E402
@@ -34,28 +35,29 @@ OVERHEAD_CSV = (
     / "pool_rule_overhead.csv"
 )
 
-# Inter-node fraction at 32 ranks / 8 nodes, M=22, from verify_pool_rules.py.
+# Inter-node fraction at 32 ranks / 8 nodes, from verify_pool_rules.py over
+# ALL MoE layers (deepseek 27, qwen 48). M=22 except the -m32 arms.
 # Keyed (model, arm dir suffix) -> (inter_node, cut_pct).
 SIM_CUT = {
-    ("deepseek", "control-tfix0p3"): (0.846, 3.4),
-    ("deepseek", "control-tfix0p3-m32"): (0.843, 3.8),
-    ("deepseek", "frz4-tfix0p05-strat"): (0.653, 25.5),
-    ("deepseek", "frz3-tfix0p05-strat"): (0.559, 36.2),
-    ("deepseek", "frz4-tfix0p02-strat"): (0.634, 27.6),
-    ("deepseek", "frz3-tfix0p1-strat"): (0.653, 25.4),
-    ("deepseek", "frz4-tfix0p1-strat"): (0.712, 18.7),
-    ("deepseek", "frz3-tfix0p15-strat"): (0.739, 15.7),
-    ("deepseek", "frz4-tfix0p05-m32"): (0.664, 24.2),
-    ("qwen", "control-tfix0p3"): (0.825, 5.5),
-    ("qwen", "control-tfix0p3-m32"): (0.809, 7.3),
-    ("qwen", "frz4-tfix0p05-strat"): (0.591, 32.3),
-    ("qwen", "frz5-tfix0p05-strat"): (0.649, 25.6),
-    ("qwen", "frz6-tfix0p05-strat"): (0.712, 18.5),
-    ("qwen", "frz5-tfix0p1-strat"): (0.676, 22.5),
-    ("qwen", "frz6-tfix0p1-strat"): (0.730, 16.4),
-    ("qwen", "frz6-tfix0p02-strat"): (0.710, 18.7),
-    ("qwen", "frz4-tfix0p15-strat"): (0.692, 20.7),
-    ("qwen", "frz6-tfix0p05-m32"): (0.724, 17.1),
+    ("deepseek", "control-tfix0p3"): (0.825, 5.8),
+    ("deepseek", "control-tfix0p3-m32"): (0.817, 6.7),
+    ("deepseek", "frz3-tfix0p05-strat"): (0.557, 36.5),
+    ("deepseek", "frz3-tfix0p1-strat"): (0.639, 27.1),
+    ("deepseek", "frz3-tfix0p15-strat"): (0.715, 18.3),
+    ("deepseek", "frz4-tfix0p02-strat"): (0.633, 27.7),
+    ("deepseek", "frz4-tfix0p05-strat"): (0.651, 25.7),
+    ("deepseek", "frz4-tfix0p1-strat"): (0.703, 19.7),
+    ("deepseek", "frz4-tfix0p05-m32"): (0.662, 24.4),
+    ("qwen", "control-tfix0p3"): (0.839, 4.1),
+    ("qwen", "control-tfix0p3-m32"): (0.829, 5.2),
+    ("qwen", "frz4-tfix0p05-strat"): (0.61, 30.3),
+    ("qwen", "frz4-tfix0p15-strat"): (0.731, 16.5),
+    ("qwen", "frz5-tfix0p05-strat"): (0.664, 24.1),
+    ("qwen", "frz5-tfix0p1-strat"): (0.707, 19.1),
+    ("qwen", "frz6-tfix0p02-strat"): (0.714, 18.3),
+    ("qwen", "frz6-tfix0p05-strat"): (0.723, 17.4),
+    ("qwen", "frz6-tfix0p1-strat"): (0.752, 14.1),
+    ("qwen", "frz6-tfix0p05-m32"): (0.733, 16.2),
 }
 # Measured AFTER the warp-parallel C-to-M rewrite. 4096 tokens, CUDA events,
 # averaged over 8 real prefill launches (random gating misstates how many
@@ -94,6 +96,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-drop", type=float, default=0.03)
     parser.add_argument("--max-cost-ratio", type=float, default=1.6)
     parser.add_argument("--tokens", type=int, default=4096)
+    parser.add_argument(
+        "--csv", type=Path, default=None,
+        help="also write the table as CSV, for a write-up to bundle",
+    )
     return parser.parse_args()
 
 
@@ -102,7 +108,7 @@ def main() -> None:
     labels = [label for _, label in HEADLINE.values()]
 
     header = (
-        f"{'model':9}{'arm':22}"
+        f"{'model':9}{'arm':26}"
         + "".join(f"{lbl:>10}" for lbl in labels)
         + f"{'worst':>9}{'cut%':>8}{'cost':>7}  verdict"
     )
@@ -112,13 +118,17 @@ def main() -> None:
         "CAUTION: LASER arms are NOT reproducible run to run. The C-to-M\n"
         "subsample noise comes from a device counter consumed per launch, and\n"
         "lm-eval batches requests concurrently, so launch composition and\n"
-        "therefore routing differ between runs. One config measured three\n"
-        "times gave gsm8k 39.50 / 40.86 / 41.24 -- a 1.7pp spread against a\n"
-        "3pp bar. Treat single-task verdicts within ~1pp of the bar as ties;\n"
-        "only arms clearing by a wide margin are safe calls.\n"
+        "therefore routing differ between runs. deepseek frz4-tfix0p1-strat\n"
+        "was run twice under identical settings and the verdict FLIPPED:\n"
+        "worst-task 0.0341 (reject) then 0.0220 (accept), on gsm8k 39.50 ->\n"
+        "40.71 and humaneval 40.24 -> 46.95. The row below is the second\n"
+        "run; the first is superseded (kept only in git history).\n"
+        "Treat verdicts within ~1pp of the bar as ties; only arms clearing by\n"
+        "a wide margin are safe calls.\n"
     )
     print(header)
     print("-" * len(header))
+    csv_rows: list[dict] = []
 
     for model in ("deepseek", "qwen"):
         base_dir = args.results_dir / f"{model}-vanilla"
@@ -160,9 +170,27 @@ def main() -> None:
             else:
                 verdict = "ACCEPT"
             print(
-                f"{model:9}{arm:22}{cells}{-worst:>9.4f}{cut:>8.1f}{ratio_cell}  {verdict}"
+                f"{model:9}{arm:26}{cells}{-worst:>9.4f}{cut:>8.1f}{ratio_cell}  {verdict}"
             )
+            row = {"model": model, "arm": arm, "verdict": verdict.split(" (")[0],
+                   "worst_task_drop": round(-worst, 4)}
+            for label in labels:
+                row[f"delta_{label}"] = (
+                    round((values[label] - base[label]) * 100, 2)
+                    if label in values and label in base else ""
+                )
+            row["inter_node_cut_pct"] = cut
+            row["routing_cost_ratio"] = ratio if ratio else ""
+            csv_rows.append(row)
         print()
+
+    if args.csv and csv_rows:
+        args.csv.parent.mkdir(parents=True, exist_ok=True)
+        with args.csv.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(csv_rows[0]))
+            writer.writeheader()
+            writer.writerows(csv_rows)
+        print(f"wrote {args.csv}")
 
 
 if __name__ == "__main__":

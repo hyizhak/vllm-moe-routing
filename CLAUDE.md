@@ -42,8 +42,8 @@ should center on them:
   tight `t_fix`, comm-tail pins the slots whose reassignment costs the most
   score mass and spends the freed budget on a much wider pool, which is where
   the locality headroom is. Gain source: same as LASER comm, but several times
-  more of it — measured 27.6% (deepseek) / 18.7% (qwen) inter-node reduction at
-  8 nodes versus 3.4% / 5.5% for LASER comm.
+  more of it — measured 27.7% (deepseek) / 18.3% (qwen) inter-node reduction at
+  8 nodes versus 5.8% / 4.1% for LASER comm (all MoE layers, 8 nodes × 4 GPUs).
 
 ## Tuning & evaluation conventions
 
