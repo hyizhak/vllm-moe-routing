@@ -110,9 +110,20 @@ def main() -> int:
         seed=args.seed,
     )
     if args.laser_config_json:
-        engine_kwargs["additional_config"] = {
-            "laser_configs": json.loads(args.laser_config_json)
-        }
+        laser_configs = json.loads(args.laser_config_json)
+        engine_kwargs["additional_config"] = {"laser_configs": laser_configs}
+        # Routing-stats sidecar (graph-safe, from the FINAL topk_ids): the
+        # per-interval remote fraction is the ground truth for whether the
+        # comm arm actually routed with locality. Off by default -- it adds
+        # small per-call counter kernels to the LASER arm only, which the
+        # paired timing must not carry; enable for verification runs.
+        stats_dir = os.environ.get("VLLM_LASER_STATS_DIR")
+        if stats_dir:
+            laser_configs["log_routing_stats"] = True
+            engine_kwargs["additional_config"]["laser_stats_log"] = {
+                "path": str(Path(stats_dir) / "stats.jsonl"),
+                "interval_steps": 1,
+            }
 
     llm = LLM(**engine_kwargs)
 

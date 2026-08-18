@@ -2918,6 +2918,41 @@ class LaserRoutingMixin:
                 self.laser_locality_costs.copy_(self.laser_comm_base_costs)
                 self.laser_locality_costs.div_(quantum).round_()
 
+        # Loud guard: a comm arm whose locality cost vector is inert routes
+        # score-only -- freeze_top_slots/locality_stratified_pool then
+        # concentrate the freed slots on globally popular experts instead of
+        # local ones. This is the silent state behind serving remote
+        # fractions reading ~0.485 against the op's 0.333 on identical
+        # configs. Never fatal: warn and keep serving.
+        if enable_locality and use_all2all_kernels:
+            if not self.laser_locality_enabled:
+                logger.warning(
+                    "[%s] LASER locality requested but the cost vector was "
+                    "not filled at refresh (expert_map missing); comm-aware "
+                    "routing is INERT for this layer.",
+                    self.__class__.__name__,
+                )
+            elif not continuous and not bool(
+                torch.any(self.laser_locality_costs != 0.0).item()
+            ):
+                logger.warning(
+                    "[%s] LASER locality_costs all zero after refresh; "
+                    "comm-aware routing is INERT for this layer.",
+                    self.__class__.__name__,
+                )
+        if os.environ.get("VLLM_LASER_DEBUG_LOCALITY") == "1":
+            logger.info(
+                "[laser-locality] %s enable=%s all2all=%s expert_map=%s "
+                "enabled=%s cost_sum=%.3f tiers=%s",
+                getattr(self, "layer_name", self.__class__.__name__),
+                enable_locality,
+                use_all2all_kernels,
+                expert_map is not None,
+                self.laser_locality_enabled,
+                float(self.laser_locality_costs.sum().item()),
+                self._laser_comm_tiers,
+            )
+
         # Baselines for the tuner's locality_scale arms: pristine copies of
         # the freshly refreshed cost buffers. Reapply the current scale so
         # a mid-run refresh (e.g. an expert-map update) keeps the active
