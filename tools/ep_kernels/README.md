@@ -13,13 +13,66 @@ All scripts accept a positional argument as workspace path for staging the build
 
 ## Usage
 
+`install_python_libraries.sh` installs into the active virtualenv, so activate
+one first — uv's `--system` target on Debian/Ubuntu is a PEP-668 externally
+managed interpreter that refuses installs.
+
 ```bash
+source /path/to/.venv/bin/activate
+
 # for hopper
 TORCH_CUDA_ARCH_LIST="9.0" bash install_python_libraries.sh
 # for datacenter blackwell
 TORCH_CUDA_ARCH_LIST="10.0" bash install_python_libraries.sh
 # for workstation/client blackwell
 TORCH_CUDA_ARCH_LIST="12.0" bash install_python_libraries.sh
+```
+
+### Toolchain requirements
+
+**CUDA 13 is required on glibc >= 2.41.** glibc 2.41 added the C23 `cospi`,
+`sinpi` and `rsqrt` declarations to `<math.h>` carrying `__THROW`, and no CUDA
+12.x release (checked through 12.9 Update 1 / 12.9.86) gives the same names a
+matching exception specifier in `crt/math_functions.h`. Under CUDA 12 every
+translation unit that includes `<cmath>` therefore fails with
+
+```
+bits/mathcalls.h: error: exception specification is incompatible with
+  that of previous function "cospi"
+```
+
+NVIDIA fixed this only in CUDA 13, behind `__NV_GLIBC_PROVIDES_IEC_60559_FUNCS`.
+The script picks a CUDA 13 toolkit automatically, preferring
+`/usr/local/cuda-13.2`, and **overrides an inherited `CUDA_HOME` that points at
+CUDA 12** rather than failing with the error above. Set `EP_CUDA_HOME` to force
+a specific toolkit.
+
+Because DeepEP is a torch extension, torch must be a CUDA 13 build too —
+`torch.utils.cpp_extension` hard-errors on a CUDA major mismatch. The script
+installs `torch==2.9.0+cu130` (plus matching torchvision/torchaudio) when the
+installed torch is still CUDA 12. Note that vLLM's own `.so`s keep working
+across a cu128 → cu130 switch: torch 2.9.0's libtorch ABI is identical between
+the two, so no vLLM rebuild is needed.
+
+NVSHMEM comes from the `nvidia-nvshmem-cu13` wheel rather than a redist tarball
+— the tarball this script used to fetch is only published as a `cuda12`
+archive, and DeepEP resolves NVSHMEM from the Python environment when
+`NVSHMEM_DIR` is unset.
+
+NVSHMEM's `nvshmem_common_ibgda.h` includes `<infiniband/mlx5dv.h>`, which ships
+in `libibverbs-dev`. If that header is missing and you have no root access, the
+script stages the `.deb` into `WORKSPACE/ibverbs` with `apt-get download` +
+`dpkg -x` and puts it on `CPATH`/`LIBRARY_PATH`.
+
+### Single-node runtime note
+
+On a host with IB HCAs but without the IBGDA driver setting from
+`configure_system_drivers.sh`, NVSHMEM fails to bring up the IBGDA transport and
+the process dies during buffer creation. For single-node runs, force NVLink-only
+transport:
+
+```bash
+export NVSHMEM_REMOTE_TRANSPORT=none
 ```
 
 Additional step for multi-node deployment:
