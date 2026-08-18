@@ -43,6 +43,8 @@ import json
 import os
 import re
 import shlex
+import socket
+import time
 import subprocess
 import sys
 from pathlib import Path
@@ -246,6 +248,70 @@ def build_prompts(args: argparse.Namespace) -> None:
               f"({len(payload['warmup'])} warmup, {len(payload['main'])} main)")
 
 
+def wait_for_idle_gpus(
+    timeout: float = 420.0, settle: float = 8.0, max_used_mib: int = 4096
+) -> None:
+    """Block until the GPUs this run owns report almost no memory in use.
+
+    Engine teardown is asynchronous. Under CUDA graphs the stages are quick
+    enough that the next one can start while the previous engine is still
+    releasing, and vLLM then refuses to start at all: "Free memory on device
+    (17.26/139.79 GiB) on startup is less than desired GPU memory utilization".
+    Polling beats a fixed sleep, and only our own devices are consulted --
+    other tenants on this box hold their GPUs indefinitely.
+    """
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    wanted = [d.strip() for d in visible.split(",") if d.strip()]
+    deadline = time.time() + timeout
+    while True:
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=index,memory.used",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, check=True,
+            ).stdout
+        except (OSError, subprocess.CalledProcessError):
+            return  # no nvidia-smi: nothing to wait on
+        used = {}
+        for line in out.strip().splitlines():
+            index, mib = (part.strip() for part in line.split(","))
+            used[index] = int(mib)
+        ours = [used[d] for d in wanted if d in used] or list(used.values())
+        worst = max(ours)
+        if worst <= max_used_mib:
+            time.sleep(settle)
+            return
+        if time.time() >= deadline:
+            print(f"[driver] GPUs still hold {worst} MiB after {timeout:.0f}s; "
+                  "starting anyway")
+            return
+        print(f"[driver] waiting for GPU teardown ({worst} MiB in use)")
+        time.sleep(10.0)
+
+
+def usable_master_port(port: int, span: int = 100, tries: int = 20) -> int:
+    """First port >= `port` this host will let us bind, stepping by `span`.
+
+    When a stage's port is still in TIME_WAIT from the previous stage, vLLM's
+    own recovery ("Address already in use. Retrying with a new port",
+    vllm/config/parallel.py) picks a replacement *independently per rank*, so
+    rank 0 and rank 1 end up on different ports and the stateless rendezvous
+    dies 601 s later with "1/2 clients joined". The driver hands both ranks the
+    same port, so probing here keeps them in agreement.
+    """
+    for attempt in range(tries):
+        candidate = port + attempt * span
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(("127.0.0.1", candidate))
+            except OSError:
+                continue
+        if attempt:
+            print(f"[driver] master port {port} busy; using {candidate}")
+        return candidate
+    raise SystemExit(f"no free master port near {port}")
+
+
 def graphs_enabled(args) -> bool:
     """CUDA graphs on the low-latency backend, eager everywhere else.
 
@@ -274,6 +340,7 @@ def spawn_workers(
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = model_config(args)
     worker_stage = "record" if stage in RECORD_STAGES else "replay"
+    master_port = usable_master_port(args.master_port_base + port_offset)
 
     processes = []
     log_paths = []
@@ -314,7 +381,7 @@ def spawn_workers(
             sys.executable, str(WORKER),
             "--rank", str(rank),
             "--dp-size", str(args.dp_size),
-            "--master-port", str(args.master_port_base + port_offset),
+            "--master-port", str(master_port),
             "--stage", worker_stage,
             "--run-dir", str(args.run_dir),
             "--out-dir", str(out_dir),
@@ -392,6 +459,11 @@ def run_stage(args: argparse.Namespace, stage: str) -> None:
     laser = stage in LASER_STAGES
     profile = stage in REPLAY_TOKENS
     forced = stage in REPLAY_TOKENS
+    # Before nsys, never inside it: polling for teardown under an open
+    # capture session left nsys profiling an idle process for minutes and it
+    # dropped its agent ("Connection to Agent lost"), writing no report.
+    if not args.inner:
+        wait_for_idle_gpus()
     if profile and not args.no_nsys and not args.inner:
         # Re-exec this stage under one nsys session so both DP worker
         # processes share a timebase (required for cross-rank skew).
@@ -429,7 +501,22 @@ def run_stage(args: argparse.Namespace, stage: str) -> None:
             command += ["--post-balance-capacity-factor",
                         str(args.post_balance_capacity_factor)]
         print(f"[driver] nsys wrap: {shlex.join(command[:3])} ...")
-        subprocess.run(command, check=True)
+        # nsys is flaky under back-to-back sessions here: the first profiled
+        # stage of a cell sometimes drops its agent ("Connection to Agent lost
+        # ... 'End of file'") and writes no report at all, which only surfaces
+        # two stages later when the analysis cannot find a trace. Verify the
+        # stage produced one rather than losing the whole cell to it.
+        for attempt in range(1, 7):
+            subprocess.run(command, check=True)
+            try:
+                find_trace(out_dir)
+                return
+            except SystemExit:
+                if attempt == 6:
+                    raise
+                print(f"[driver] {stage}: nsys wrote no trace "
+                      f"(attempt {attempt}/6); retrying")
+                wait_for_idle_gpus()
         return
     port_offset = STAGE_PORT_OFFSET[stage]
     logs = spawn_workers(

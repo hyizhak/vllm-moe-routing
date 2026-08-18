@@ -230,6 +230,17 @@ def main() -> int:
     meta_path = args.out_dir / f"worker_meta.rank{args.rank}.json"
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"[worker{args.rank}] meta -> {meta_path}", flush=True)
+
+    # Let the EngineCore children exit before this process does. Tearing the
+    # interpreter down immediately can kill them mid-flush, and under nsys a
+    # process dying without the agent handshake drops the whole session
+    # ("Connection to Agent lost ... 'End of file'") -- the workers verify
+    # clean but no trace is ever finalized.
+    import gc
+    import time
+    del llm
+    gc.collect()
+    time.sleep(8.0)
     return 0 if check["mismatched_requests"] == 0 else 3
 
 

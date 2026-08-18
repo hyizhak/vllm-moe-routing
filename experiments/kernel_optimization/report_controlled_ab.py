@@ -45,6 +45,19 @@ def cell(d, which):
         out[f"{side}_comm_med"] = st.median(float(r["comm_only_ms"]) for r in dec)
         out[f"{side}_prefill"] = pre[0] if pre else float("nan")
         out[f"{side}_n"] = len(dec)
+        # Per-rank comm medians. Under DeepEP LL the dispatch/combine kernels
+        # spin-wait for the peer, so a rank-work imbalance surfaces as the
+        # FAST rank's comm time: the min-rank median is the traffic-ish
+        # floor, the max-rank median includes the straggler wait. The
+        # critical-rank comm above lands on either arbitrarily when the two
+        # ranks' MoE walls are equal, which makes it direction-noisy.
+        per_rank_comm = sorted(
+            st.median(float(r["comm_only_ms"]) for r in rs
+                      if r["phase"] == "decode")
+            for rs in by_rank.values()
+        )
+        out[f"{side}_comm_lo"] = per_rank_comm[0]
+        out[f"{side}_comm_hi"] = per_rank_comm[-1]
     return out
 
 def pct(a, b):
@@ -75,15 +88,26 @@ for v in variants:
             "step_med_laser_ms": round(c["B_step_med"], 3),
             "comm_med_base_ms": round(c["A_comm_med"], 3),
             "comm_med_laser_ms": round(c["B_comm_med"], 3),
+            "comm_lo_base_ms": round(c["A_comm_lo"], 3),
+            "comm_lo_laser_ms": round(c["B_comm_lo"], 3),
+            "comm_hi_base_ms": round(c["A_comm_hi"], 3),
+            "comm_hi_laser_ms": round(c["B_comm_hi"], 3),
             "moe_delta_pct": round(dm, 2),
             "step_delta_pct": round(ds, 2),
             "comm_delta_pct": round(dc, 2),
+            "comm_lo_delta_pct": round(pct(c["A_comm_lo"], c["B_comm_lo"]), 2),
+            "comm_hi_delta_pct": round(pct(c["A_comm_hi"], c["B_comm_hi"]), 2),
         })
         print(f"{v:11}{lbl:5}{c['A_n']:<5}"
               f"{c['A_prefill']:.0f}/{c['B_prefill']:.0f}".ljust(11)
               + " " * 7
               + f"{c['A_moe_med']:.2f} -> {c['B_moe_med']:.2f}".ljust(20)
               + f"{dm:<+8.1f}{ds:<+8.1f}{dc:<+8.1f}")
+        print(f"{'':16}comm per-rank med lo/hi: "
+              f"A {c['A_comm_lo']:.2f}/{c['A_comm_hi']:.2f} -> "
+              f"B {c['B_comm_lo']:.2f}/{c['B_comm_hi']:.2f}  "
+              f"(lo {pct(c['A_comm_lo'], c['B_comm_lo']):+.1f}%, "
+              f"hi {pct(c['A_comm_hi'], c['B_comm_hi']):+.1f}%)")
         print(f"{'':16}harness mean (incl. prefill): MoE "
               f"{c['mean_moe'][0]:.2f} -> {c['mean_moe'][1]:.2f} "
               f"({pct(*c['mean_moe']):+.1f}%)   step "
