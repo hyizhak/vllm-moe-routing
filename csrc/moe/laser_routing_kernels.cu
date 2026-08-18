@@ -123,22 +123,34 @@ __device__ __forceinline__ int laser_token_node(
 // Noise is in [0, 1), so integer class offsets order the classes strictly and
 // the noise only breaks ties inside a class. The baseline top-k sits highest
 // so the cut can never evict the accuracy anchor.
-__device__ __forceinline__ float laser_stratify_bonus(
+// Locality class for the pool cut, on the two paths that reach it.
+//
+// With per-token locality each token carries its own owner rank, so the class
+// is owner-relative. Without it -- DeepEP and any backend that is not
+// allgather_reducescatter -- every token on this rank is owned BY this rank,
+// so the class is the same for all of them and is already tabulated in
+// locality_costs: this rank's view of every expert, 0 local / 1 intra-node /
+// 2 inter-node under node tiers (0/1 under the binary cost). That is the very
+// vector the assignment cost uses on that path, so the pool then prefers
+// exactly what the selector is about to prefer. Returning 0 here instead --
+// as this did before -- left the cut uniformly random while freezing still
+// pinned the strongest slots, which is strictly worse than not freezing at
+// all: fewer slots free to move and no locality in what they could move to.
+__device__ __forceinline__ float laser_locality_class_bonus(
     const int expert,
-    const int* __restrict__ baseline_idx,
-    const int top_k,
     const int* __restrict__ expert_locality_ranks,
+    const float* __restrict__ locality_costs,
     const int token_owner_rank,
     const int token_node,
     const LaserTokenTierParams& tiers,
     const bool use_token_locality) {
-    for (int i = 0; i < top_k; ++i) {
-        if (baseline_idx[i] == expert) {
-            return 3.0f;
-        }
-    }
     if (!use_token_locality) {
-        return 0.0f;
+        // Ordinal tiers; LaserConfig warns when they are not small ordinals.
+        const float cost = locality_costs[expert];
+        if (cost <= 0.0f) {
+            return 2.0f;
+        }
+        return cost <= 1.0f ? 1.0f : 0.0f;
     }
     const int rank = expert_locality_ranks[expert];
     if (rank == token_owner_rank) {
@@ -149,6 +161,26 @@ __device__ __forceinline__ float laser_stratify_bonus(
         return 1.0f;
     }
     return 0.0f;
+}
+
+__device__ __forceinline__ float laser_stratify_bonus(
+    const int expert,
+    const int* __restrict__ baseline_idx,
+    const int top_k,
+    const int* __restrict__ expert_locality_ranks,
+    const float* __restrict__ locality_costs,
+    const int token_owner_rank,
+    const int token_node,
+    const LaserTokenTierParams& tiers,
+    const bool use_token_locality) {
+    for (int i = 0; i < top_k; ++i) {
+        if (baseline_idx[i] == expert) {
+            return 3.0f;
+        }
+    }
+    return laser_locality_class_bonus(
+        expert, expert_locality_ranks, locality_costs, token_owner_rank,
+        token_node, tiers, use_token_locality);
 }
 
 // Warp-path pool bonus, added onto the C-to-M subsample noise. The
@@ -165,6 +197,7 @@ __device__ __forceinline__ float laser_warp_pool_bonus(
     const int freeze_top_slots,
     const bool stratified_pool,
     const int* __restrict__ expert_locality_ranks,
+    const float* __restrict__ locality_costs,
     const int token_owner_rank,
     const int token_node,
     const LaserTokenTierParams& tiers,
@@ -178,18 +211,9 @@ __device__ __forceinline__ float laser_warp_pool_bonus(
     if (c_idx < top_k) {
         return 3.0f;
     }
-    if (!use_token_locality) {
-        return 0.0f;
-    }
-    const int rank = expert_locality_ranks[expert];
-    if (rank == token_owner_rank) {
-        return 2.0f;
-    }
-    if (tiers.rank_node_ids != nullptr && token_node >= 0 &&
-        tiers.rank_node_ids[rank] == token_node) {
-        return 1.0f;
-    }
-    return 0.0f;
+    return laser_locality_class_bonus(
+        expert, expert_locality_ranks, locality_costs, token_owner_rank,
+        token_node, tiers, use_token_locality);
 }
 
 // Two register-resident words cover the practical EP/DP locality domain while
@@ -739,8 +763,8 @@ __launch_bounds__(
                             value += laser_warp_pool_bonus(
                                 c_idx, idx, top_k, freeze_top_slots,
                                 stratified_pool, expert_locality_ranks,
-                                token_owner_rank, token_node, token_tiers,
-                                use_token_locality);
+                                locality_costs, token_owner_rank, token_node,
+                                token_tiers, use_token_locality);
                         }
                     }
                     my_score[j] = value;
@@ -1720,8 +1744,8 @@ void laserRoutingGeneric(
                 if (stratified_pool) {
                     val += laser_stratify_bonus(
                         idx, baseline_idx, top_k, expert_locality_ranks,
-                        token_owner_rank, token_node, token_tiers,
-                        use_token_locality);
+                        locality_costs, token_owner_rank, token_node,
+                        token_tiers, use_token_locality);
                 }
                 if (val > best_val || (val == best_val && (best_pos < 0 || idx < cand_idx[best_pos]))) {
                     best_val = val;

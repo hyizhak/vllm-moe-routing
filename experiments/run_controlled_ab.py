@@ -379,6 +379,13 @@ def run_stage(args: argparse.Namespace, stage: str) -> None:
             command += ["--laser-m-choices", str(args.laser_m_choices)]
         if args.t_fix is not None:
             command += ["--t-fix", str(args.t_fix)]
+        # Anything that changes the routing rule has to survive the re-exec.
+        # --laser-variant did not, so profiled replays silently ran the default
+        # comm-only arm while the un-wrapped record stage ran the real one.
+        command += ["--laser-variant", args.laser_variant]
+        if args.post_balance_capacity_factor is not None:
+            command += ["--post-balance-capacity-factor",
+                        str(args.post_balance_capacity_factor)]
         print(f"[driver] nsys wrap: {shlex.join(command[:3])} ...")
         subprocess.run(command, check=True)
         return

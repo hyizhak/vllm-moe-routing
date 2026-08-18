@@ -40,15 +40,25 @@ def run_laser_routing(
     capacity_factor: float = 1.0,
     freeze_top_slots: int = 0,
     locality_stratified_pool: bool = False,
+    use_token_locality: bool = True,
+    locality_costs: torch.Tensor | None = None,
 ) -> np.ndarray:
+    """``use_token_locality=False`` is the DeepEP-style static-cost path.
+
+    There every token on a rank is owned by that rank, so the op reads this
+    rank's view of each expert out of ``locality_costs`` (0 local / 1 intra /
+    2 inter) instead of per-token owner ranks.
+    """
     rows, experts = gating.shape
     device = gating.device
     topk_weights = torch.empty((rows, top_k), device=device, dtype=torch.float32)
     topk_ids = torch.empty((rows, top_k), device=device, dtype=torch.int32)
     counts = torch.zeros((experts,), device=device, dtype=torch.float32)
-    # Per-expert costs and loads are unread on this path, but the op still
-    # validates their shape, so one zero vector serves as both pointers.
+    # Loads are unread on this path, but the op still validates their shape.
     unused = torch.zeros((experts,), device=device, dtype=torch.float32)
+    costs = unused if locality_costs is None else locality_costs.to(
+        device=device, dtype=torch.float32
+    )
 
     ops.laser_routing(
         topk_weights=topk_weights,
@@ -56,7 +66,7 @@ def run_laser_routing(
         counts=counts,
         gating_output=gating.contiguous(),
         loads=unused,
-        locality_costs=unused,
+        locality_costs=costs,
         select_noise=gating,
         subsample_noise=subsample_noise,
         top_k=top_k,
@@ -69,7 +79,7 @@ def run_laser_routing(
         is_random_mode=False,
         expert_locality_ranks=expert_ranks,
         token_owner_ranks=token_owner_ranks,
-        use_token_locality=True,
+        use_token_locality=use_token_locality,
         scoring_func=0,
         rank_node_ids=rank_nodes,
         token_tier_local=tiers[0],
