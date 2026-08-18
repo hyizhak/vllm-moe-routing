@@ -24,9 +24,15 @@ Selected settings are in Table 5\. One flag, `comm_tail_only`, implies `comm_cos
 
 **Hardware — differs from the companion report.** This campaign ran on **4× NVIDIA H200 (143 GB)**, two of which were used; GPUs 2–3 carried an unrelated tenant throughout. The companion report's campaign ran on **2× RTX PRO 6000 Blackwell with no NVLink and the two GPUs on different NUMA nodes**, so its DeepEP "intranode" P2P traverses PCIe across the socket interconnect.
 
-That difference dominates every step-time comparison. On the Blackwell box, exposed comm is **35% (deepseek) to 73% (qwen)** of the decode step. On this H200 box the comm share ceiling is **≈16%**. A routing change that removes the same *fraction of comm* therefore converts to a much smaller *fraction of step* here. **Do not read this report's −4.0% step delta against the companion report's −21.5% as a regression** — they are different interconnects.
+That difference dominates every step-time comparison. On the Blackwell box, exposed comm is **35% (deepseek) to 73% (qwen)** of the decode step. On this H200 box the comm share ceiling is **≈16%**. A routing change that removes the same *fraction of comm* therefore converts to a much smaller *fraction of step* here. **Do not read this report's −0.4% step delta against the companion report's −21.5% as a regression** — they are different interconnects, and §6.2 shows the step column cannot even separate the two LASER arms on this box.
 
 **Serving config.** DP=2 \+ EP=2, eager, `dtype=auto` (bf16), `max_model_len=4096`. `gpu_memory_utilization` is 0.9 on deepseek and 0.75–0.8 on qwen, which needs the headroom (it OOM'd mid-MMLU at the deepseek setting). The end-to-end A/B in §6 uses DeepEP **low-latency** (`NVSHMEM_REMOTE_TRANSPORT=none`, required or the LL path segfaults on this box); the companion report used DeepEP high-throughput. LL absolute step times here (≈50 ms MoE, ≈57 ms step) are far above HT on the same workload, consistent with LL being pathologically slow on this hardware. Both arms of every A/B pay it identically, so the paired deltas hold.
+
+**Backend dependence, and a bug it hid.** LASER's locality has two implementations. With `all2all_backend="allgather_reducescatter"` and `dp_size > 1` the op gets **per-token owner ranks** and scores each candidate against its own token's owner. On every other backend — both DeepEP paths included — each rank routes only its own tokens, so the owner is constant and locality comes from `locality_costs`: this rank's view of each expert, 0 local / 1 intra-node / 2 inter-node.
+
+comm-tail's stratified C-to-M cut only implemented the first. On the static-cost path the pool cut fell back to uniform noise while `freeze_top_slots` still pinned the strongest slots — strictly worse than not freezing, since it removes slots the comm cost could have steered and gives the survivors nothing to steer toward. Serving on DeepEP measured comm-tail at 0.485 remote against comm-only's 0.456 and a 0.500 baseline: comm-tail *losing*. The kernel now derives the pool's locality class from `locality_costs` when there is no per-token owner, which is the same vector the assignment cost uses on that path, so the two agree by construction. `verify_static_locality_stratify.py` drives the op both ways: at 2 ranks comm-tail cuts remote traffic **−32.0%** on the static path against **−33.3%** with per-token locality, and at 32 ranks / 8 nodes the inter-node fractions are 0.637 and 0.633.
+
+The routing numbers in §3–5 were produced through the per-token path — the offline driver passes owner ranks directly, and the lm-eval runs use vLLM's default `allgather_reducescatter` backend — so none of them is affected. §6.2 is, and has been remeasured. It carried a second, unrelated defect: `run_controlled_ab.py` rebuilt the argv for its nsys re-exec without forwarding `--laser-variant`, so every *profiled* replay ran the default comm-only arm while the un-wrapped record stage ran the real one — the old cell's `record_laser` log says `comm_tail_only`, its `replay_laser` log says `comm_cost_only`. The earlier table's headline (−4.0% step, −49.3% comm) was therefore comm-only at `t_fix` 0.02, an arm that fails the accuracy bar. Both defects are fixed and the cell was rerun.
 
 **Topology projection.** The hardware is a single node with two ranks, so every multi-node number is a projection. It is a projection with an unusually strong guarantee, established in §2.2: routing decisions come from the production CUDA op with the rank count supplied as data, so an 8/16/32-rank *decision* is exact, not simulated. Only the physical all-to-all is absent, and no number in §3–5 claims to model it.
 
@@ -240,16 +246,27 @@ Canonical bs256 cell via `run_controlled_ab.py`: record tokens once, then replay
 
 Both arms run C=32, M=22, `epsilon_high` 1 on the real 2-rank EP group (no virtual ranks — this is a wall-clock measurement, not a locality projection). They differ only in the routing rule: **comm-only** is `t_fix` 0.3 with no freezing; **comm-tail** is `t_fix` 0.02 with `freeze_top_slots` 4 and the stratified pool. Each figure below is the mean of the forward and reversed directions.
 
-**Table 7\.** Decode medians on the critical rank, LASER versus the top-k baseline replay.
+**Table 7\.** Decode medians on the critical rank, LASER versus the top-k baseline replay, mean of the forward and reversed directions. From [`ab_decode_medians.csv`](ab_decode_medians.csv).
 
 | Arm | MoE wall | Step wall | Communication time |
 | :---- | :---- | :---- | :---- |
-| comm-only | −0.7% | −0.7% | −15.3% |
-| comm-tail | **−4.5%** | **−4.0%** | **−49.3%** |
+| comm-only, `t_fix` 0.3 | −0.7% | −0.7% | −15.3% |
+| comm-tail, `t_fix` 0.02, freeze 4 | −0.5% | −0.4% | **−21.4%** |
 
-Forward and reversed agree within 0.4pp for both arms. comm-tail is ≈**6× the step-time win**, and the comm column is the mechanism: it halves pure communication time where comm-only shaves 15%.
+**Against the projection.** This cell is 2 ranks on one node, so the 27.7% inter-node figure cannot appear in it — the comparable projection is the same 2-rank topology on the static-cost path, all 27 layers:
 
-A 49% comm cut converts to only 4% of step wall because dispatch and combine largely overlap compute here, so most of the saving lands in the bubble rather than on the critical path — consistent with the ≈16% comm-share ceiling on this box (§2). And this is a single node with two ranks, so **none** of the 27.7% inter-node reduction can appear: **−4.0% is the floor, not the expected gain.** On an interconnect where comm is 35–73% of the step, as in the companion report, the same fractional comm reduction converts to a much larger step delta.
+| Arm | Projected: remote assignments | Projected: tokens touching a peer | Measured: comm time |
+| :---- | :---- | :---- | :---- |
+| comm-only | −23.3% | −18.9% | −15.3% |
+| comm-tail | −33.8% | −4.9% | −21.4% |
+
+Three things to read off it.
+
+**Comm time tracks assignments, not tokens.** Under DeepEP LL a token that keeps even one remote expert still has to reach that peer, so the token-level column is the pessimistic model — and it is badly wrong for comm-tail, predicting −4.9% where −21.4% was measured. The assignment-level column predicts the ordering and roughly the magnitude of both arms.
+
+**Roughly two thirds of a traffic cut converts.** −23.3% traffic → −15.3% comm and −33.8% → −21.4%, a ratio of 0.66 and 0.63. The rest is fixed: the mislabeled run this table replaces (§2) happened to measure the *unfrozen* pool at `t_fix` 0.02, which the projection puts at −99.5% remote assignments, and it still only reached −49.3% comm time. **On this backend about half of LL communication time is a floor that no routing change can touch**, and the variable half converts at ≈2/3.
+
+**Step wall cannot separate the arms here.** −0.7% against −0.4% is a 0.3pp gap, and the forward/reversed spread within each arm is 0.3pp and 0.1pp. With comm at ≈16% of the step on this box (§2), comm-tail's extra 6pp of comm reduction is worth ~1% of step — under the noise. The comm column is the only one that resolves the two arms, and comm-tail wins it by 40%.
 
 ### 6.3 Reading the harness mean
 
@@ -259,7 +276,7 @@ A 49% comm cut converts to only 4% of step wall because dispatch and combine lar
 
 ## 7\. Limits
 
-- **Traffic, not latency.** §3–5 are routing-decision counts from exact replay. What a 27.7% inter-node reduction converts to depends on an interconnect not measured here; the only latency figure is single-node (§6.2).
+- **Traffic, not latency.** §3–5 are routing-decision counts from exact replay. What a 27.7% inter-node reduction converts to depends on an interconnect not measured here; the only latency figure is single-node (§6.2), where the projection's traffic cut converted at ≈2/3 into communication time and not at all into a resolvable step-time difference. Nothing here measures a cross-node fabric.
 - **Three modelled inputs.** One linear owner per expert; round-robin token-to-rank assignment, which removes the scheduler as a confounder but also removes real arrival skew; and logits from vanilla inference, so a LASER expert swap never changes a later layer's hidden state. None is large-rank-specific — they bias the 2-rank point identically — but all three move absolute numbers.
 - **Placement is untouched and dominates.** Every number is conditional on linear placement, which also produces the baseline EP-rank load imbalance — max rank load / mean rank load — of 1.98 (deepseek) and 3.55 (qwen) at 32 ranks. Popularity-aware placement or replication would change §3.2's arithmetic at the root: a replicated expert is local to every node holding a copy. LASER cannot currently express replication — the expert→rank map is one owner per expert, so it is blind to EPLB replicas.
 - **Two models, one logit source.** Mixtral excluded as degenerate above 8 ranks; router logits are HumanEval captures.
@@ -281,6 +298,7 @@ A 49% comm cut converts to only 4% of step wall because dispatch and combine lar
 - `experiments/scalability_simulation/sweep_hier_locality_scaling.py` → `results/hier_locality_scaling/hier_scaling.csv` (Table 3\)
 - `experiments/scalability_simulation/simulate_topology_matrix.py` → `results/topology_matrix_4gpn/` (pb-only and comm-only across the same topologies)
 - `experiments/scalability_simulation/pool_stats_all_layers.py` → `results/pool_stats_all_layers/pool_stats.csv` (Table 2, Figure 1) — qualified pool, pool after the C cap, same-node choices and the achieved-vs-oracle bound at each `t_fix`, over every layer
+- `experiments/kernel_optimization/verify_static_locality_stratify.py` — comm-tail on both locality implementations (per-token owners vs the static cost vector), the check that the DeepEP path routes as the projection says
 - `experiments/scalability_simulation/verify_pool_rules.py` — one entry per lm-eval arm; the source for Table 5's Cut column and `SIM_CUT` in `pool_rule_verdict.py`
 
 **Accuracy (§5)**

@@ -89,17 +89,23 @@ def main() -> None:
         freeze = min(max(int(round(0.75 * top_k)), 1), top_k - 1)
         print(f"\n=== {model}: top-{top_k}, comm-tail freezes {freeze} ===\n")
         header = (f"{'topology':20}{'locality':12}{'arm':11}"
-                  f"{'remote':10}{'inter-node':12}{'vs top-k':10}")
+                  f"{'remote':10}{'inter-node':12}{'vs top-k':10}"
+                  f"{'tokens off-rank':17}")
         print(header)
         print("-" * len(header))
 
         for label, ranks, gpn in TOPOLOGIES:
             for token_locality in (True, False):
                 base_remote = None
-                for arm, t_fix, frz in (("topk", None, 0),
-                                        ("comm", args.comm_t_fix, 0),
-                                        ("comm-tail", args.tail_t_fix, freeze)):
-                    acc = np.zeros(3)
+                for arm, t_fix, frz in (
+                        ("topk", None, 0),
+                        ("comm", args.comm_t_fix, 0),
+                        # Unfrozen at the comm-tail threshold: fails accuracy,
+                        # but it is the arm a mislabeled A/B once measured, and
+                        # it bounds what traffic reduction alone can buy.
+                        ("comm-wide", args.tail_t_fix, 0),
+                        ("comm-tail", args.tail_t_fix, freeze)):
+                    acc = np.zeros(4)
                     for index, record, values in launches:
                         experts = int(record["experts"])
                         probs = core.probabilities(
@@ -156,13 +162,17 @@ def main() -> None:
                                 ),
                             )
                         dest = expert_ranks[ids]
-                        acc[0] += float(
-                            np.mean(dest != sources[:, None])) * n
+                        off_rank = dest != sources[:, None]
+                        acc[0] += float(np.mean(off_rank)) * n
                         acc[1] += float(np.mean(
                             rank_nodes[dest] != rank_nodes[sources][:, None]
                         )) * n
-                        acc[2] += n
-                    a = acc / acc[2]
+                        # A token is dispatched to a peer once, however many of
+                        # its experts live there, so this is the token-level
+                        # view of the same traffic.
+                        acc[2] += float(np.mean(off_rank.any(axis=1))) * n
+                        acc[3] += n
+                    a = acc / acc[3]
                     if base_remote is None:
                         base_remote = a[0]
                     delta = (
@@ -171,7 +181,8 @@ def main() -> None:
                     )
                     print(f"{label:20}"
                           f"{'per-token' if token_locality else 'static':12}"
-                          f"{arm:11}{a[0]:<10.4f}{a[1]:<12.4f}{delta:<10}")
+                          f"{arm:11}{a[0]:<10.4f}{a[1]:<12.4f}{delta:<10}"
+                          f"{a[2]:<17.4f}")
             print()
 
 
