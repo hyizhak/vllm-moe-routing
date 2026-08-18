@@ -8,8 +8,8 @@ Scalability analysis and design rationale for **LASER comm-tail**, a comm-aware 
 
 ## 1\. Summary
 
-- **LASER comm's inter-node reduction decays with node count**, halving per doubling: 23.1% → 13.1% → 5.8% at 2 → 4 → 8 nodes (deepseek, 4 GPUs/node). This is not a tuning miss. At the served `t_fix = 0.3` the score threshold admits only **9.0 of deepseek's 64 experts**, leaving **1.05 same-node choices** per token against 6 slots to fill. The greedy selector already achieves the exact oracle bound for that pool, so no selection change can help.
-- **At the served setting the binding constraint is `t_fix`, not `m_choices`** — the qualified pool (9.0) is smaller than M, so the C-to-M cut drops nothing. Confirmed two ways: achieved inter-node fraction equals the oracle bound at every `t_fix` on the sweep, and toggling `minimize_fanout` produces bit-identical output. **Loosen `t_fix` and the ceiling becomes `max_candidates`:** even at `t_fix = 0` the pool yields only **2.74 same-node choices against 6 slots** (Figure 1).
+- **LASER comm's inter-node reduction decays with node count**, halving per doubling: 23.1% → 13.1% → 5.8% at 2 → 4 → 8 nodes (deepseek, 4 GPUs/node). This is not a tuning miss. At the served `t_fix = 0.3` the score threshold admits only **9.0 of deepseek's 64 experts**, leaving **1.05 same-node choices** — pool entries on the token's own node — per token against 6 slots to fill. The greedy selector already achieves the exact oracle bound for that pool, so no selection change can help.
+- **At the served setting the binding constraint is `t_fix`, not `m_choices`** — the qualified pool (9.0) is smaller than `m_choices` (M=22), so the C-to-M cut drops nothing. Confirmed two ways: achieved inter-node fraction equals the oracle bound at every `t_fix` on the sweep, and toggling `minimize_fanout` produces bit-identical output. **Loosen `t_fix` and the ceiling becomes `max_candidates`:** even at `t_fix = 0` the pool yields only **2.74 same-node choices against 6 slots** (Figure 1).
 - **A node owns `1/nodes` of the experts, independent of node size.** Sweeping GPUs-per-node over 2/4/8/16 at fixed node count leaves the cut flat to within noise (23.3/23.1/23.2/23.1% at 2 nodes). Only node *count* moves it.
 - **comm-tail holds the gain roughly flat** — 33.0% → 31.1% → 27.7% at 2 → 4 → 8 nodes — by pinning the strongest `0.75 × top_k` slots to native routing and spending the freed accuracy budget on a much wider, locality-stratified pool. The gap versus LASER comm widens from 1.4× at 2 nodes to **4.8×** at 8 nodes (Figure 2).
 - **At equal lm-eval accuracy.** Worst-task delta versus vanilla is −0.021 (deepseek) and −0.013 (qwen) across five tasks, against a 0.03 absolute bar; today's comm arm sits at −0.022 and −0.015.
@@ -26,21 +26,48 @@ Selected settings are in Table 5\. One flag, `comm_tail_only`, implies `comm_cos
 
 That difference dominates every step-time comparison. On the Blackwell box, exposed comm is **35% (deepseek) to 73% (qwen)** of the decode step. On this H200 box the comm share ceiling is **≈16%**. A routing change that removes the same *fraction of comm* therefore converts to a much smaller *fraction of step* here. **Do not read this report's −4.0% step delta against the companion report's −21.5% as a regression** — they are different interconnects.
 
-**Serving config.** DP=2 \+ EP=2, eager. The end-to-end A/B in §6 uses DeepEP **low-latency** (`NVSHMEM_REMOTE_TRANSPORT=none`, required or the LL path segfaults on this box); the companion report used DeepEP high-throughput. LL absolute step times here (≈50 ms MoE, ≈57 ms step) are far above HT on the same workload, consistent with LL being pathologically slow on this hardware. Both arms of every A/B pay it identically, so the paired deltas hold.
+**Serving config.** DP=2 \+ EP=2, eager, `dtype=auto` (bf16), `max_model_len=4096`. `gpu_memory_utilization` is 0.9 on deepseek and 0.75–0.8 on qwen, which needs the headroom (it OOM'd mid-MMLU at the deepseek setting). The end-to-end A/B in §6 uses DeepEP **low-latency** (`NVSHMEM_REMOTE_TRANSPORT=none`, required or the LL path segfaults on this box); the companion report used DeepEP high-throughput. LL absolute step times here (≈50 ms MoE, ≈57 ms step) are far above HT on the same workload, consistent with LL being pathologically slow on this hardware. Both arms of every A/B pay it identically, so the paired deltas hold.
 
-**Topology projection.** The hardware is a single node with two ranks, so every multi-node number is a projection. It is a projection with an unusually strong guarantee, established in §2.1: routing decisions come from the production CUDA op with the rank count supplied as data, so an 8/16/32-rank *decision* is exact, not simulated. Only the physical all-to-all is absent, and no number in §3–5 claims to model it.
+**Topology projection.** The hardware is a single node with two ranks, so every multi-node number is a projection. It is a projection with an unusually strong guarantee, established in §2.2: routing decisions come from the production CUDA op with the rank count supplied as data, so an 8/16/32-rank *decision* is exact, not simulated. Only the physical all-to-all is absent, and no number in §3–5 claims to model it.
 
-**Models.** deepseek-moe-16b-chat (top-6-of-64, C=32) and Qwen3-30B-A3B (top-8-of-128, C=32). Mixtral is excluded: 8 experts is degenerate above 8 ranks. Router logits are captured from vanilla HumanEval inference; lm-eval spans gsm8k, arc_easy, arc_challenge, mmlu, humaneval_instruct.
+**Models.** `deepseek-ai/deepseek-moe-16b-chat` — 64 routed experts, top-6, softmax scoring, 27 MoE layers (layer 1 is dense) — and `Qwen/Qwen3-30B-A3B` — 128 routed experts, top-8, softmax scoring, 48 MoE layers. Both run `max_candidates` C=32. `mistralai/Mixtral-8x7B-Instruct-v0.1` is excluded: 8 experts is degenerate above 8 ranks, since every rank then owns at most one.
+
+**"Vanilla" and "top-k"** both mean LASER disabled — the model's own router, unmodified. Every delta in this report is against that.
+
+**Where the router logits come from.** A vanilla (LASER-off) serving run over **HumanEval's 164 problems** with the routing hook capturing each MoE layer's gating logits to `experiments/scalability_simulation/score_traces/humaneval/<model>/`. §3–5 replay those captures: for each MoE layer, its widest prefill launch, subsampled to 1024 token rows on an even stride. HumanEval was chosen because it produced the lowest baseline remote fraction of the tasks tried, so it is the least favourable case for a locality-aware router.
 
 **Layer coverage.** Every routing number in §3–5 averages **all MoE layers** — 27 on deepseek, 48 on qwen — taking each layer's widest prefill launch and subsampling it to 1024 rows. An earlier pass used only the first 8 layers and was biased in both directions: it understated deepseek's pool (7.7 qualified experts against 9.0 over all layers) and overstated qwen's (13.5 against 11.4), which moved the served arm's measured cut by up to 2.4 points.
 
-**Topologies.** 4 GPUs per node across 1, 2, 4 and 8 nodes (4, 8, 16, 32 EP ranks). Expert placement is one linear owner per expert; token owner ranks are assigned round robin.
+**Topologies.** 4 GPUs per node across 1, 2, 4 and 8 nodes (4, 8, 16, 32 EP ranks). Expert placement is one linear owner per expert — expert *e* lives on rank `floor(e * ranks / experts)` — and token owner ranks are assigned round robin, with the offline replay seeded at 20260710 so every arm sees the identical owner assignment and subsample noise.
 
-### 2.1 The simulator is validated against the production op
+### 2.1 Every knob, and which ones move
+
+Held fixed across every arm in this report:
+
+| Setting | Value | Why it is not a variable |
+| :---- | :---- | :---- |
+| `epsilon_high` | 1 | LASER's skip-if-sharp gate. At 1 it never skips, so every token is routed by the rule under test and `t_fix` alone sets the pool. |
+| `max_candidates` (C) | 32 | The warp fast path's cap; wider falls to the generic kernel at 10–21× the routing cost (§7). |
+| `locality_bias` | 5.0 | Remote-expert penalty for the binary cost. Inert under node tiers, which order candidates lexicographically instead. |
+| `minimize_fanout` | true | Charges a token for opening a new remote *rank*. Bit-identical output at the served pool (§3.1); it only bites once a token has several local options. |
+| `comm_cost_tiers` | local 0, intra\_node 1, inter\_node 2 | The multi-node default. `LASER_COMM_TIER_SEPARATION` = 8.0 in the sort key makes tier strictly dominate score. |
+| `comm_virtual_ranks` / `comm_virtual_gpus_per_node` | 32 / 4 | lm-eval only (§5): routes as if on 8 nodes while serving on 2 GPUs, so accuracy is measured under the locality pressure of the target deployment. Not used for the §6.2 wall-clock A/B. |
+| post-balancing | off | This report is the comm family only; the load variant is out of scope. |
+
+What varies, and where:
+
+| Knob | Values | Set by |
+| :---- | :---- | :---- |
+| `t_fix` | 0.3 served; 0.02–0.15 for comm-tail; 0 in the §3.1 sweep | the arm |
+| `m_choices` (M) | 22 everywhere except the two M=32 arms in Table 6 | the arm |
+| `freeze_top_slots` | 0 for comm; `round(0.75 × top_k)` = 4 deepseek / 6 qwen for comm-tail | `comm_tail_only` default |
+| `locality_stratified_pool` | off for comm, on for comm-tail | `comm_tail_only` implies it |
+
+### 2.2 The simulator is validated against the production op
 
 A routing decision is a pure function of the router logits, the expert→EP-rank map, and each token's owner rank. `torch.ops._moe_C.laser_routing` takes all three as plain data, so it reproduces an arbitrary-rank decision on one GPU and becomes the ground truth for the offline replay. Both sides were fed identical dense subsample noise, so any disagreement is routing logic rather than RNG.
 
-**Table 1\.** Offline replay versus the production op, by rank count.
+**Table 1\.** Offline replay versus the production op, by rank count. `pb-only` is the post-balancing variant — out of scope for this report, included because the same replay covers it and its contract is what the check exercises.
 
 | Arm | Comparison | 2 | 4 | 8 | 16 | 32 |
 | :---- | :---- | :---- | :---- | :---- | :---- | :---- |
@@ -94,7 +121,7 @@ Rows are flat; columns halve. For deepseek at `t_fix = 0.3` the pool holds 8.9 c
 
 ### 3.3 Flat cost has a harder ceiling than node-tiered cost
 
-A binary local/remote cost can only make a token's *own rank* cheap, so its ceiling is `1/ranks`: it decays to 1.4% at 32 ranks regardless of pool tuning. Node-tiered cost converts inter-node traffic into intra-node traffic instead, which is the hop that actually costs. Measured on the same pool at 8 nodes: flat cuts 1.3% where tiers cut 5.8%; at 2 nodes, 5.9% versus 23.1%.
+A binary local/remote cost can only make a token's *own rank* cheap, so its ceiling is `1/ranks`: it decays to 1.3% at 32 ranks regardless of pool tuning. Node-tiered cost converts inter-node traffic into intra-node traffic instead, which is the hop that actually costs. Measured on the same pool at 8 nodes: flat cuts 1.3% where tiers cut 5.8%; at 2 nodes, 5.9% versus 23.1%.
 
 Both comm arms therefore now **default to node tiers whenever the EP group spans more than one node**. A single node keeps the binary cost, which is not an approximation — with one node `inter_node` can never apply, so `{local: 0, intra_node: 1}` *is* the binary cost. Returning no tiers there keeps single-node deployments on the exact previous path and skips the node-id lookup.
 
@@ -106,9 +133,9 @@ comm-tail makes three changes to the comm arm, all inside the CUDA op:
 
 1. **Freeze the strongest slots.** `freeze_top_slots` pins the leading `round(0.75 × top_k)` slots to native routing. Swapping slot 1 costs far more score mass than swapping slot 6, but a single `t_fix` charges them the same, which forces the threshold to stay tight for everyone.
 2. **Loosen the threshold** to `t_fix` 0.02–0.05 for the remaining slots, now that the frozen slots bound the damage.
-3. **Stratify the C-to-M cut** toward the token's own node, anchoring the baseline top-k. Every candidate has already cleared `t_fix`, so which of them survive the M-cut is free accuracy-wise; the default uniform noise discards that locality information.
+3. **Stratify the C-to-M cut** toward the token's own node: when the pool is trimmed from C=32 to M=22, same-node candidates are favoured for the surviving slots instead of being dropped by uniform random noise. Every candidate has already cleared `t_fix`, so which of them survive the cut is free accuracy-wise — and with the frozen slots holding the score mass, the survivors are exactly what the tail has left to choose from.
 
-**Table 4\.** comm-tail vs LASER comm across topologies. 4 GPUs/node, M=22, both arms on the node-tiered cost, comm at `t_fix` 0.3 and comm-tail at `t_fix` 0.02. Every assignment from the production op, over **all MoE layers** (deepseek 27, qwen 48). Mass is selected router probability mass relative to native top-k; retention is the share of native top-k experts kept.
+**Table 4\.** comm-tail vs LASER comm across topologies. 4 GPUs/node, M=22, both arms on the node-tiered cost, comm at `t_fix` 0.3 and comm-tail at `t_fix` 0.02. Every assignment from the production op, over **all MoE layers** (deepseek 27, qwen 48). Inter-node is the share of (token, expert) assignments crossing a node boundary; node fan-out is the number of distinct nodes a token dispatches to, i.e. its all-to-all peer breadth; remote is the share landing off the token's own rank, node-local or not. Mass is selected router probability mass relative to native top-k; retention is the share of native top-k experts kept.
 
 | Model | Nodes | Arm | Inter-node | Cut vs top-k | Node fan-out | Remote | Mass | Retention |
 | :---- | :---- | :---- | :---- | :---- | :---- | :---- | :---- | :---- |
@@ -131,7 +158,7 @@ comm-tail makes three changes to the comm arm, all inside the CUDA op:
 
 ![](figures/fig2_scaling_cut.png)
 
-**Figure 2\.** Inter-node traffic cut against node count, from Table 4. The comm arm (orange) halves per doubling on both models; comm-tail (blue) stays near-flat, so the gap widens from parity at 2 nodes to 8× at 8 nodes on deepseek. Solid lines are deepseek, dashed qwen. The 1-node point is omitted: with one node there is no inter-node traffic to cut.
+**Figure 2\.** Inter-node traffic cut against node count, from Table 4. The comm arm (orange) halves per doubling on both models; comm-tail (blue) stays near-flat, so the gap widens from 1.4× at 2 nodes to 4.8× at 8 nodes on deepseek. Solid lines are deepseek, dashed qwen. The 1-node point is omitted: with one node there is no inter-node traffic to cut.
 
 **The scaling behaviour inverts.** LASER comm decays 23.1 → 13.1 → 5.8%; comm-tail holds 33.0 → 31.1 → 27.7%. That flatness, not the headline number, is the argument for the variant: comm-tail is what makes locality routing survive scale-out.
 
@@ -147,7 +174,9 @@ comm-tail makes three changes to the comm arm, all inside the CUDA op:
 
 ## 5\. Accuracy
 
-Mass and retention are proxies; the bar is lm-eval. Seventeen arms were run across five tasks against a bar of **0.03 absolute on every task**, not the mean. Both arms of each A/B route against the same virtual 32-rank / 8-node locality partition (`comm_virtual_ranks`), so they face identical locality pressure — without it, an ep_size-2 box leaves half the experts local, routing barely deviates from top-k, and the eval passes trivially while saying nothing about the target deployment.
+Mass and retention are proxies; the bar is lm-eval. Seventeen arms were run across five tasks against a bar of **0.03 absolute on every task**, not the mean.
+
+**Eval protocol.** lm-evaluation-harness against a live vLLM server, **0-shot** on every task, `batch_size=auto`, no sample limit, 128 concurrent requests on deepseek and 32–64 on qwen (the same OOM headroom), with the task-specific system prompts in `lm-eval/configs/pool-rules/*.yaml` (answer-letter-only for the multiple-choice tasks, step-by-step-then-final-number for gsm8k). Tasks and metrics: **gsm8k** `exact_match` (flexible-extract, 1319 items), **arc_easy** / **arc_challenge** / **mmlu** `acc`, **humaneval_instruct** `pass@1`. A "worst Δ" of 0.0205 means the worst of those five metrics fell 2.05 points versus vanilla. Both arms of each A/B route against the same virtual 32-rank / 8-node locality partition (`comm_virtual_ranks`), so they face identical locality pressure — without it, an ep_size-2 box leaves half the experts local, routing barely deviates from top-k, and the eval passes trivially while saying nothing about the target deployment.
 
 **Table 5\.** Selected arms. Percentage-point deltas versus vanilla top-k. Cut is the 8-node inter-node reduction over all layers, from `verify_pool_rules.py`.
 
@@ -178,7 +207,7 @@ Freezing *half* of `top_k` also passes, but needs `t_fix` 0.15 and yields less: 
 
 **LASER arms are not reproducible run to run.** The C-to-M subsample noise comes from a device counter consumed per launch, and lm-eval batches requests concurrently, so launch composition — and therefore routing — differs between runs. deepseek `freeze 4 · t_fix 0.10` was run twice under identical settings and **the verdict flipped**: worst-task 0.0341 (reject) then 0.0220 (accept), driven by gsm8k 39.50 → 40.71 and humaneval 40.24 → 46.95. The reported figure for that arm is the second run; the first is superseded and no longer in the results tree. A gsm8k-only repeat of the served `t_fix 0.3` arm moves the same way, 40.71 → 42.23.
 
-The four recommended arms clear at −0.013 to −0.021 and survive that. Verdicts within ≈1pp of the line do not: freeze 5 · `t_fix` 0.05 at 0.0307 "rejected" and freeze 4 · `t_fix` 0.15 at 0.0274 "accepted" are indistinguishable. The `freeze 4 · t_fix 0.10` repeat above is the clean demonstration — it also removes the sweep's one inversion, where a *more* protective setting appeared to score worse than a less protective one. Deciding marginal cases needs repeats and a comparison of means, or an explicit host-seeded noise tensor for evaluation.
+The four recommended arms clear at −0.013 to −0.021 and survive that. Verdicts within ≈1pp of the line do not: qwen's freeze 5 · `t_fix` 0.05 at 0.0307 "rejected" and qwen's freeze 4 · `t_fix` 0.15 at 0.0274 "accepted" are indistinguishable. The `freeze 4 · t_fix 0.10` repeat above is the clean demonstration — it also removes the sweep's one inversion, where a *more* protective setting appeared to score worse than a less protective one. Deciding marginal cases needs repeats and a comparison of means, or an explicit host-seeded noise tensor for evaluation.
 
 ---
 
@@ -203,11 +232,13 @@ Setting `m_choices = max_candidates` skips the C-to-M subsample stage entirely, 
 
 **Benchmark method matters here.** Driving these with `torch.randn` gating is wrong: a random gating distribution is far flatter than a real one, so many more experts clear `t_fix`, which changes how much work the kernel does and even which code path runs. Repeat runs of one configuration disagreed by 15% before the harness was switched to replaying captured logits.
 
-Kernel optimizations landed alongside this work also speed up the *shipped* arms, with no rule change: comm-only 65.3 → 58.0 µs (deepseek) and 64.5 → 55.4 (qwen); pb-only 155.5 → 125.6 and 272.2 → 206.3.
+Kernel optimizations landed alongside this work also speed up the *shipped* arms, with no rule change — the arrow is the pre-optimization kernel → the kernel measured here, same arm and same settings: comm-only 65.3 → 58.0 µs (deepseek) and 64.5 → 55.4 (qwen); pb-only 155.5 → 125.6 and 272.2 → 206.3.
 
 ### 6.2 End-to-end, controlled A/B
 
-Canonical bs256 cell via `run_controlled_ab.py`: record tokens once, then replay baseline and LASER against those *fixed* tokens under Nsight, both directions, paired interval analysis. deepseek / gsm8k / M=22, DeepEP low-latency.
+Canonical bs256 cell via `run_controlled_ab.py`: record tokens once, then replay baseline and LASER against those *fixed* tokens under Nsight, both directions, paired interval analysis. deepseek / gsm8k / batch 256 / 256 max new tokens, 257 decode steps per direction, DeepEP low-latency.
+
+Both arms run C=32, M=22, `epsilon_high` 1 on the real 2-rank EP group (no virtual ranks — this is a wall-clock measurement, not a locality projection). They differ only in the routing rule: **comm-only** is `t_fix` 0.3 with no freezing; **comm-tail** is `t_fix` 0.02 with `freeze_top_slots` 4 and the stratified pool. Each figure below is the mean of the forward and reversed directions.
 
 **Table 7\.** Decode medians on the critical rank, LASER versus the top-k baseline replay.
 
@@ -230,7 +261,7 @@ A 49% comm cut converts to only 4% of step wall because dispatch and combine lar
 
 - **Traffic, not latency.** §3–5 are routing-decision counts from exact replay. What a 27.7% inter-node reduction converts to depends on an interconnect not measured here; the only latency figure is single-node (§6.2).
 - **Three modelled inputs.** One linear owner per expert; round-robin token-to-rank assignment, which removes the scheduler as a confounder but also removes real arrival skew; and logits from vanilla inference, so a LASER expert swap never changes a later layer's hidden state. None is large-rank-specific — they bias the 2-rank point identically — but all three move absolute numbers.
-- **Placement is untouched and dominates.** Every number is conditional on linear placement, which also produces the baseline imbalance (1.98 deepseek, 3.55 qwen at 32 ranks). Popularity-aware placement or replication would change §3.2's arithmetic at the root: a replicated expert is local to every node holding a copy. LASER cannot currently express replication — the expert→rank map is one owner per expert, so it is blind to EPLB replicas.
+- **Placement is untouched and dominates.** Every number is conditional on linear placement, which also produces the baseline EP-rank load imbalance — max rank load / mean rank load — of 1.98 (deepseek) and 3.55 (qwen) at 32 ranks. Popularity-aware placement or replication would change §3.2's arithmetic at the root: a replicated expert is local to every node holding a copy. LASER cannot currently express replication — the expert→rank map is one owner per expert, so it is blind to EPLB replicas.
 - **Two models, one logit source.** Mixtral excluded as degenerate above 8 ranks; router logits are HumanEval captures.
 - **The next ceiling is C, not `t_fix`.** With `t_fix` no longer binding and M at 32, the constraint becomes `max_candidates = 32`: the pool is the top 32 experts by score, of which 4.00 are node-local at 8 nodes — measured, Table 2 — and 2.74 survive the C-to-M cut at M=22, still short of `top_k = 6`. The warp fast path caps C at 32 and anything wider falls to the generic kernel at 10–21× routing cost. Breaking through means making the *C extraction* locality-aware rather than stratifying only the C-to-M cut.
 - **pb-only remains the most expensive arm** at 126–206 µs against comm-only's 55–58, with placement at 74–78% of it. A warp-per-token placement rewrite cut that from 212 to 97 µs and passed every unit test, but degraded rebalancing quality badly (32-rank imbalance drifting 2.24 from the reference instead of 0.03) because spreading a token across a warp changes the order in which tokens claim rank capacity. Reverted. The unit tests check the capacity contract and conservation, not balance quality, so the paired replay is the gate for any retry.
@@ -239,7 +270,7 @@ A 49% comm cut converts to only 4% of step wall because dispatch and combine lar
 
 ## 8\. Artifacts & reproduction
 
-**Validation (§2.1)**
+**Validation (§2.2)**
 
 - `experiments/scalability_simulation/validate_kernel_vs_replay.py` → `results/kernel_validation/REPORT.md`
 - `experiments/scalability_simulation/kernel_replay_core.py`, `kernel_driver.py` — kernel-faithful replay primitives and the offline op driver
