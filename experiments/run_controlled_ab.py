@@ -141,6 +141,13 @@ def parse_args() -> argparse.Namespace:
                                  "deepep_low_latency"),
                         help="DeepEP all2all kernel family (LL for the "
                         "low-latency machines; both emit the sidecar).")
+    parser.add_argument(
+        "--cudagraphs", choices=("auto", "on", "off"), default="auto",
+        help="auto: graphs on the low-latency backend, eager elsewhere. "
+             "LL is a graph-capture decode path, so measuring it eager "
+             "inflates step wall; HT keeps eager, which is what its "
+             "per-kernel attribution was validated against.",
+    )
     parser.add_argument("--master-port-base", type=int, default=13245)
     parser.add_argument("--no-nsys", action="store_true",
                         help="Run measurement stages without nsys (debug).")
@@ -239,6 +246,21 @@ def build_prompts(args: argparse.Namespace) -> None:
               f"({len(payload['warmup'])} warmup, {len(payload['main'])} main)")
 
 
+def graphs_enabled(args) -> bool:
+    """CUDA graphs on the low-latency backend, eager everywhere else.
+
+    LL is built for graph-captured decode: run eager it pays a host launch per
+    kernel per step, which inflates step wall and shrinks comm's share of it.
+    High-throughput keeps eager, which is the configuration its per-kernel
+    attribution was validated against and what the companion report used.
+    """
+    if args.cudagraphs == "on":
+        return True
+    if args.cudagraphs == "off":
+        return False
+    return "low_latency" in args.all2all_backend
+
+
 def spawn_workers(
     args: argparse.Namespace,
     stage: str,
@@ -266,7 +288,24 @@ def spawn_workers(
         if profile:
             env["VLLM_MOE_NSYS_PROFILE"] = "1"
             env["VLLM_TORCH_CUDA_PROFILE"] = "1"
-            env["VLLM_DEEPEP_HT_STATS_DIR"] = str(out_dir / "ht_sidecar")
+            if graphs_enabled(args):
+                # Kernels launched from a captured graph carry no enclosing
+                # phase NVTX, so the analyzer links CUDA_GRAPH_NODE_EVENTS to
+                # the NVTX ranges active when each node was *created*. That
+                # join only exists if nsys is capturing during graph capture.
+                # Without it every MoE interval reads 0.00 ms.
+                env["VLLM_MOE_NSYS_CAPTURE_GRAPHS"] = "1"
+                # The DeepEP stats sidecar polls its staging events from the
+                # host (cudaEventQuery), which is illegal while a stream is
+                # capturing and invalidates the capture outright -- the engine
+                # then dies with cudaErrorStreamCaptureInvalidated. Its output
+                # is per-step dispatch/combine counts; every timing the paired
+                # analysis reports comes from the nsys trace, so dropping it
+                # under capture costs counts, not milliseconds.
+                print("[driver] cudagraphs: DeepEP stats sidecar disabled "
+                      "(cudaEventQuery cannot run during capture)")
+            else:
+                env["VLLM_DEEPEP_HT_STATS_DIR"] = str(out_dir / "ht_sidecar")
         if forced:
             env["VLLM_FORCED_TOKENS_PATH"] = str(
                 args.run_dir / f"{REPLAY_TOKENS[stage]}.rank{rank}.json"
@@ -284,6 +323,8 @@ def spawn_workers(
             "--max-num-seqs", str(args.max_num_seqs),
             "--all2all-backend", args.all2all_backend,
         ]
+        if graphs_enabled(args):
+            command.append("--cudagraphs")
         if stage in RECORD_STAGES:
             command += ["--tokens-name", RECORD_STAGES[stage]]
         if laser:
@@ -382,7 +423,8 @@ def run_stage(args: argparse.Namespace, stage: str) -> None:
         # Anything that changes the routing rule has to survive the re-exec.
         # --laser-variant did not, so profiled replays silently ran the default
         # comm-only arm while the un-wrapped record stage ran the real one.
-        command += ["--laser-variant", args.laser_variant]
+        command += ["--laser-variant", args.laser_variant,
+                    "--cudagraphs", args.cudagraphs]
         if args.post_balance_capacity_factor is not None:
             command += ["--post-balance-capacity-factor",
                         str(args.post_balance_capacity_factor)]
@@ -423,8 +465,12 @@ def run_analysis(args: argparse.Namespace, reverse: bool = False) -> None:
         "--paired-trim-head", str(args.analyze_trim_head),
         "--paired-trim-tail", str(args.analyze_trim_tail),
         "--paired-json", str(out_dir / "paired.json"),
-        "--sidecar", f"A={base_dir / 'ht_sidecar'}",
-        "--sidecar", f"B={laser_dir / 'ht_sidecar'}",
+    ]
+    # Absent under graph capture; the analyzer treats it as optional.
+    for label, d in (("A", base_dir), ("B", laser_dir)):
+        if (d / "ht_sidecar").is_dir():
+            command += ["--sidecar", f"{label}={d / 'ht_sidecar'}"]
+    command += [
         "--run-meta", f"A={base_dir / 'run_meta.json'}",
         "--run-meta", f"B={laser_dir / 'run_meta.json'}",
         "--intervals-outdir", str(out_dir),

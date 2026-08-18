@@ -20,8 +20,12 @@ warm, steady phase; warmup requests run before the window.
 
 Determinism knobs (enforced here, logged to worker_meta):
   temperature=0, fixed seed, ignore_eos=True with fixed max_tokens,
-  enforce_eager=True, prefix caching off, fixed max_num_seqs, all prompts
-  submitted upfront in file order.
+  prefix caching off, fixed max_num_seqs, all prompts submitted upfront in
+  file order. Graph capture is a flag (--cudagraphs): eager keeps every kernel
+  host-launched, which is what per-kernel nsys attribution was built around,
+  but DeepEP low-latency is a graph-capture decode path and measuring it eager
+  charges it a host launch per kernel per step -- inflating step wall and
+  shrinking comm's share of it. The driver picks per backend.
 """
 
 from __future__ import annotations
@@ -57,6 +61,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-model-len", type=int, default=2048)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.85)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--cudagraphs", action="store_true",
+                        help="capture CUDA graphs instead of running eager")
     parser.add_argument("--profile", action="store_true",
                         help="Bracket the main batch with cudaProfiler "
                         "start/stop for the nsys capture range.")
@@ -96,7 +102,7 @@ def main() -> int:
         trust_remote_code=True,
         enable_expert_parallel=True,
         all2all_backend=args.all2all_backend,
-        enforce_eager=True,
+        enforce_eager=not args.cudagraphs,
         enable_prefix_caching=False,
         max_num_seqs=args.max_num_seqs,
         max_model_len=args.max_model_len,
@@ -191,7 +197,7 @@ def main() -> int:
             "seed": args.seed,
         },
         "engine": {
-            "enforce_eager": True,
+            "enforce_eager": not args.cudagraphs,
             "enable_prefix_caching": False,
             "max_num_seqs": args.max_num_seqs,
             "max_model_len": args.max_model_len,
