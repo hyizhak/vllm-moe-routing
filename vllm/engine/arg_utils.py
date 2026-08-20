@@ -1962,6 +1962,22 @@ class EngineArgs:
 
         return default_max_num_batched_tokens, default_max_num_seqs
 
+    def _uses_batched_dp_moe(self) -> bool:
+        """ParallelConfig.use_batched_dp_moe, evaluated before it is built.
+
+        _set_default_args runs well before ParallelConfig is constructed, so the
+        condition is recomputed here from the raw args. all2all_backend is
+        resolved the same way ParallelConfig.__post_init__ does (None means fall
+        back to VLLM_ALL2ALL_BACKEND); the backend list is read off
+        ParallelConfig so the two cannot drift.
+        """
+        backend = self.all2all_backend or envs.VLLM_ALL2ALL_BACKEND
+        return (
+            backend in ParallelConfig.BATCHED_DP_MOE_BACKENDS
+            and self.enable_expert_parallel
+            and self.data_parallel_size > 1
+        )
+
     def _set_default_args(
         self, usage_context: UsageContext, model_config: ModelConfig
     ) -> None:
@@ -2040,10 +2056,20 @@ class EngineArgs:
         orig_max_num_seqs = self.max_num_seqs
 
         if self.max_num_batched_tokens is None:
-            self.max_num_batched_tokens = default_max_num_batched_tokens.get(
-                usage_context,
-                SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS,
-            )
+            if self._uses_batched_dp_moe():
+                # Under a batched-all2all MoE backend this budget also sets the
+                # MoE dispatch quantum, so it gets its own (much smaller)
+                # default rather than the usage-context one. The surviving
+                # min(max_num_seqs, max_num_batched_tokens) clamp below then
+                # pulls max_num_seqs down to match.
+                self.max_num_batched_tokens = (
+                    SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS_FOR_BATCHED_DP
+                )
+            else:
+                self.max_num_batched_tokens = default_max_num_batched_tokens.get(
+                    usage_context,
+                    SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS,
+                )
 
         if self.max_num_seqs is None:
             self.max_num_seqs = default_max_num_seqs.get(

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import torch
 from pydantic import Field, model_validator
@@ -413,6 +413,24 @@ class ParallelConfig:
             )
             and self.enable_expert_parallel
             and self.tensor_parallel_size > 1
+            and self.data_parallel_size > 1
+        )
+
+    # Backends whose dispatch/combine are batched, i.e. they move a fixed
+    # quantum of tokens per launch rather than the whole batch. Single source of
+    # truth: EngineArgs._uses_batched_dp_moe reads this to pick the scheduler
+    # token-budget default before ParallelConfig exists.
+    BATCHED_DP_MOE_BACKENDS: ClassVar[tuple[str, ...]] = ("deepep_low_latency",)
+
+    # True when the MoE dispatch quantum is the scheduler's per-step token
+    # budget rather than the batch. Under these backends max_num_batched_tokens
+    # therefore sets the dispatch size, which is why it gets its own default
+    # (SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS_FOR_BATCHED_DP).
+    @property
+    def use_batched_dp_moe(self) -> bool:
+        return (
+            self.all2all_backend in self.BATCHED_DP_MOE_BACKENDS
+            and self.enable_expert_parallel
             and self.data_parallel_size > 1
         )
 

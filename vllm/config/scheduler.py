@@ -29,6 +29,12 @@ class SchedulerConfig:
     """Scheduler configuration."""
 
     DEFAULT_MAX_NUM_BATCHED_TOKENS: ClassVar[int] = 2048
+    # Batched-all2all MoE backends dispatch in quanta of this many tokens, so
+    # the scheduler's per-step token budget is what sets the MoE dispatch size.
+    # Mirrors vllm-project/vllm#39107, which removed VLLM_MOE_DP_CHUNK_SIZE and
+    # sourced the quantum from max_num_batched_tokens instead. Kept equal to
+    # that env var's old default (256) so the dispatch size is unchanged.
+    DEFAULT_MAX_NUM_BATCHED_TOKENS_FOR_BATCHED_DP: ClassVar[int] = 256
     DEFAULT_MAX_NUM_SEQS: ClassVar[int] = 128
 
     runner_type: RunnerType = "generate"
