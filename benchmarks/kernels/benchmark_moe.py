@@ -586,6 +586,12 @@ def main(args: argparse.Namespace):
         intermediate_size = config.intermediate_size
         hidden_size = config.hidden_size
     elif config.architectures[0] in (
+        # deepseek-moe-16b (the original DeepseekForCausalLM) exposes the same
+        # n_routed_experts / moe_intermediate_size fields as V2+; without it the
+        # model falls through to the Mixtral default, which reads
+        # num_local_experts / intermediate_size and either raises or tunes the
+        # dense FFN shape instead of the expert shape.
+        "DeepseekForCausalLM",
         "DeepseekV2ForCausalLM",
         "DeepseekV3ForCausalLM",
         "DeepseekV32ForCausalLM",

@@ -254,6 +254,130 @@ async def get_request(
         await asyncio.sleep(interval)
 
 
+def compute_steady_state_metrics(outputs, benchmark_start_time, plateau_frac=0.9):
+    """Score the run over its steady-state plateau instead of its whole duration.
+
+    An open-loop run has three phases: concurrency ramps up for ~one e2e
+    latency, plateaus while issuing continues, then drains to zero after
+    issuing stops.  Scoring over the whole benchmark blends all three, which
+    biases BOTH families of metric and does so by an amount that scales with
+    e2e latency -- so two arms with different latency are not comparable:
+
+      * throughput is X/duration and duration includes the drain, so it reads
+        low by drain/(window+drain);
+      * per-token latency is pooled over requests that decoded while
+        concurrency was falling to zero, which is faster than steady state, so
+        it reads optimistically.
+
+    Tokens are attributed to WHEN THEY WERE EMITTED (start + ttft + cumulative
+    itl), not to the request that owns them.  That matters: the obvious
+    alternative -- keep only requests entirely inside the window -- silently
+    drops the slowest requests, biasing toward fast ones exactly when queueing
+    starts to matter.  Token-emission accounting has no length bias; a long
+    request simply contributes its tokens to whichever windows they land in.
+
+    Returns {} when there is nothing trustworthy to report.
+    """
+    spans = []  # (start, end) relative to benchmark start
+    emissions = []  # (emission_time, itl_seconds) per generated token
+    for out in outputs:
+        if not out.success or not out.start_time:
+            continue
+        start = out.start_time - benchmark_start_time
+        spans.append((start, start + out.latency))
+        if not out.ttft:
+            continue
+        t = start + out.ttft
+        # The first token is counted for throughput but carries no inter-token
+        # gap: its "latency" is ttft, which is prefill plus queue wait, not a
+        # decode-step time. Folding it into the ITL statistics would contaminate
+        # a decode-rate metric with prefill.
+        emissions.append((t, None))
+        for gap in out.itl:
+            t += gap
+            emissions.append((t, gap))
+    if len(spans) < 2 or not emissions:
+        return {}
+
+    send_end = max(start for start, _ in spans)
+    if send_end <= 0:
+        return {}
+
+    # Where does the ramp end?  In an open-loop run with arrival rate r and
+    # request latency L, in-flight count is N(t) = r * min(t, L): concurrency
+    # climbs while there are arrivals but no departures, and plateaus exactly
+    # when the first requests start completing, i.e. at t = L.  So the median
+    # request latency IS the fill time -- there is no threshold to tune.
+    #
+    # An earlier version took the MEDIAN in-flight count as the plateau and cut
+    # at 0.9x of it.  That silently breaks once the ramp dominates the window:
+    # at e2el/W = 0.89 the median sample sits mid-ramp, the threshold fires at
+    # t=30s instead of t=53.5s, and 79% of the "steady" window is still ramping
+    # (throughput read 17.5% low).  Latency-based fill time is exact instead.
+    latencies = sorted(e - s for s, e in spans)
+    ramp_end = latencies[len(latencies) // 2]
+
+    events = sorted([(s, 1) for s, _ in spans] + [(e, -1) for _, e in spans])
+    curve, live = [], 0
+    for t, delta in events:
+        live += delta
+        if t <= send_end:
+            curve.append((t, live))
+    if not curve:
+        return {}
+    conc = sorted(c for _, c in curve)
+    plateau = conc[min(len(conc) - 1, int(0.95 * len(conc)))]  # p95, not median
+
+    window_start, window_end = ramp_end, send_end
+    span = window_end - window_start
+    if span <= 0:
+        return {
+            "steady_state_valid": False,
+            "steady_state_warning": (
+                f"no steady state at all: the {ramp_end:.1f}s ramp consumed the "
+                f"whole {send_end:.1f}s send window. Lengthen "
+                "--request-duration or shorten the output length."
+            ),
+        }
+
+    inside = [gap for t, gap in emissions if window_start <= t <= window_end]
+    if not inside:
+        return {}
+
+    itls_ms = sorted(gap * 1000 for gap in inside if gap is not None)
+    if not itls_ms:
+        return {}
+
+    # A plateau much shorter than one latency is not measurable: any error in
+    # the fill-time estimate then contaminates a large share of the window.
+    min_span = 0.25 * ramp_end
+    valid = span >= min_span
+    warning = None
+    if not valid:
+        warning = (
+            f"steady window {span:.1f}s is under {min_span:.1f}s (0.25 x the "
+            f"{ramp_end:.1f}s fill time): this run is ramp-dominated and these "
+            "numbers are NOT steady state. Lengthen --request-duration or "
+            "shorten the output length."
+        )
+
+    pick = lambda q: itls_ms[min(len(itls_ms) - 1, int(q * len(itls_ms)))]
+    return {
+        "steady_state_valid": valid,
+        "steady_state_warning": warning,
+        "steady_window_start_s": window_start,
+        "steady_window_end_s": window_end,
+        "steady_window_s": span,
+        "steady_window_frac_of_duration": span / (max(e for _, e in spans) or 1),
+        "steady_concurrency_plateau": plateau,
+        "steady_output_tokens": len(inside),
+        "steady_output_throughput": len(inside) / span,
+        "steady_mean_itl_ms": sum(itls_ms) / len(itls_ms),
+        "steady_median_itl_ms": pick(0.50),
+        "steady_p99_itl_ms": pick(0.99),
+    }
+
+
 def calculate_metrics(
     input_requests: list[SampleRequest],
     outputs: list[RequestFuncOutput],
@@ -810,7 +934,29 @@ async def benchmark(
         )
     )
 
+    steady = compute_steady_state_metrics(outputs, benchmark_start_time)
+    if steady:
+        print(
+            "{:<40} {:<10.2f}".format(
+                "Steady-state window (s):", steady["steady_window_s"]
+            )
+        )
+        print(
+            "{:<40} {:<10.2f}".format(
+                "Steady output throughput (tok/s):",
+                steady["steady_output_throughput"],
+            )
+        )
+    else:
+        print("Steady-state window: unavailable (no per-request start times)")
+
     result = {
+        **steady,
+        "request_start_offsets_s": [
+            out.start_time - benchmark_start_time
+            for out in outputs
+            if out.success and out.start_time
+        ],
         "duration": benchmark_duration,
         "request_duration": request_duration,
         "profile_enabled": profile,
@@ -1111,6 +1257,12 @@ def main(args: argparse.Namespace):
                 "Multi-modal content is only supported on 'openai-chat' and "
                 "'openai-audio' backend."
             )
+        sample_kwargs = {}
+        if args.few_shot > 0:
+            # Only GSM8K/HumanEval samplers understand few_shot; passing it
+            # to a sampler without the kwarg fails loudly rather than being
+            # silently ignored.
+            sample_kwargs["few_shot"] = args.few_shot
         input_requests = dataset_class(
             dataset_path=args.dataset_path,
             dataset_subset=args.hf_subset,
@@ -1120,6 +1272,7 @@ def main(args: argparse.Namespace):
             num_requests=args.num_prompts,
             tokenizer=tokenizer,
             output_len=args.hf_output_len,
+            **sample_kwargs,
         )
 
     elif args.dataset_name == "imbalanced-random":
@@ -1722,6 +1875,15 @@ if __name__ == "__main__":
         default=None,
         help="Output length for each request. Overrides the output lengths "
         "from the sampled HF dataset.",
+    )
+    hf_group.add_argument(
+        "--few-shot",
+        type=int,
+        default=0,
+        help="Prepend this many fixed solved exemplars to each prompt "
+        "(GSM8K: up to 8 CoT exemplars; HumanEval: up to 4 solved "
+        "functions). 0 keeps the zero-shot template. Longer, more "
+        "production-like prefill.",
     )
 
     sampling_group = parser.add_argument_group("sampling parameters")
