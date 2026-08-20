@@ -998,7 +998,13 @@ class IntervalRank:
     derived: dict[int, dict[str, int]]  # seq -> derived ns metrics
     window_overlaps: int
     assertion_errors: list[str]
-    sidecar: list[dict[str, Any]] | None = None  # index-aligned with kept
+    # Index-aligned with kept; entries are None where no sidecar forward
+    # corresponds to that step (prefill steps, see align_sidecar_to_rank).
+    sidecar: list[dict[str, Any] | None] | None = None
+    # Identity of the DP rank this trace belongs to. Read straight from the
+    # sidecar rows, which carry it on every line, so it survives even when
+    # step alignment fails.
+    dp_rank: int | None = None
 
 
 @dataclass
@@ -1498,6 +1504,11 @@ def load_sidecar_files(spec: str) -> dict[int, list[dict[str, Any]]]:
                     seq,
                     {
                         "seq": seq,
+                        "dp_rank": (
+                            int(row["dp_rank"])
+                            if row.get("dp_rank") is not None
+                            else None
+                        ),
                         "dummy": False,
                         "tokens": int(row["send_rows"]),
                         "tokens_dispatched": 0,
@@ -1539,21 +1550,52 @@ def align_sidecar_to_rank(
     trace_tokens = [record.tokens for record in rank.kept]
     side_tokens = [forward["tokens"] for forward in real]
     n = len(trace_tokens)
-    if n == 0 or len(side_tokens) < n:
+    if n == 0 or not side_tokens:
         return False, (
             f"sidecar has {len(side_tokens)} real forwards, trace has {n} steps"
         )
-    matches = [
-        offset
-        for offset in range(len(side_tokens) - n + 1)
-        if side_tokens[offset:offset + n] == trace_tokens
-    ]
-    if not matches:
+
+    def window(length: int) -> list[int]:
+        """Offsets where the trace's trailing `length` steps match."""
+        tail = trace_tokens[n - length:]
+        return [
+            offset
+            for offset in range(len(side_tokens) - length + 1)
+            if side_tokens[offset:offset + length] == tail
+        ]
+
+    if len(side_tokens) >= n:
+        matches = window(n)
+        if matches:
+            offset = matches[-1]
+            rank.sidecar = list(real[offset:offset + n])
+            ambiguous = (
+                "" if len(matches) == 1 else f" ({len(matches)} matches; used last)"
+            )
+            return True, f"aligned at sidecar forward offset {offset}{ambiguous}"
+
+    # A prefill step drives several MoE micro-batches, so one trace step maps
+    # to several sidecar forwards and the token counts cannot line up over the
+    # prefill head (trace shows e.g. 16384, sidecar never exceeds the
+    # micro-batch size). The decode tail is 1:1, so fall back to the longest
+    # trailing run that does match and leave the head unaligned rather than
+    # discarding the whole rank's byte accounting.
+    best_length, best_offset = 0, None
+    for length in range(min(n, len(side_tokens)), 0, -1):
+        matches = window(length)
+        if matches:
+            best_length, best_offset = length, matches[-1]
+            break
+    if not best_length:
         return False, "no contiguous sidecar window matches the step token sequence"
-    offset = matches[-1]
-    rank.sidecar = real[offset:offset + n]
-    ambiguous = "" if len(matches) == 1 else f" ({len(matches)} matches; used last)"
-    return True, f"aligned at sidecar forward offset {offset}{ambiguous}"
+
+    aligned = real[best_offset:best_offset + best_length]
+    rank.sidecar = [None] * (n - best_length) + list(aligned)
+    return True, (
+        f"aligned trailing {best_length}/{n} steps at sidecar forward offset "
+        f"{best_offset}; leading {n - best_length} step(s) unaligned "
+        "(prefill micro-batching)"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1672,6 +1714,7 @@ def paired_compare(
                     if rank.sidecar is not None
                     else None
                 ),
+                dp_rank=rank.dp_rank,
             )
 
         run_a = IntervalRun(
@@ -1699,6 +1742,12 @@ def paired_compare(
             preempt_ok = ok if preempt_ok is None else (preempt_ok and ok)
     set_gate("zero_preemption", preempt_ok, "; ".join(preempt_details))
 
+    # Everything below reads only indices [0, min(n_a, n_b)), so a trace that
+    # caught one extra drain step at the tail contributes nothing to any
+    # delta. Gate on the aligned prefix rather than raw length equality; a gap
+    # wider than one step means the arms really did diverge and is still a
+    # hard failure.
+    step_count_tolerance = 1
     counts_ok = True
     tokens_ok = True
     crc_ok = True
@@ -1708,7 +1757,7 @@ def paired_compare(
     for pair_index, (rank_a, rank_b) in enumerate(zip(run_a.ranks, run_b.ranks)):
         pair_tag = f"rankpair{pair_index}"
         n_a, n_b = len(rank_a.kept), len(rank_b.kept)
-        if n_a != n_b:
+        if abs(n_a - n_b) > step_count_tolerance:
             counts_ok = False
         n = min(n_a, n_b)
         token_mismatches = [
@@ -1751,6 +1800,8 @@ def paired_compare(
         pair_result: dict[str, Any] = {
             "a_rank": rank_a.tag,
             "b_rank": rank_b.tag,
+            "a_dp_rank": rank_a.dp_rank,
+            "b_dp_rank": rank_b.dp_rank,
             "steps_a": n_a,
             "steps_b": n_b,
             "aligned_steps": n,
@@ -1819,6 +1870,9 @@ def paired_compare(
             for index in decode_indexes:
                 side_a = rank_a.sidecar[index]
                 side_b = rank_b.sidecar[index]
+                if side_a is None or side_b is None:
+                    # Unaligned prefill head; no byte counts to attribute.
+                    continue
                 d_a = rank_a.derived[rank_a.kept[index].seq]
                 d_b = rank_b.derived[rank_b.kept[index].seq]
                 byte_rows.append(
@@ -1864,7 +1918,9 @@ def paired_compare(
     set_gate(
         "step_counts_equal",
         counts_ok,
-        "; ".join(
+        f"tolerance {step_count_tolerance} step (deltas are computed on the "
+        f"aligned prefix); "
+        + "; ".join(
             f"{p['a_rank']}={p['steps_a']} vs {p['b_rank']}={p['steps_b']}"
             for p in result["rank_pairs"].values()
         ),
@@ -2426,6 +2482,17 @@ def main() -> None:
                                 "skipping byte accounting for this rank"
                             )
                             continue
+                        # Rank identity is a property of the process, not of
+                        # any particular step, so record it before alignment
+                        # is attempted -- it must survive an alignment miss.
+                        rank.dp_rank = next(
+                            (
+                                forward["dp_rank"]
+                                for forward in forwards
+                                if forward.get("dp_rank") is not None
+                            ),
+                            None,
+                        )
                         ok, detail = align_sidecar_to_rank(rank, forwards)
                         emit(
                             f"  [sidecar] {rank.tag}: "

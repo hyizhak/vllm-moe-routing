@@ -8,8 +8,8 @@ each rank owns a fixed prompt shard read from the run directory — so the
 request -> rank assignment is deterministic by construction.
 
 Stages:
-  record  — free-running baseline router; writes every request's emitted
-            token ids to recorded_tokens.rank{R}.json.
+  record  — free-running router; writes every request's emitted token ids to
+            tokens.{baseline|laser}.rank{R:03d}.json.
   replay  — the driver sets VLLM_FORCED_TOKENS_PATH to the recording; the
             replay hook in vllm forces emitted tokens, so both routers see
             identical inputs at every step. Verifies emitted == recorded.
@@ -34,14 +34,28 @@ import argparse
 import hashlib
 import json
 import os
+import socket
 import sys
+import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from utils.controlled_profile_common import (  # noqa: E402
+    prompt_path,
+    rank_label,
+    tokens_path,
+    worker_meta_path,
+)
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rank", type=int, required=True)
+    parser.add_argument("--local-rank", type=int, required=True)
+    parser.add_argument("--node-index", type=int, required=True)
     parser.add_argument("--dp-size", type=int, default=2)
+    parser.add_argument("--ranks-per-node", type=int, required=True)
     parser.add_argument("--master-ip", default="127.0.0.1")
     parser.add_argument("--master-port", type=int, required=True)
     parser.add_argument("--stage", choices=("record", "replay"), required=True)
@@ -49,9 +63,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-dir", type=Path, required=True,
                         help="Stage directory for this run's outputs.")
     parser.add_argument("--model-path", required=True)
-    parser.add_argument("--tokens-name", default="recorded_tokens",
-                        help="Basename for the recording written by the "
-                        "record stage ({name}.rank{R}.json).")
+    parser.add_argument(
+        "--recording-label",
+        "--tokens-name",
+        dest="recording_label",
+        default="baseline",
+        help="Stable label used in tokens.{label}.rankNNN.json.",
+    )
     parser.add_argument("--laser-config-json", default=None,
                         help="JSON for additional_config['laser_configs']; "
                         "absent = baseline top-k router.")
@@ -66,8 +84,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--profile", action="store_true",
                         help="Bracket the main batch with cudaProfiler "
                         "start/stop for the nsys capture range.")
+    parser.add_argument("--profile-attempt", default=None)
+    parser.add_argument(
+        "--profile-barrier-timeout-seconds", type=float, default=7200.0
+    )
     parser.add_argument("--all2all-backend",
-                        default="deepep_high_throughput",
+                        default="deepep_low_latency",
                         choices=("deepep_high_throughput",
                                  "deepep_low_latency"),
                         help="DeepEP all2all kernel family. Both emit the "
@@ -75,12 +97,39 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _write_barrier(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def _wait_for_barrier(
+    directory: Path,
+    pattern: str,
+    expected: int,
+    timeout_seconds: float,
+    description: str,
+) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        count = len(list(directory.glob(pattern)))
+        if count >= expected:
+            return
+        time.sleep(0.2)
+    count = len(list(directory.glob(pattern)))
+    raise TimeoutError(
+        f"Timed out waiting for {description}: {count}/{expected} markers "
+        f"matching {directory / pattern}"
+    )
+
+
 def main() -> int:
     args = parse_args()
 
     # DP group membership must be in the environment before vllm is imported.
     os.environ["VLLM_DP_RANK"] = str(args.rank)
-    os.environ["VLLM_DP_RANK_LOCAL"] = str(args.rank)
+    os.environ["VLLM_DP_RANK_LOCAL"] = str(args.local_rank)
     os.environ["VLLM_DP_SIZE"] = str(args.dp_size)
     os.environ["VLLM_DP_MASTER_IP"] = args.master_ip
     os.environ["VLLM_DP_MASTER_PORT"] = str(args.master_port)
@@ -89,7 +138,7 @@ def main() -> int:
     import vllm
     from vllm import LLM, SamplingParams
 
-    prompts_path = args.run_dir / f"prompts.rank{args.rank}.json"
+    prompts_path = prompt_path(args.run_dir, args.rank)
     prompts = json.loads(prompts_path.read_text(encoding="utf-8"))
     warmup_prompts: list[str] = prompts["warmup"]
     main_prompts: list[str] = prompts["main"]
@@ -131,20 +180,86 @@ def main() -> int:
     warmup_params = SamplingParams(max_tokens=args.warmup_max_tokens, **greedy)
     main_params = SamplingParams(max_tokens=args.max_tokens, **greedy)
 
-    print(f"[worker{args.rank}] warmup: {len(warmup_prompts)} prompts",
+    worker_tag = (
+        f"{rank_label(args.rank)}/node{args.node_index:02d}/"
+        f"local{args.local_rank:02d}"
+    )
+    print(f"[worker {worker_tag}] warmup: {len(warmup_prompts)} prompts",
           flush=True)
     warmup_outputs = llm.generate(warmup_prompts, warmup_params)
 
-    print(f"[worker{args.rank}] main: {len(main_prompts)} prompts "
+    print(f"[worker {worker_tag}] main: {len(main_prompts)} prompts "
           f"(profile={args.profile})", flush=True)
     if args.profile:
-        # Requires VLLM_TORCH_CUDA_PROFILE=1 (set by the driver): forwards
-        # to cudaProfilerStart INSIDE the EngineCore process, where the GPU
-        # work lives — this is what opens the nsys capture range.
-        llm.start_profile()
+        if not args.profile_attempt:
+            raise ValueError("--profile requires --profile-attempt")
+        if args.dp_size % args.ranks_per_node != 0:
+            raise ValueError("dp-size must be divisible by ranks-per-node")
+        node_count = args.dp_size // args.ranks_per_node
+        barrier_dir = (
+            args.out_dir / ".profile_barriers" / args.profile_attempt
+        )
+        barrier_payload = {
+            "rank": args.rank,
+            "local_rank": args.local_rank,
+            "node_index": args.node_index,
+            "hostname": socket.gethostname(),
+            "pid": os.getpid(),
+            "time": time.time(),
+        }
+        _write_barrier(
+            barrier_dir / f"warmup-ready.{rank_label(args.rank)}.json",
+            barrier_payload,
+        )
+        _wait_for_barrier(
+            barrier_dir,
+            "warmup-ready.rank*.json",
+            args.dp_size,
+            args.profile_barrier_timeout_seconds,
+            "all global ranks to finish warmup",
+        )
+        if args.local_rank == 0:
+            # Exactly one CUDA-profiler range controls each node-local nsys
+            # process. The nsys root traces this worker and all sibling
+            # descendants launched by the same node wrapper.
+            llm.start_profile()
+            _write_barrier(
+                barrier_dir / f"capture-started.node{args.node_index:02d}.json",
+                barrier_payload,
+            )
+        _wait_for_barrier(
+            barrier_dir,
+            "capture-started.node*.json",
+            node_count,
+            args.profile_barrier_timeout_seconds,
+            "one active capture on every node",
+        )
     main_outputs = llm.generate(main_prompts, main_params)
     if args.profile:
-        llm.stop_profile()
+        _write_barrier(
+            barrier_dir / f"main-done.{rank_label(args.rank)}.json",
+            barrier_payload,
+        )
+        _wait_for_barrier(
+            barrier_dir,
+            "main-done.rank*.json",
+            args.dp_size,
+            args.profile_barrier_timeout_seconds,
+            "all global ranks to finish the measured batch",
+        )
+        if args.local_rank == 0:
+            llm.stop_profile()
+            _write_barrier(
+                barrier_dir / f"capture-stopped.node{args.node_index:02d}.json",
+                barrier_payload,
+            )
+        _wait_for_barrier(
+            barrier_dir,
+            "capture-stopped.node*.json",
+            node_count,
+            args.profile_barrier_timeout_seconds,
+            "every node-local capture to stop",
+        )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -154,22 +269,24 @@ def main() -> int:
 
     if args.stage == "record":
         payload = {
-            "version": 1,
+            "version": 2,
             "model": args.model_path,
             "dp_rank": args.rank,
+            "local_dp_rank": args.local_rank,
+            "node_index": args.node_index,
             "prompts_sha256": prompts_sha,
             "requests": recorded,
         }
-        out = args.run_dir / f"{args.tokens_name}.rank{args.rank}.json"
+        out = tokens_path(args.run_dir, args.recording_label, args.rank)
         out.write_text(json.dumps(payload), encoding="utf-8")
-        print(f"[worker{args.rank}] recorded {len(recorded)} requests -> {out}",
+        print(f"[worker {worker_tag}] recorded {len(recorded)} requests -> {out}",
               flush=True)
         check = {"stage": "record", "mismatched_requests": 0}
     else:
         reference_path = Path(os.environ["VLLM_FORCED_TOKENS_PATH"])
         reference = json.loads(reference_path.read_text(encoding="utf-8"))
         if reference.get("prompts_sha256") not in (None, prompts_sha):
-            print(f"[worker{args.rank}] FATAL: prompt file hash differs from "
+            print(f"[worker {worker_tag}] FATAL: prompt file hash differs from "
                   "the recording run", flush=True)
             return 2
         mismatches = 0
@@ -187,18 +304,26 @@ def main() -> int:
             "mismatched_requests": mismatches,
             "length_mismatches": lengths,
         }
-        print(f"[worker{args.rank}] replay fidelity: "
+        print(f"[worker {worker_tag}] replay fidelity: "
               f"{mismatches} mismatched requests "
               f"of {len(reference['requests'])}", flush=True)
 
     # Engine/config snapshot for the determinism checklist.
     meta: dict = {
         "rank": args.rank,
+        "local_rank": args.local_rank,
+        "node_index": args.node_index,
+        "hostname": socket.gethostname(),
         "stage": args.stage,
         "vllm_version": getattr(vllm, "__version__", "?"),
         "torch_version": torch.__version__,
         "model": args.model_path,
         "laser": bool(args.laser_config_json),
+        "laser_config": (
+            json.loads(args.laser_config_json)
+            if args.laser_config_json
+            else None
+        ),
         "prompts_sha256": prompts_sha,
         "sampling": {
             "temperature": 0.0,
@@ -217,6 +342,12 @@ def main() -> int:
             "dp_size": args.dp_size,
         },
         "replay_check": check,
+        "profile_coordination": {
+            "enabled": args.profile,
+            "attempt": args.profile_attempt,
+            "leader": args.profile and args.local_rank == 0,
+            "barrier_timeout_seconds": args.profile_barrier_timeout_seconds,
+        },
         "n_warmup": len(warmup_prompts),
         "n_main": len(main_prompts),
     }
@@ -238,9 +369,11 @@ def main() -> int:
     except Exception as exc:  # engine internals moved; not fatal
         meta["resolved"] = {"error": repr(exc)}
 
-    meta_path = args.out_dir / f"worker_meta.rank{args.rank}.json"
+    meta_path = worker_meta_path(
+        args.out_dir, args.rank, args.node_index, args.local_rank
+    )
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    print(f"[worker{args.rank}] meta -> {meta_path}", flush=True)
+    print(f"[worker {worker_tag}] meta -> {meta_path}", flush=True)
 
     # Let the EngineCore children exit before this process does. Tearing the
     # interpreter down immediately can kill them mid-flush, and under nsys a
@@ -248,7 +381,6 @@ def main() -> int:
     # ("Connection to Agent lost ... 'End of file'") -- the workers verify
     # clean but no trace is ever finalized.
     import gc
-    import time
     del llm
     gc.collect()
     time.sleep(8.0)

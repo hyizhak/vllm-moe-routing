@@ -37,7 +37,13 @@ from vllm.lora.utils import get_adapter_absolute_path
 from vllm.multimodal import MultiModalDataDict
 from vllm.transformers_utils.tokenizer import AnyTokenizer, get_tokenizer
 
-from dataset_utils import format_gsm8k_prompt, format_gsm8k_8shot_prompt, format_humaneval_prompt
+from dataset_utils import (
+    format_gsm8k_prompt,
+    format_gsm8k_8shot_prompt,
+    format_gsm8k_fewshot_prompt,
+    format_humaneval_prompt,
+    format_humaneval_fewshot_prompt,
+)
 from gen_imbalanced_dataset import (
     ImbalanceConfig,
     choose_hot_tokens,
@@ -789,6 +795,7 @@ class GSM8KDataset(HuggingFaceDataset):
         tokenizer: PreTrainedTokenizerBase,
         num_requests: int,
         output_len: Optional[int] = None,
+        few_shot: int = 0,
         **kwargs,
     ) -> list:
         sampled_requests = []
@@ -804,8 +811,13 @@ class GSM8KDataset(HuggingFaceDataset):
             question = item["question"]
             answer = item["answer"]
 
-            # Construct the prompt 
-            prompt = format_gsm8k_prompt(question)
+            # Construct the prompt (few_shot > 0 prepends up to 8 fixed CoT
+            # exemplars — longer, more production-like prefill)
+            prompt = (
+                format_gsm8k_fewshot_prompt(question, few_shot)
+                if few_shot > 0
+                else format_gsm8k_prompt(question)
+            )
 
             # Calculate token lengths
             prompt_ids = tokenizer(prompt).input_ids
@@ -854,6 +866,7 @@ class HumanEvalDataset(HuggingFaceDataset):
         tokenizer: PreTrainedTokenizerBase,
         num_requests: int,
         output_len: Optional[int] = None,
+        few_shot: int = 0,
         **kwargs,
     ) -> list:
         seed_request = None
@@ -864,7 +877,13 @@ class HumanEvalDataset(HuggingFaceDataset):
             if len(sampled_requests) >= num_requests:
                 break
 
-            prompt = format_humaneval_prompt(item["prompt"])
+            # few_shot > 0 prepends up to 4 solved exemplars (custom-written,
+            # not from HumanEval's 164 — those are all in the eval pool)
+            prompt = (
+                format_humaneval_fewshot_prompt(item["prompt"], few_shot)
+                if few_shot > 0
+                else format_humaneval_prompt(item["prompt"])
+            )
             solution = item["canonical_solution"]
 
             prompt_ids = tokenizer(prompt).input_ids

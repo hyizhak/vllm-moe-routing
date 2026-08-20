@@ -1,0 +1,44 @@
+# Capacity calibration: one deliberately over-offered cell per (model,
+# dataset) whose request_throughput IS the saturation point. Pair it with
+# run_m_sweep --vanilla-only so nothing but the baseline runs.
+#
+# Why one over-offered rate is enough: below saturation request_throughput just
+# tracks the offered rate, so a bracket can only be placed once capacity is
+# known.
+#
+# NOTE: run_sweep does NOT emit --max-concurrency, so the first value of
+# concurrency_prompts is only a filename label (mc512) -- in-flight requests are
+# NOT capped and the arrival queue is unbounded. request_throughput is therefore
+# a saturation CEILING; the ttft/e2el percentiles from these cells are
+# queue-depth artifacts and must not be quoted as latency.
+#
+# ar=128 rather than 256: 256 drove mixtral into ~3300-token mixed prefill steps
+# and tripped a latent asynchronous illegal-memory-access in the mixtral-FP8 /
+# DeepEP-LL path (job 36061644, DP0 only). 128 still exceeds every measured
+# capacity here (mixtral 89.4, deepseek ~60-67) so it saturates, while building
+# much smaller prefill steps. WATCH OUT for qwen: if a cell reports
+# request_throughput ~= 128 it was NOT saturated and needs a higher probe.
+#
+# model / tokenizer / datasets here are placeholders -- run_m_sweep.py
+# overwrites all three from --model / --dataset (make_run_sweep_config).
+model: "deepseek-ai/deepseek-moe-16b-chat"
+base_url: "http://localhost:8000"
+tokenizer: "deepseek-ai/deepseek-moe-16b-chat"
+
+datasets:
+  - ["hf", "openai/gsm8k"]
+
+input_output:
+  - [256, 256]
+
+# The second value is the prompt pool size in duration mode.
+concurrency_prompts:
+  - [512, 512]
+
+arrival_rate:
+  - 128
+
+# 30s window (halves the exposure per cell); saturated throughput converges
+# fast, so this costs a little noise and nothing else.
+warmup_prompts: 256
+request_duration: 30
