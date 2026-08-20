@@ -348,6 +348,20 @@ def compute_steady_state_metrics(outputs, benchmark_start_time):
     if not itls_ms:
         return {}
 
+    # Is the plateau actually flat?  Cutting the ramp at the fill time assumes a
+    # steady state exists; it does not prove one.  A server that is slowly
+    # losing ground (or still warming) keeps accumulating in-flight work, and
+    # the window would then average over a moving operating point -- which is
+    # precisely the thing this function exists to avoid.  Measure it: compare
+    # mean concurrency over the first and last third of the window.
+    inner = [c for t, c in curve if window_start <= t <= window_end]
+    drift = None
+    if len(inner) >= 6:
+        third = len(inner) // 3
+        head = sum(inner[:third]) / third
+        tail = sum(inner[-third:]) / third
+        drift = (tail - head) / head if head else None
+
     # A plateau much shorter than one latency is not measurable: any error in
     # the fill-time estimate then contaminates a large share of the window.
     min_span = 0.25 * ramp_end
@@ -360,6 +374,14 @@ def compute_steady_state_metrics(outputs, benchmark_start_time):
             "numbers are NOT steady state. Lengthen --request-duration or "
             "shorten the output length."
         )
+    elif drift is not None and abs(drift) > 0.10:
+        valid = False
+        warning = (
+            f"in-flight count drifted {drift:+.0%} across the window "
+            f"({head:.0f} -> {tail:.0f}): the server had not settled, so this "
+            "is an average over a moving operating point rather than a steady "
+            "state. Usually means the offered rate is past capacity."
+        )
 
     pick = lambda q: itls_ms[min(len(itls_ms) - 1, int(q * len(itls_ms)))]
     return {
@@ -370,6 +392,7 @@ def compute_steady_state_metrics(outputs, benchmark_start_time):
         "steady_window_s": span,
         "steady_window_frac_of_duration": span / (max(e for _, e in spans) or 1),
         "steady_concurrency_plateau": plateau,
+        "steady_concurrency_drift": drift,
         "steady_output_tokens": len(inside),
         "steady_output_throughput": len(inside) / span,
         "steady_mean_itl_ms": sum(itls_ms) / len(itls_ms),
