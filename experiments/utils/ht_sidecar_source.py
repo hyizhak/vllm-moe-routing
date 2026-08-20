@@ -30,7 +30,6 @@ callers so each plot keeps its historical semantics.
 
 from __future__ import annotations
 
-import glob
 import gzip
 import json
 import re
@@ -50,8 +49,20 @@ __all__ = [
 
 def load_rows(sidecar_dir: Path):
     """Yield sidecar rows from plain or gzipped JSONL files."""
-    for path in sorted(glob.glob(str(Path(sidecar_dir) / "*.jsonl*"))):
-        opener = gzip.open if path.endswith(".gz") else open
+    sidecar_dir = Path(sidecar_dir)
+    attempt = None
+    meta_path = sidecar_dir.parent / "run_meta.json"
+    if meta_path.exists():
+        attempt = json.loads(meta_path.read_text(encoding="utf-8")).get(
+            "profile_attempt"
+        )
+    paths = (
+        sidecar_dir.glob(f"node*/{attempt}/*.jsonl*")
+        if attempt
+        else sidecar_dir.rglob("*.jsonl*")
+    )
+    for path in sorted(paths):
+        opener = gzip.open if path.suffix == ".gz" else open
         with opener(path, "rt", encoding="utf-8") as handle:
             for line in handle:
                 line = line.strip()
@@ -234,23 +245,47 @@ def load_step_layer_frame(
     return pd.DataFrame(records)
 
 
-RUN_DIR_RE = re.compile(r"^(.+)-bs(\d+)-m(\d+)$")
+LEGACY_RUN_DIR_RE = re.compile(r"^(.+)-bs(\d+)-m(\d+)$")
+MULTINODE_RUN_DIR_RE = re.compile(
+    r"^(.+)-deepep-(?:ht|ll)-n\d+x\d+-dp\d+-bpr(\d+)-m(\d+)$"
+)
 
 
 def discover_cell_dirs(
-    root: Path, model: str, dataset: str, batch: int
+    root: Path,
+    model: str,
+    dataset: str,
+    batch: int,
+    router_variant: str = "comm",
 ) -> dict[int, Path]:
     """m -> run dir for one (model, dataset, batch) profiling cell."""
     result: dict[int, Path] = {}
-    for path in sorted(Path(root).glob(f"{model}-{dataset}-bs{batch}-m*")):
-        match = RUN_DIR_RE.match(path.name)
+    root = Path(root)
+    variant_root = root / f"laser-{router_variant}"
+    paths = {
+        *root.glob(f"{model}-{dataset}-bs{batch}-m*"),
+        *root.glob(f"{model}-{dataset}-deepep-*-n*x*-dp*-bpr{batch}-m*"),
+        *variant_root.glob(
+            f"{model}-{dataset}-deepep-*-n*x*-dp*-bpr{batch}-m*"
+        ),
+    }
+    for path in sorted(paths):
+        match = LEGACY_RUN_DIR_RE.match(path.name)
+        if match is None:
+            match = MULTINODE_RUN_DIR_RE.match(path.name)
         if (
             match
             and path.is_dir()
             and match.group(1) == f"{model}-{dataset}"
             and int(match.group(2)) == batch
         ):
-            result[int(match.group(3))] = path
+            m = int(match.group(3))
+            if m in result:
+                raise ValueError(
+                    f"Ambiguous profiling runs for m={m}: "
+                    f"{result[m]} and {path}"
+                )
+            result[m] = path
     return result
 
 
@@ -281,7 +316,13 @@ class ProfilingSidecarSource:
         self.batch = int(batch)
         self.phase = phase
         self.suffix = "" if direction == "fwd" else "_r"
-        self.m_dirs = discover_cell_dirs(self.root, model, dataset, self.batch)
+        self.m_dirs = discover_cell_dirs(
+            self.root,
+            model,
+            dataset,
+            self.batch,
+            router_variant="comm",
+        )
         # Restrict to the configured grid. Superseded m values stay on disk as
         # profiling cells (deepseek/qwen still have m26/m30 from the earlier
         # [22, 26, 30] sweep), and plotting all of them silently widens every

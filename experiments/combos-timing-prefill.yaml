@@ -1,0 +1,24 @@
+# Prefill-heavy variant of the MoE time-breakdown workload: long inputs /
+# short outputs populate the PREFILL step class of analyze_time_breakdown,
+# where the all-to-all carries large token counts (bandwidth regime) — the
+# cell where a byte cut from locality routing can actually show up in time.
+# Eager (cudagraph=none) like combos-timing.yaml; model/datasets overwritten
+# by run_m_sweep.py from the CLI.
+model: "deepseek-ai/deepseek-moe-16b-chat"
+base_url: "http://localhost:8000"
+tokenizer: "deepseek-ai/deepseek-moe-16b-chat"
+
+datasets:
+  - ["random", ""]
+
+input_output:
+  - [1024, 64]
+
+concurrency_prompts:
+  - [256, 256]
+
+arrival_rate:
+  - 16
+
+warmup_prompts: 32
+request_duration: 30

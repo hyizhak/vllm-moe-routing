@@ -944,6 +944,7 @@ def stop_server(
     log_f: Any,
     workers: list[tuple[subprocess.Popen, Any]] | None = None,
     timeout_s: int = 60,
+    args: argparse.Namespace | None = None,
 ) -> None:
     # Signal the head first: when its DP coordinator goes away the headless
     # workers exit on their own, so this cleans up even if an srun step's own
@@ -970,6 +971,92 @@ def stop_server(
             f.close()
         except Exception:
             pass
+    if args is not None:
+        reap_remote_workers(args)
+
+
+# Poll until this node's GPUs are actually free. Killing the local srun
+# launcher does not reliably forward the signal to the remote `vllm serve`, so
+# a worker can outlive its head and hold GPU memory the next launch needs.
+# Scoped to THIS job by the rendezvous port so a co-scheduled job is untouched.
+_REMOTE_REAP_SNIPPET = r"""
+port="$1"
+matched=0
+# Two-stage match instead of `pkill -f`: select `vllm serve` processes, then
+# confirm this job's rendezvous port in /proc/<pid>/cmdline. A bare pkill -f
+# pattern can match the reaper's own argv (which carries the port) and kill
+# its parent shell; this cannot, and it also skips our own process tree.
+# 'vllm[ ]serve' matches a real `vllm serve` cmdline but not this script's own
+# argv (where the brackets are literal), so pgrep cannot select itself.
+for pid in $(pgrep -f 'vllm[ ]serve' 2>/dev/null); do
+    [ "$pid" = "$$" ] && continue
+    [ "$pid" = "$PPID" ] && continue
+    # Guard the read: the pid can exit between pgrep and here, and bash
+    # reports a failed redirection itself (2>/dev/null does not cover it).
+    [ -r "/proc/$pid/cmdline" ] || continue
+    cl="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" || continue
+    case "$cl" in
+        *"data-parallel-rpc-port $port"*|*"data-parallel-rpc-port=$port"*)
+            matched=$((matched + 1))
+            kill -TERM "$pid" 2>/dev/null || true
+            ;;
+    esac
+done
+[ "$matched" -gt 0 ] && sleep 5
+used=""
+for i in $(seq 1 "${2:-30}"); do
+    used="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits \
+            2>/dev/null | awk '{s+=$1} END {print s+0}')"
+    # No readable nvidia-smi: nothing to wait on, do not burn the whole budget.
+    [ -z "$used" ] && break
+    [ "$used" -lt 2048 ] && break
+    sleep 2
+done
+echo "[reap $(hostname -s)] orphan_matched=${matched} gpu_mem_used_mib=${used:-NA}"
+"""
+
+
+def reap_remote_workers(
+    args: argparse.Namespace,
+    max_polls: int = 30,
+    timeout_s: int = 180,
+) -> None:
+    """Kill any surviving headless worker on the extra nodes and wait for their
+    GPU memory to drain before the caller launches the next setting."""
+    prefixes = _dp_worker_prefixes(args)
+    if not prefixes:
+        return
+    port = str(getattr(args, "data_parallel_rpc_port", "") or "")
+    if not port:
+        return
+    for prefix in prefixes:
+        cmd = shlex.split(prefix) + [
+            "bash",
+            "-c",
+            _REMOTE_REAP_SNIPPET,
+            "reap",
+            port,
+            str(max_polls),
+        ]
+        try:
+            result = subprocess.run(
+                cmd,
+                check=False,
+                timeout=timeout_s,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"[reap] timed out waiting for worker cleanup: {prefix}")
+            continue
+        for line in (result.stdout or "").splitlines():
+            if line.startswith("[reap"):
+                print(line)
+        if result.returncode != 0:
+            print(
+                f"[reap] worker cleanup exited {result.returncode} "
+                f"(non-fatal): {(result.stderr or '').strip()[-200:]}"
+            )
 
 
 def run_sweep(config_path: Path, result_dir: Path) -> None:
@@ -1094,12 +1181,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--locality-bias", type=float, default=5.0)
     parser.add_argument(
         "--comm-hierarchical",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
             "Use a node-aware 3-tier comm cost "
-            "(local<intra-node<inter-node) instead of the default binary "
+            "(local<intra-node<inter-node) instead of binary "
             "local/remote cost, so routing avoids the cross-node RDMA hop. "
-            "Applies to comm-only and post-balance (not post-balance-only)."
+            "Applies to comm-only and post-balance (not post-balance-only). "
+            "Enabled by default."
         ),
     )
     parser.add_argument(
@@ -1380,7 +1469,17 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--parallelism-label", default=None)
     parser.add_argument("--input-output", type=parse_int_pair, action="append")
-    parser.add_argument("--concurrency-prompts", type=parse_int_pair, action="append")
+    parser.add_argument(
+        "--concurrency-prompts",
+        type=parse_int_pair,
+        action="append",
+        metavar="MAX_CONCURRENCY,NUM_PROMPTS",
+        help=(
+            "Whole-server client concurrency and reusable input-prompt pool "
+            "size. The concurrency is global across all DP ranks, not per "
+            "rank. Repeat to run multiple pairs."
+        ),
+    )
     parser.add_argument("--arrival-rates", nargs="+", default=None)
     parser.add_argument(
         "--warmup-prompts",
@@ -1407,6 +1506,16 @@ def parse_args() -> argparse.Namespace:
         "--only-vanilla",
         action="store_true",
         help="Run the vanilla baseline only; skip TOPK/LASER variants.",
+    )
+    parser.add_argument(
+        "--vanilla-only",
+        action="store_true",
+        help=(
+            "Run only the baseline setting(s) and skip every LASER m variant "
+            "(and the win summary, which needs a LASER arm). For capacity "
+            "calibration: measure the saturating throughput once per "
+            "model/dataset, then bracket the real sweep around it."
+        ),
     )
     parser.add_argument(
         "--include-topk",
@@ -1543,6 +1652,11 @@ def main() -> None:
         raise ValueError("--tuner-interval-steps must be >= 1")
     if args.tuner_warmup_steps < 0:
         raise ValueError("--tuner-warmup-steps must be >= 0")
+    if args.vanilla_only and not (args.include_vanilla or args.include_topk):
+        raise ValueError(
+            "--vanilla-only skips every LASER m variant, so it needs "
+            "--include-vanilla (or --include-topk) to run anything."
+        )
     if args.mode in POST_BALANCE_MODES and not args.enable_expert_parallel:
         print(
             f"[warning] --mode {args.mode} needs expert parallelism "
@@ -1700,7 +1814,7 @@ def main() -> None:
                         )
                         break
                     except (RuntimeError, TimeoutError) as exc:
-                        stop_server(proc, log_f, workers)
+                        stop_server(proc, log_f, workers, args=args)
                         if (
                             isinstance(exc, TimeoutError)
                             or launch_attempt >= args.server_launch_retries
@@ -1736,7 +1850,7 @@ def main() -> None:
                             time.sleep(args.repeat_cooldown_s)
                 finally:
                     finalize_start = time.monotonic()
-                    stop_server(proc, log_f, workers)
+                    stop_server(proc, log_f, workers, args=args)
                     finalize_seconds = time.monotonic() - finalize_start
                     if nsys_profile_enabled(args):
                         try:
@@ -1814,7 +1928,7 @@ def main() -> None:
 
         tuner_config = build_tuner_config(args) if args.mode == "tuner" else None
 
-        for m_choices in m_values:
+        for m_choices in [] if args.vanilla_only else m_values:
             run_tag = variant_tag(args, max_candidates, m_choices)
             result_dir = result_root / (
                 f"{model_tag}-{run_tag}-{parallelism_label(args)}-results"
@@ -1846,7 +1960,7 @@ def main() -> None:
                 tuner_config=tuner_config,
             )
 
-        if args.summarize_wins and not args.dry_run:
+        if args.summarize_wins and not args.dry_run and not args.vanilla_only:
             run_metrics_summary(args)
 
 

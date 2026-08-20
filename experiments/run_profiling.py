@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Full controlled-A/B sweep: models x m-values x datasets x batch sizes.
+"""Full controlled-A/B sweep: LASER variants x models x datasets x batches.
 
-Cells: {deepseek, mixtral, qwen} x their candidate_m_values x
-{gsm8k, humaneval} x {bs 32, bs 256} seqs
+Cells: LASER {load, comm} variants x
+{deepseek, mixtral, qwen} x their candidate_m_values x
+{gsm8k, humaneval} x {bs 64, bs 512} seqs
 per rank, every cell run SYMMETRICALLY (forward + reversed replay
 directions) via run_controlled_ab.py.
 
-Within a cell (model, dataset, batch), the baseline recording and the
-profiled baseline replay do not depend on m: they run once in the first
-m-directory and are shared into the other m-directories (token files
-copied, replay_base symlinked), cutting ~25 % of the engine runs.
+LASER load uses post-balance-only with capacity factor 1.1 by default
+(--post-balance-capacity-factor overrides it, e.g. to match a serving sweep).
+LASER comm uses comm-only with hierarchical local<intra-node<inter-node
+communication cost.
+
+Within a workload cell (model, dataset, batch), the baseline recording and
+profiled baseline replay depend on neither LASER variant nor m. They run once
+in the first variant/m directory and are shared into every other directory.
 
 Disk lifecycle (root filesystem is nearly full): every trace.nsys-rep is
 deleted right after its sqlite export exists; each sqlite is deleted as
@@ -23,8 +28,12 @@ below --min-free-gb.
 Resumable: each stage is skipped when its completion marker exists, so
 re-running the sweep continues where it stopped.
 
-Usage:
-  python run_profiling.py [--only deepseek]
+Two-node / four-GPU-per-node example (shared filesystem):
+
+  python run_profiling.py --only deepseek \\
+    --variants post-balance-only comm-only \\
+    --data-parallel-address 10.0.0.10 \\
+    --dp-worker-launch-prefix 'srun -N1 -n1 -w gpu-node-1 --overlap'
 """
 
 from __future__ import annotations
@@ -33,11 +42,22 @@ import argparse
 import gzip
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+from utils.controlled_profile_common import (
+    ProfileTopology,
+    backend_slug,
+    node_label,
+    prompt_path,
+    resolve_topology,
+    router_mode_slug,
+    tokens_path,
+)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DRIVER = SCRIPT_DIR / "run_controlled_ab.py"
@@ -48,14 +68,71 @@ MODEL_MS = {
     "qwen": [10, 16, 22],
 }
 DATASET_BATCHES = {
-    "gsm8k": [32, 256],
-    "humaneval": [32, 256],
+    "gsm8k": [64, 512],
+    "humaneval": [64, 512],
 }
 # Racy chunked-prefill flight: the first steps' prefill split depends on the
 # add-request race and can differ between runs at ANY batch size (observed at
-# bs512 gsm8k and bs32 mixtral); the tail drain can differ by capture edge.
+# bs512 gsm8k and smaller-batch mixtral); the tail drain can differ by capture
+# edge.
 # Trim the same steps from both runs before gating (see FOLLOWUP.md).
-TRIMS = (4, 2)
+#
+# tail=3, not 2: the batch drains over three steps, and the FIRST drain step
+# is already ragged -- a sequence can hit EOS one step apart between the A and
+# B arms, so that step's token count (511 vs 510) and non-MoE CRC differ. With
+# tail=2 that step stays in the window and trips per_step_tokens_identical and
+# non_moe_kernel_signature_identical together. Measured over all 48 bpr512
+# node-analyses of job 39501108: tail=2 leaves 4 mismatched rank pairs (all
+# gsm8k), tail=3 leaves 0, and 4/5/6 are no better -- 3 is exactly sufficient.
+TRIMS = (4, 3)
+
+
+def select_model_ms(
+    models: list[str], overrides: list[str] | None
+) -> dict[str, list[int]]:
+    """Resolve optional ``MODEL=M`` filters without changing defaults."""
+    selected = {model: list(MODEL_MS[model]) for model in models}
+    for item in overrides or []:
+        if "=" not in item:
+            raise ValueError(f"expected MODEL=M for --model-m, got {item!r}")
+        model, raw_m = item.split("=", 1)
+        model = model.strip()
+        try:
+            m = int(raw_m)
+        except ValueError as exc:
+            raise ValueError(f"invalid m in --model-m {item!r}") from exc
+        if model not in selected:
+            raise ValueError(
+                f"--model-m names unselected/unknown model {model!r}"
+            )
+        if m not in MODEL_MS[model]:
+            raise ValueError(
+                f"--model-m {item!r} is outside the standard candidates "
+                f"{MODEL_MS[model]}"
+            )
+        selected[model] = [m]
+    return selected
+
+
+def topology(args: argparse.Namespace) -> ProfileTopology:
+    cached = getattr(args, "_profile_topology", None)
+    if cached is not None:
+        return cached
+    try:
+        resolved = resolve_topology(
+            dp_size=args.dp_size,
+            ranks_per_node=args.data_parallel_size_local,
+            master_address=args.data_parallel_address,
+            worker_launch_prefixes=args.dp_worker_launch_prefix,
+            single_node_default=4,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    args.dp_size = resolved.dp_size
+    args.data_parallel_size_local = resolved.ranks_per_node
+    args.data_parallel_address = resolved.master_address
+    args._profile_topology = resolved
+    return resolved
 
 
 def log(message: str) -> None:
@@ -75,8 +152,10 @@ def run_driver(
     dataset: str,
     batch: int,
     m: int,
+    laser_mode: str,
     trims: tuple[int, int],
 ) -> bool:
+    topo = topology(args)
     command = [
         sys.executable,
         str(DRIVER),
@@ -94,14 +173,41 @@ def run_driver(
         str(batch),
         "--laser-m-choices",
         str(m),
+        "--laser-mode",
+        laser_mode,
         "--analyze-trim-head",
         str(trims[0]),
         "--analyze-trim-tail",
         str(trims[1]),
         "--all2all-backend",
         args.all2all_backend,
+        "--dp-size",
+        str(topo.dp_size),
+        "--data-parallel-size-local",
+        str(topo.ranks_per_node),
+        "--data-parallel-address",
+        topo.master_address,
+        "--master-port-base",
+        str(args.master_port_base),
+        "--profile-barrier-timeout-seconds",
+        str(args.profile_barrier_timeout_seconds),
+        "--trace-finalize-timeout-seconds",
+        str(args.trace_finalize_timeout_seconds),
     ]
-    log_path = run_dir / f"sweep_stage_{stage}.log"
+    if (
+        laser_mode == "post-balance-only"
+        and args.post_balance_capacity_factor is not None
+    ):
+        command += [
+            "--post-balance-capacity-factor",
+            str(args.post_balance_capacity_factor),
+        ]
+    for prefix in topo.worker_launch_prefixes:
+        command += ["--dp-worker-launch-prefix", prefix]
+    log_path = run_dir / f"stage.{stage}.log"
+    if args.dry_run:
+        log(f"DRY-RUN {shlex.join(command)}")
+        return True
     run_dir.mkdir(parents=True, exist_ok=True)
     with log_path.open("w", encoding="utf-8") as handle:
         result = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT)
@@ -137,7 +243,7 @@ def gzip_sidecars(run_dir: Path) -> None:
         if stage_dir.is_symlink():
             continue
         side = stage_dir / "ht_sidecar"
-        for jsonl in side.glob("*.jsonl") if side.is_dir() else []:
+        for jsonl in side.rglob("*.jsonl") if side.is_dir() else []:
             with (
                 jsonl.open("rb") as src,
                 gzip.open(str(jsonl) + ".gz", "wb", compresslevel=6) as dst,
@@ -146,11 +252,20 @@ def gzip_sidecars(run_dir: Path) -> None:
             jsonl.unlink()
 
 
-def marker(run_dir: Path, stage: str) -> bool:
+def marker(run_dir: Path, stage: str, dp_size: int) -> bool:
+    if stage == "prompts":
+        return all(prompt_path(run_dir, rank).exists() for rank in range(dp_size))
+    if stage == "record":
+        return all(
+            tokens_path(run_dir, "baseline", rank).exists()
+            for rank in range(dp_size)
+        )
+    if stage == "record-laser":
+        return all(
+            tokens_path(run_dir, "laser", rank).exists()
+            for rank in range(dp_size)
+        )
     checks = {
-        "prompts": run_dir / "prompts.rank0.json",
-        "record": run_dir / "recorded_tokens.rank0.json",
-        "record-laser": run_dir / "recorded_tokens_laser.rank0.json",
         "replay-base": run_dir / "replay_base" / "run_meta.json",
         "replay-laser": run_dir / "replay_laser" / "run_meta.json",
         "replay-base-r": run_dir / "replay_base_r" / "run_meta.json",
@@ -161,7 +276,9 @@ def marker(run_dir: Path, stage: str) -> bool:
     return checks[stage].exists()
 
 
-def stage_needs_trace(run_dir: Path, stage: str) -> bool:
+def stage_needs_trace(
+    run_dir: Path, stage: str, topo: ProfileTopology
+) -> bool:
     """analyze(-r) needs its input sqlite; if the analysis marker is absent
     but traces were already deleted, we cannot redo it."""
     if stage == "analyze":
@@ -170,42 +287,149 @@ def stage_needs_trace(run_dir: Path, stage: str) -> bool:
         dirs = ("replay_base_r", "replay_laser_r")
     else:
         return True
-    return all(list((run_dir / d).glob("trace*.sqlite")) for d in dirs)
+    return all(
+        any(
+            (run_dir / directory).glob(
+                f"trace.{node_label(node_index, topo.node_range(node_index))}"
+                "*.sqlite"
+            )
+        )
+        for directory in dirs
+        for node_index in range(topo.node_count)
+    )
 
 
-def share_baseline(primary: Path, target: Path) -> None:
+def share_baseline(primary: Path, target: Path, dp_size: int) -> None:
     target.mkdir(parents=True, exist_ok=True)
-    for name in (
-        "prompts.rank0.json",
-        "prompts.rank1.json",
-        "recorded_tokens.rank0.json",
-        "recorded_tokens.rank1.json",
-    ):
-        src, dst = primary / name, target / name
-        if src.exists() and not dst.exists():
-            shutil.copy2(src, dst)
+    for rank in range(dp_size):
+        for src, dst in (
+            (prompt_path(primary, rank), prompt_path(target, rank)),
+            (
+                tokens_path(primary, "baseline", rank),
+                tokens_path(target, "baseline", rank),
+            ),
+        ):
+            if src.exists() and not dst.exists():
+                shutil.copy2(src, dst)
     link = target / "replay_base"
     if not link.exists():
         link.symlink_to(os.path.relpath(primary / "replay_base", target))
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--root", type=Path, default=Path("full-results/profiling"))
     parser.add_argument(
         "--only", nargs="*", default=None, help="Restrict to these model keys."
     )
+    parser.add_argument(
+        "--model-m",
+        action="append",
+        default=None,
+        metavar="MODEL=M",
+        help=(
+            "Restrict a model to one standard m value. Repeat per model, "
+            "for example deepseek=22, mixtral=5, qwen=22."
+        ),
+    )
+    parser.add_argument(
+        "--variants",
+        "--laser-modes",
+        dest="variants",
+        nargs="+",
+        choices=("post-balance-only", "comm-only"),
+        default=("comm-only",),
+        help=(
+            "Modes behind LASER load and LASER comm. Pass "
+            "'post-balance-only comm-only' for the complete matrix; "
+            "default: comm-only."
+        ),
+    )
     parser.add_argument("--min-free-gb", type=float, default=8.0)
     parser.add_argument(
+        "--post-balance-capacity-factor",
+        type=float,
+        default=None,
+        help=(
+            "Capacity factor for the LASER load (post-balance-only) arm, "
+            "forwarded to the controlled driver. Default: the driver's 1.1. "
+            "Set it to whatever the companion serving sweep uses so the "
+            "profiled mechanism matches the served one."
+        ),
+    )
+    parser.add_argument(
         "--all2all-backend",
-        default="deepep_high_throughput",
+        default="deepep_low_latency",
         choices=("deepep_high_throughput", "deepep_low_latency"),
+        help="DeepEP family (default: deepep_low_latency).",
+    )
+    parser.add_argument(
+        "--dp-size",
+        type=int,
+        default=None,
+        help="Global DP size; defaults to nodes x local ranks.",
+    )
+    parser.add_argument(
+        "--data-parallel-size-local",
+        "--dp-size-local",
+        dest="data_parallel_size_local",
+        type=int,
+        default=4,
+        help="DP/GPU ranks per node (default: 4).",
+    )
+    parser.add_argument(
+        "--data-parallel-address",
+        "--master-ip",
+        dest="data_parallel_address",
+        default=None,
+        help="Reachable address of the head node for DP rendezvous.",
+    )
+    parser.add_argument(
+        "--dp-worker-launch-prefix",
+        action="append",
+        default=None,
+        metavar="PREFIX",
+        help=(
+            "One shell-quoted launcher prefix per additional node. For the "
+            "2x4 setting, pass one prefix pinned to the second node."
+        ),
+    )
+    parser.add_argument("--master-port-base", type=int, default=13245)
+    parser.add_argument(
+        "--profile-barrier-timeout-seconds", type=float, default=7200.0
+    )
+    parser.add_argument(
+        "--trace-finalize-timeout-seconds", type=float, default=300.0
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate topology and print every controlled-driver command.",
     )
     args = parser.parse_args()
+    if args.profile_barrier_timeout_seconds <= 0:
+        raise SystemExit("--profile-barrier-timeout-seconds must be positive")
+    if args.trace_finalize_timeout_seconds <= 0:
+        raise SystemExit("--trace-finalize-timeout-seconds must be positive")
+    topo = topology(args)
     root = args.root.resolve()
     root.mkdir(parents=True, exist_ok=True)
 
     models = args.only or list(MODEL_MS)
+    unknown_models = sorted(set(models) - set(MODEL_MS))
+    if unknown_models:
+        raise SystemExit(
+            f"Unknown --only model(s): {unknown_models}; choose from "
+            f"{sorted(MODEL_MS)}"
+        )
+    try:
+        model_ms = select_model_ms(models, args.model_m)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    variants = list(dict.fromkeys(args.variants))
     cells = [
         (model, dataset, batch)
         for model in models
@@ -213,31 +437,51 @@ def main() -> None:
         for batch in DATASET_BATCHES[dataset]
     ]
     log(
-        f"{len(cells)} cells x {'/'.join(str(len(MODEL_MS[m])) for m in models)} "
-        f"m-values; root={root}; free={free_gb(root):.1f} GB"
+        f"{len(cells)} workload cells x {len(variants)} LASER variants "
+        f"({','.join(router_mode_slug(mode) for mode in variants)}) x "
+        f"m-values={model_ms}; "
+        f"backend={backend_slug(args.all2all_backend)}; "
+        f"topology={topo.slug}; root={root}; free={free_gb(root):.1f} GB"
     )
 
     failures: list[str] = []
     for model, dataset, batch in cells:
         trims = TRIMS
-        m_values = MODEL_MS[model]
-        cell = f"{model}-{dataset}-bs{batch}"
-        m_dirs = {m: root / f"{cell}-m{m}" for m in m_values}
-        primary = m_dirs[m_values[0]]
-        log(f"=== CELL {cell} (batch {batch}/rank, m {m_values}) ===")
+        m_values = model_ms[model]
+        workload_cell = (
+            f"{model}-{dataset}-{backend_slug(args.all2all_backend)}-"
+            f"{topo.slug}-bpr{batch}"
+        )
+        m_dirs = {
+            (laser_mode, m): (
+                root
+                / f"laser-{router_mode_slug(laser_mode)}"
+                / f"{workload_cell}-m{m}"
+            )
+            for laser_mode in variants
+            for m in m_values
+        }
+        primary = m_dirs[(variants[0], m_values[0])]
+        log(
+            f"=== WORKLOAD {workload_cell} (batch {batch}/rank, "
+            f"variants={variants}, m={m_values}) ==="
+        )
 
         def stage(
             run_dir: Path,
             name: str,
             m: int,
+            laser_mode: str,
             current_model: str = model,
             current_dataset: str = dataset,
             current_batch: int = batch,
             current_trims: tuple[int, int] = trims,
         ) -> bool:
-            if marker(run_dir, name):
+            if marker(run_dir, name, topo.dp_size):
                 return True
-            if name.startswith("analyze") and not stage_needs_trace(run_dir, name):
+            if not args.dry_run and name.startswith("analyze") and not stage_needs_trace(
+                run_dir, name, topo
+            ):
                 log(f"SKIP {run_dir.name}/{name}: traces already reclaimed")
                 return False
             if free_gb(root) < args.min_free_gb:
@@ -252,84 +496,136 @@ def main() -> None:
                 current_dataset,
                 current_batch,
                 m,
+                laser_mode,
                 current_trims,
             )
-            drop_nsys_rep(run_dir)
+            if not args.dry_run:
+                drop_nsys_rep(run_dir)
             return ok
 
         cell_ok = True
-        # Shared stages in the primary m-dir.
+        # Baseline stages are shared across every router variant and m value.
         for name in ("prompts", "record", "replay-base"):
-            if not stage(primary, name, m_values[0]):
-                failures.append(f"{cell}: {name}")
+            if not stage(primary, name, m_values[0], variants[0]):
+                failures.append(f"{workload_cell}: {name}")
                 cell_ok = False
                 break
         if not cell_ok:
             continue
 
         cell_all_ok = True
-        for m in m_values:
-            run_dir = m_dirs[m]
-            if run_dir != primary:
-                share_baseline(primary, run_dir)
-            ok = True
-            for name in (
-                "replay-laser",
-                "analyze",
-                "record-laser",
-                "replay-base-r",
-                "replay-laser-r",
-                "analyze-r",
-            ):
-                if not stage(run_dir, name, m):
-                    failures.append(f"{cell}-m{m}: {name}")
-                    ok = False
-                    break
-            if ok:
-                verdict = "?"
-                try:
-                    paired = json.loads(
-                        (run_dir / "analysis" / "paired.json").read_text()
+        for laser_mode in variants:
+            variant = f"laser-{router_mode_slug(laser_mode)}"
+            variant_all_ok = True
+            for m in m_values:
+                run_dir = m_dirs[(laser_mode, m)]
+                if run_dir != primary and not args.dry_run:
+                    share_baseline(primary, run_dir, topo.dp_size)
+                ok = True
+                for name in (
+                    "replay-laser",
+                    "analyze",
+                    "record-laser",
+                    "replay-base-r",
+                    "replay-laser-r",
+                    "analyze-r",
+                ):
+                    if not stage(run_dir, name, m, laser_mode):
+                        failures.append(
+                            f"{variant}/{workload_cell}-m{m}: {name}"
+                        )
+                        ok = False
+                        break
+                if ok:
+                    if args.dry_run:
+                        log(
+                            f"M-DONE {variant}/{workload_cell}-m{m}: "
+                            "dry-run"
+                        )
+                        continue
+                    verdict = "?"
+                    gates_valid = False
+                    try:
+                        paired = json.loads(
+                            (run_dir / "analysis" / "paired.json").read_text()
+                        )
+                        reversed_paired = json.loads(
+                            (
+                                run_dir
+                                / "analysis_reversed"
+                                / "paired.json"
+                            ).read_text()
+                        )
+                        walls = [
+                            p["delta_stats_decode"]["wall"]["mean"]
+                            for p in paired["rank_pairs"].values()
+                        ]
+                        reverse_walls = [
+                            p["delta_stats_decode"]["wall"]["mean"]
+                            for p in reversed_paired["rank_pairs"].values()
+                        ]
+                        wall = sum(walls) / max(len(walls), 1)
+                        reverse_wall = sum(reverse_walls) / max(
+                            len(reverse_walls), 1
+                        )
+                        gates_valid = bool(
+                            paired.get("valid")
+                            and reversed_paired.get("valid")
+                        )
+                        verdict = (
+                            f"dwall={wall:+.2f}/{reverse_wall:+.2f}ms(fwd/rev) "
+                            f"valid={paired['valid']}/{reversed_paired['valid']}"
+                        )
+                    except Exception as exc:  # reporting only
+                        verdict = f"report-error {exc!r}"
+                    log(
+                        f"M-DONE {variant}/{workload_cell}-m{m}: {verdict}"
                     )
-                    reversed_paired = json.loads(
-                        (run_dir / "analysis_reversed" / "paired.json").read_text()
-                    )
-                    wall = sum(
-                        p["delta_stats_decode"]["wall"]["mean"]
-                        for p in paired["rank_pairs"].values()
-                    ) / max(len(paired["rank_pairs"]), 1)
-                    verdict = (
-                        f"dwall {wall:+.2f} ms "
-                        f"valid={paired['valid']}/{reversed_paired['valid']}"
-                    )
-                except Exception as exc:  # reporting only
-                    verdict = f"report-error {exc!r}"
-                log(f"M-DONE {cell}-m{m}: {verdict}")
-                # Reclaim this m's private traces only when the stages ran
-                # AND the validity gates passed in both directions; anything
-                # else keeps its traces so it can be re-analysed after a fix
-                # (disk guard still applies).
-                if "valid=True/True" in verdict:
-                    for d in ("replay_laser", "replay_base_r", "replay_laser_r"):
-                        drop_sqlite(run_dir / d)
-                    gzip_sidecars(run_dir)
+                    # Reclaim this m's private traces only when both replay
+                    # directions pass every validity gate.
+                    if gates_valid:
+                        for directory in (
+                            "replay_laser",
+                            "replay_base_r",
+                            "replay_laser_r",
+                        ):
+                            drop_sqlite(run_dir / directory)
+                        gzip_sidecars(run_dir)
+                    else:
+                        failures.append(
+                            f"{variant}/{workload_cell}-m{m}: "
+                            f"invalid profiling result ({verdict})"
+                        )
+                        log(
+                            f"KEEP-TRACES {variant}/{workload_cell}-m{m}: "
+                            "gates not clean"
+                        )
+                        variant_all_ok = False
                 else:
-                    log(f"KEEP-TRACES {cell}-m{m}: gates not clean")
-                    cell_all_ok = False
-            else:
-                cell_all_ok = False
-        # Reclaim the shared baseline trace once every m is done with it.
-        if cell_all_ok:
+                    variant_all_ok = False
+            cell_all_ok = cell_all_ok and variant_all_ok
+            log(
+                f"VARIANT-DONE {variant}/{workload_cell} "
+                f"all_ok={variant_all_ok}"
+            )
+        # Reclaim the one baseline trace after all variants and m values.
+        if cell_all_ok and not args.dry_run:
             drop_sqlite(primary / "replay_base")
             gzip_sidecars(primary)
-        log(f"CELL-DONE {cell} all_ok={cell_all_ok} (free {free_gb(root):.1f} GB)")
+        log(
+            f"WORKLOAD-DONE {workload_cell} all_ok={cell_all_ok} "
+            f"(free {free_gb(root):.1f} GB)"
+        )
 
     log(f"SWEEP-COMPLETE failures={len(failures)}")
     for failure in failures:
         log(f"  FAILED: {failure}")
-    (root / "sweep_failures.json").write_text(
-        json.dumps(failures, indent=1), encoding="utf-8"
-    )
+    if not args.dry_run:
+        (root / "sweep_failures.json").write_text(
+            json.dumps(failures, indent=1), encoding="utf-8"
+        )
+    if failures:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

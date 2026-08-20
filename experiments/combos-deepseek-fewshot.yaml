@@ -1,0 +1,34 @@
+# DeepSeek MoE few-shot benchmark config: gsm8k 8-shot / humaneval 4-shot
+# prompts (~5-8x longer prefill than zero-shot) — the realistic-workload
+# regime where the MoE all-to-all carries large token counts. Dataset entry
+# here is a placeholder; run_m_sweep --dataset gsm8k|humaneval overrides it.
+#
+# NOT SUBMITTED YET — arrival rates below are a first bracket, uncalibrated
+# for the few-shot prefill load: ar=0 (closed-loop) measures capacity
+# directly, the finite rates give open-loop points around the expected knee.
+# Recalibrate after the first vanilla cell if both finite rates saturate.
+model: "deepseek-ai/deepseek-moe-16b-chat"
+base_url: "http://localhost:8000"
+tokenizer: "deepseek-ai/deepseek-moe-16b-chat"
+
+datasets:
+  - ["hf", "openai/gsm8k"]
+
+input_output:
+  - [256, 256]
+
+# The second value is the prompt pool size in duration mode.
+concurrency_prompts:
+  - [512, 512]
+
+arrival_rate:
+  - 0
+  - 32
+  - 64
+
+warmup_prompts: 128
+request_duration: 60
+
+# --few-shot N: number of solved exemplars prepended per prompt (gsm8k caps
+# at 8, humaneval at 4 — values above the cap are clamped).
+benchmark_extra_args: ["--few-shot", "8"]

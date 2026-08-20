@@ -163,6 +163,16 @@ def annotate_result(
     os.replace(tmpfile, outfile)
 
 
+def benchmark_max_concurrency_args(concurrency: int | None) -> list[str]:
+    """Translate the config's system-wide client concurrency into CLI args."""
+    if concurrency is None:
+        return []
+    value = int(concurrency)
+    if value <= 0:
+        raise ValueError(f"concurrency must be positive, got {concurrency!r}")
+    return ["--max-concurrency", str(value)]
+
+
 def run_benchmark(common_args, result_dir, dataset, dataset_path,
                   input_len, output_len, concurrency, num_prompts, arrival_rate=0,
                   warmup_prompts=0, request_duration=None, imbalance=None,
@@ -192,6 +202,7 @@ def run_benchmark(common_args, result_dir, dataset, dataset_path,
         input_len = 0  # HF dataset defines its own input lengths
 
     args += ["--num-prompts", str(num_prompts)]
+    args += benchmark_max_concurrency_args(concurrency)
     if arrival_rate > 0:
         args += ["--request-rate", str(arrival_rate)]
         if request_duration is not None:

@@ -1,0 +1,22 @@
+# DeepSeek MoE prefill-heavy regime probe: long inputs, short outputs, so the
+# MoE all-to-all runs at large token counts (bandwidth-bound) instead of the
+# decode latency floor. Closed-loop (arrival_rate 0) measures peak sustained
+# capacity per config directly — no knee calibration needed.
+model: "deepseek-ai/deepseek-moe-16b-chat"
+base_url: "http://localhost:8000"
+tokenizer: "deepseek-ai/deepseek-moe-16b-chat"
+
+datasets:
+  - ["random", ""]
+
+input_output:
+  - [1024, 64]
+
+# The second value is the prompt pool size (also the stop condition at ar=0).
+concurrency_prompts:
+  - [512, 1024]
+
+arrival_rate:
+  - 0
+
+warmup_prompts: 128
