@@ -254,7 +254,7 @@ async def get_request(
         await asyncio.sleep(interval)
 
 
-def compute_steady_state_metrics(outputs, benchmark_start_time, plateau_frac=0.9):
+def compute_steady_state_metrics(outputs, benchmark_start_time):
     """Score the run over its steady-state plateau instead of its whole duration.
 
     An open-loop run has three phases: concurrency ramps up for ~one e2e
