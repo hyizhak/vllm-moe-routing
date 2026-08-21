@@ -16,13 +16,21 @@ sys.path.insert(0, str(EXPERIMENTS))
 import run_controlled_ab as driver  # noqa: E402
 from run_profiling import select_model_ms  # noqa: E402
 from run_sweep import benchmark_max_concurrency_args  # noqa: E402
-from analyze_time_breakdown import load_sidecar_files  # noqa: E402
+from analyze_time_breakdown import (  # noqa: E402
+    LABEL_SIDECAR_NAME,
+    load_graph_node_labels,
+    load_sidecar_files,
+    read_graph_node_labels,
+    save_graph_node_labels,
+)
 from utils.ht_sidecar_source import load_rows as load_metric_rows  # noqa: E402
 from controlled_ab_worker import _wait_for_barrier, _write_barrier  # noqa: E402
 from utils.controlled_profile_common import (  # noqa: E402
+    BATCHED_DP_MOE_BACKENDS,
     node_label,
     prompt_path,
     resolve_topology,
+    uses_batched_dp_moe,
     router_mode_slug,
     tokens_path,
     worker_log_path,
@@ -295,3 +303,90 @@ def test_node_analysis_artifacts_merge_with_namespaced_ranks(tmp_path: Path):
     )
     assert kernel_map["observed"][0]["count"] == 3
     assert "A/node01-ranks004-007/pid10.tid1" in summary["ranks"]
+
+
+# ---------------------------------------------------------------------------
+# Graph-node label cache. CUDA_GRAPH_NODE_EVENTS only exists in the
+# graph-capture range, and run_profiling.py reclaims each sqlite once its
+# analyses finish, so the resolved map has to survive on its own.
+# ---------------------------------------------------------------------------
+
+
+def _empty_sqlite(path: Path) -> Path:
+    import sqlite3
+
+    sqlite3.connect(str(path)).close()
+    return path
+
+
+def test_graph_label_roundtrip(tmp_path):
+    labels = {
+        (42, 1): ("dispatch", "model.layers.0.mlp.experts"),
+        (42, 2): ("compute", "model.layers.0.mlp.experts"),
+        (43, 1): ("dispatch", "model.layers.0.mlp.experts"),
+    }
+    path = tmp_path / LABEL_SIDECAR_NAME
+    save_graph_node_labels(path, labels)
+    assert read_graph_node_labels(path) == labels
+
+
+def test_graph_labels_recovered_after_capture_range_is_reclaimed(tmp_path):
+    labels = {(42, 555): ("compute", "model.layers.3.mlp.experts")}
+    save_graph_node_labels(tmp_path / LABEL_SIDECAR_NAME, labels)
+    # trace.1 (which held CUDA_GRAPH_NODE_EVENTS) is gone; only trace.2 is left
+    # and it has no graph table at all.
+    survivor = _empty_sqlite(tmp_path / "trace.2.sqlite")
+    assert load_graph_node_labels([survivor]) == labels
+
+
+def test_graph_labels_absent_without_a_cache(tmp_path):
+    survivor = _empty_sqlite(tmp_path / "trace.2.sqlite")
+    assert load_graph_node_labels([survivor]) == {}
+
+
+# ---------------------------------------------------------------------------
+# vllm#39107 alignment: under a batched-all2all backend the MoE dispatch
+# quantum, the scheduler token budget and the batch size are one number.
+# ---------------------------------------------------------------------------
+
+
+def test_batched_dp_backends_mirror_vllm():
+    """The worker's copy must not drift from ParallelConfig's list."""
+    parallel = pytest.importorskip("vllm.config.parallel")
+    assert BATCHED_DP_MOE_BACKENDS == parallel.ParallelConfig.BATCHED_DP_MOE_BACKENDS
+
+
+@pytest.mark.parametrize(
+    "backend,dp_size,expected",
+    [
+        ("deepep_low_latency", 2, True),
+        ("deepep_low_latency", 1, False),   # no DP -> not batched
+        ("deepep_high_throughput", 2, False),
+        ("deepep_high_throughput", 1, False),
+    ],
+)
+def test_uses_batched_dp_moe(backend, dp_size, expected):
+    assert uses_batched_dp_moe(backend, dp_size) is expected
+
+
+@pytest.mark.parametrize("batch", [256, 512, 1024])
+def test_ll_budget_never_trips_the_scheduler_guard(batch):
+    """max_num_batched_tokens >= max_num_seqs holds for every cell size.
+
+    Before the alignment the scheduler default pinned the budget to 256 while
+    the sweep varied the batch, so bs512 and bs1024 raised
+    "max_num_batched_tokens (256) must be greater than or equal to
+    max_num_seqs" and the cell could not run at all.
+    """
+    scheduler = pytest.importorskip("vllm.config.scheduler")
+    budget = batch  # what the worker derives from the single flag
+    scheduler.SchedulerConfig(
+        max_num_batched_tokens=budget,
+        max_num_seqs=batch,
+        enable_chunked_prefill=True,
+    )
+
+
+def test_ht_cells_keep_the_stock_scheduler_defaults():
+    """Only the batched backend is realigned; HT must be left alone."""
+    assert not uses_batched_dp_moe("deepep_high_throughput", 2)

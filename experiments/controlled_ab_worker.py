@@ -45,6 +45,7 @@ from utils.controlled_profile_common import (  # noqa: E402
     prompt_path,
     rank_label,
     tokens_path,
+    uses_batched_dp_moe,
     worker_meta_path,
 )
 
@@ -75,7 +76,16 @@ def parse_args() -> argparse.Namespace:
                         "absent = baseline top-k router.")
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--warmup-max-tokens", type=int, default=8)
-    parser.add_argument("--max-num-seqs", type=int, default=32)
+    parser.add_argument(
+        "--max-num-seqs",
+        type=int,
+        default=32,
+        help=(
+            "Batch size. Under a batched-all2all backend this one flag also "
+            "sets max_num_batched_tokens and VLLM_MOE_DP_CHUNK_SIZE, which "
+            "vllm#39107 makes the same number."
+        ),
+    )
     parser.add_argument("--max-model-len", type=int, default=2048)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.85)
     parser.add_argument("--seed", type=int, default=0)
@@ -127,6 +137,21 @@ def _wait_for_barrier(
 def main() -> int:
     args = parse_args()
 
+    # vllm-project/vllm#39107's design: under a batched-all2all backend the MoE
+    # dispatch quantum *is* the scheduler's per-step token budget. Upstream got
+    # that by deleting VLLM_MOE_DP_CHUNK_SIZE and sourcing the size from
+    # max_num_batched_tokens. This tree still carries the env var, so the three
+    # numbers can drift apart -- and they did: the scheduler default added in
+    # 67f93cab pins max_num_batched_tokens to 256 while the sweep varies
+    # max_num_seqs per cell. Drive all three from --max-num-seqs, the one flag
+    # the sweep already sets (bs256 / bs512 / bs1024).
+    ll_token_budget: int | None = None
+    if uses_batched_dp_moe(args.all2all_backend, args.dp_size):
+        ll_token_budget = args.max_num_seqs
+        # Must precede the vllm import: envs.VLLM_MOE_DP_CHUNK_SIZE is read at
+        # class-definition time by FusedMoEConfig.max_num_tokens.
+        os.environ["VLLM_MOE_DP_CHUNK_SIZE"] = str(ll_token_budget)
+
     # DP group membership must be in the environment before vllm is imported.
     os.environ["VLLM_DP_RANK"] = str(args.rank)
     os.environ["VLLM_DP_RANK_LOCAL"] = str(args.local_rank)
@@ -158,6 +183,8 @@ def main() -> int:
         gpu_memory_utilization=args.gpu_memory_utilization,
         seed=args.seed,
     )
+    if ll_token_budget is not None:
+        engine_kwargs["max_num_batched_tokens"] = ll_token_budget
     if args.laser_config_json:
         laser_configs = json.loads(args.laser_config_json)
         engine_kwargs["additional_config"] = {"laser_configs": laser_configs}
@@ -340,6 +367,14 @@ def main() -> int:
             "gpu_memory_utilization": args.gpu_memory_utilization,
             "all2all_backend": args.all2all_backend,
             "dp_size": args.dp_size,
+            # None under a non-batched backend, where the scheduler keeps its
+            # usage-context default and the env var is irrelevant.
+            "max_num_batched_tokens": ll_token_budget,
+            "moe_dp_chunk_size": (
+                int(os.environ["VLLM_MOE_DP_CHUNK_SIZE"])
+                if ll_token_budget is not None
+                else None
+            ),
         },
         "replay_check": check,
         "profile_coordination": {
