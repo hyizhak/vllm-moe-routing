@@ -312,9 +312,12 @@ def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
 # resolved map next to the trace makes trace.1 disposable without that loss.
 LABEL_SIDECAR_NAME = "graph_node_labels.json.gz"
 
-# Below this share of graph ops carrying a phase label the breakdown is
-# reported as degraded rather than quietly published.
-GRAPH_LABEL_MIN_COVERAGE = 0.99
+# Above this share of *MoE* graph ops stranded without a phase label the
+# breakdown is reported as degraded rather than quietly published. Overall
+# label coverage is not the test: attention/norm/dense graph nodes sit in no
+# vllm_moe_phase range and are legitimately unlabelled, and at small batch they
+# outnumber the MoE ones several to one.
+GRAPH_MOE_STRANDED_MAX = 0.01
 
 
 def _label_sidecar_path(sqlite_paths: tuple[Path, ...]) -> Path | None:
@@ -1234,6 +1237,13 @@ def interval_analyze(
         "graph_ops_labelled": trace.graph_ops_labelled,
         "graph_label_coverage": (
             trace.graph_ops_labelled / trace.graph_ops if trace.graph_ops else 1.0
+        ),
+        "graph_moe_ops": trace.graph_moe_ops,
+        "graph_moe_ops_unlabelled": trace.graph_moe_ops_unlabelled,
+        "graph_moe_stranded_fraction": (
+            trace.graph_moe_ops_unlabelled / trace.graph_moe_ops
+            if trace.graph_moe_ops
+            else 0.0
         ),
         "step_window_overlaps": {
             rank.tag: rank.window_overlaps for rank in ranks
@@ -2560,20 +2570,21 @@ def main() -> None:
                 f"across {diag.get('rule_default_ops', 0)} ops\n"
                 f"  step-window overlaps: {diag['step_window_overlaps']}; "
                 f"graph ops: {diag['graph_ops']} "
-                f"(labelled {diag.get('graph_label_coverage', 1.0):.2%})"
+                f"({diag.get('graph_moe_ops', 0)} MoE, "
+                f"{diag.get('graph_moe_ops_unlabelled', 0)} stranded)"
             )
-            coverage = diag.get("graph_label_coverage", 1.0)
-            if diag["graph_ops"] and coverage < GRAPH_LABEL_MIN_COVERAGE:
-                unlabelled = diag["graph_ops"] - diag.get("graph_ops_labelled", 0)
+            stranded = diag.get("graph_moe_stranded_fraction", 0.0)
+            if stranded > GRAPH_MOE_STRANDED_MAX:
                 emit(
-                    f"  *** DEGRADED: {unlabelled} of {diag['graph_ops']} graph "
-                    f"ops carry no phase label ({coverage:.2%} covered). "
-                    "CUDA_GRAPH_NODE_EVENTS lives in the graph-capture range "
-                    f"(trace.1) and no {LABEL_SIDECAR_NAME} was found beside "
-                    "the trace, so those ops fall back to LOC_STEP and their "
-                    "expert kernels are counted as moe_glue_step. The MoE "
-                    "breakdown for this report is NOT trustworthy -- re-export "
-                    "the capture-range series or re-run the profile."
+                    f"  *** DEGRADED: {diag['graph_moe_ops_unlabelled']} of "
+                    f"{diag['graph_moe_ops']} MoE graph ops carry no phase "
+                    f"label ({stranded:.2%}). CUDA_GRAPH_NODE_EVENTS lives in "
+                    "the graph-capture range and no "
+                    f"{LABEL_SIDECAR_NAME} was found beside the trace, so those "
+                    "ops fall back to LOC_STEP and their expert kernels are "
+                    "counted as moe_glue_step. The MoE breakdown for this "
+                    "report is NOT trustworthy -- re-export the capture-range "
+                    "series or re-run the profile."
                 )
             for row in diag.get("rule_default_top", [])[:5]:
                 if row["total_ms"] < 1.0:

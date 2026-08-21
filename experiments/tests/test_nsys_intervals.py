@@ -530,7 +530,8 @@ def test_single_device_keeps_the_plain_tag():
 # ---------------------------------------------------------------------------
 
 
-def _minimal_graph_sqlite(path, node_id=555, with_graph_table=False):
+def _minimal_graph_sqlite(path, node_id=555, with_graph_table=False,
+                          kernel_name="batched_triton_kernel"):
     """Smallest sqlite load_raw_trace will ingest: one graph kernel in a step."""
     import sqlite3 as _sq
 
@@ -550,7 +551,7 @@ def _minimal_graph_sqlite(path, node_id=555, with_graph_table=False):
     )
     gtid = (42 << 24) | 7  # _pid_of/_serialized_tid split on the 24-bit boundary
     con.execute("INSERT INTO StringIds VALUES (1, 'cudaGraphLaunch')")
-    con.execute("INSERT INTO StringIds VALUES (2, 'batched_triton_kernel')")
+    con.execute("INSERT INTO StringIds VALUES (2, ?)", (kernel_name,))
     con.execute(
         "INSERT INTO NVTX_EVENTS VALUES (1000, 2000, 0,"
         " 'vllm_moe_step|tokens=32', ?, NULL)",
@@ -581,6 +582,29 @@ def test_graph_label_coverage_counts_labelled_nodes(tmp_path):
     labelled = ni.load_raw_trace(db, {(pid, 555): ("compute", "L0")})
     assert labelled.graph_ops == 1
     assert labelled.graph_ops_labelled == 1
+
+    # The metric that gates the DEGRADED warning is the MoE-only one.
+    assert (unlabelled.graph_moe_ops, unlabelled.graph_moe_ops_unlabelled) == (1, 1)
+    assert (labelled.graph_moe_ops, labelled.graph_moe_ops_unlabelled) == (1, 0)
+
+
+def test_unlabelled_non_moe_graph_op_is_not_stranded(tmp_path):
+    """Attention/norm graph nodes sit in no MoE phase and never carry a label.
+
+    Gating on overall label coverage called a perfectly good trace degraded --
+    at bs32 the non-MoE graph nodes outnumbered the MoE ones roughly 6:1, so
+    coverage read 39% on a run whose every deep_ep and expert kernel was
+    correctly placed. Only stranded MoE ops count.
+    """
+    db = tmp_path / "trace.2.sqlite"
+    _minimal_graph_sqlite(
+        db, node_id=777, kernel_name="void flash::flash_fwd_splitkv_kernel<x>"
+    )
+    trace = ni.load_raw_trace(db)
+    assert trace.graph_ops == 1
+    assert trace.graph_ops_labelled == 0     # unlabelled...
+    assert trace.graph_moe_ops == 0          # ...but not MoE, so not stranded
+    assert trace.graph_moe_ops_unlabelled == 0
 
 
 def test_unlabelled_graph_op_degrades_to_step_location(tmp_path):

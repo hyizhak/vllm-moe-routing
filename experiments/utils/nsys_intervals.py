@@ -382,6 +382,13 @@ def _pid_of(global_id: int) -> int:
     return (int(global_id) >> 24) & 0x00FFFFFF
 
 
+# MoE kernels identifiable from the name alone. Used only to tell whether a
+# graph op *should* have carried a phase label: these always run inside a
+# dispatch/compute/combine range, so one at LOC_STEP means the label was lost.
+_PHASE_BOUND_MOE_RE = re.compile(
+    r"deep_ep::|" + _EXPERT_GEMM_RE + r"|" + _EXPERT_ACT_RE
+)
+
 _LAUNCH_NAME_RE = re.compile(
     r"^(cu|cuda)(Graph)?(LaunchKernel|LaunchKernelEx|LaunchKernelExC"
     r"|Launch|Memcpy|Memset|MemsetD)"
@@ -410,11 +417,17 @@ class RawTrace:
     skipped_other_thread: int = 0
     skipped_other_thread_ns: int = 0
     graph_ops: int = 0
-    # Graph ops whose (pid, graphNodeId) resolved to a phase. When this falls
-    # short of graph_ops the phase NVTX could not be recovered and those ops
-    # degrade to LOC_STEP, where expert kernels become moe_glue_step -- a
-    # silently worse breakdown, so the analyzer reports the ratio loudly.
+    # Graph ops whose (pid, graphNodeId) resolved to a phase. Informational
+    # only: most graph ops are attention/norm/dense, which sit in no
+    # vllm_moe_phase range and can never carry a label, so a low ratio here is
+    # normal and says nothing about correctness.
     graph_ops_labelled: int = 0
+    # The measure that does matter: MoE kernels -- named unambiguously, so the
+    # judgement needs no phase -- that got no label and therefore land at
+    # LOC_STEP, where expert GEMMs become moe_glue_step. In a healthy trace
+    # this is 0; it goes large exactly when the label map is lost.
+    graph_moe_ops: int = 0
+    graph_moe_ops_unlabelled: int = 0
 
 
 def load_raw_trace(
@@ -507,8 +520,15 @@ def load_raw_trace(
                 tid, api_start = hit
                 if node is not None:
                     trace.graph_ops += 1
-                    if graph_node_labels and (pid, int(node)) in graph_node_labels:
+                    labelled = bool(graph_node_labels) and (
+                        (pid, int(node)) in graph_node_labels
+                    )
+                    if labelled:
                         trace.graph_ops_labelled += 1
+                    if _PHASE_BOUND_MOE_RE.search(str(name)):
+                        trace.graph_moe_ops += 1
+                        if not labelled:
+                            trace.graph_moe_ops_unlabelled += 1
                 ops_by_pid[pid].append(
                     (
                         int(start),
