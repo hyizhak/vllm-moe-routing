@@ -303,12 +303,97 @@ def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
     return {str(row[1]) for row in connection.execute(f'PRAGMA table_info("{quoted}")')}
 
 
+# Graph-node labels live in CUDA_GRAPH_NODE_EVENTS, which is only present in
+# the *graph-capture* capture range (``trace.1``), while the replayed steps
+# that get analysed are in a later range (``trace.2``). The disk lifecycle in
+# run_profiling.py deletes each sqlite once its analyses complete, so a later
+# re-analysis can silently lose the labels: every graph op then falls back to
+# LOC_STEP and its expert kernels are demoted to moe_glue_step. Persisting the
+# resolved map next to the trace makes trace.1 disposable without that loss.
+LABEL_SIDECAR_NAME = "graph_node_labels.json.gz"
+
+# Below this share of graph ops carrying a phase label the breakdown is
+# reported as degraded rather than quietly published.
+GRAPH_LABEL_MIN_COVERAGE = 0.99
+
+
+def _label_sidecar_path(sqlite_paths: tuple[Path, ...]) -> Path | None:
+    if not sqlite_paths:
+        return None
+    return sqlite_paths[0].parent / LABEL_SIDECAR_NAME
+
+
+def _encode_labels(
+    labels: dict[tuple[int, int], tuple[str, str]],
+) -> dict[str, Any]:
+    """Intern the (phase, layer) pairs; they repeat across ~all node ids."""
+    table: dict[tuple[str, str], int] = {}
+    per_pid: dict[str, dict[str, int]] = defaultdict(dict)
+    for (pid, node_id), pair in labels.items():
+        index = table.setdefault(pair, len(table))
+        per_pid[str(pid)][str(node_id)] = index
+    pairs = [list(pair) for pair, _ in sorted(table.items(), key=lambda kv: kv[1])]
+    return {"version": 1, "pairs": pairs, "labels": per_pid}
+
+
+def _decode_labels(payload: dict[str, Any]) -> dict[tuple[int, int], tuple[str, str]]:
+    pairs = [tuple(item) for item in payload.get("pairs", [])]
+    out: dict[tuple[int, int], tuple[str, str]] = {}
+    for pid, nodes in payload.get("labels", {}).items():
+        for node_id, index in nodes.items():
+            out[(int(pid), int(node_id))] = pairs[index]  # type: ignore[assignment]
+    return out
+
+
+def save_graph_node_labels(
+    path: Path, labels: dict[tuple[int, int], tuple[str, str]]
+) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with gzip.open(tmp, "wt", encoding="utf-8") as handle:
+        json.dump(_encode_labels(labels), handle, separators=(",", ":"))
+    tmp.replace(path)
+
+
+def read_graph_node_labels(path: Path) -> dict[tuple[int, int], tuple[str, str]]:
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
+        return _decode_labels(json.load(handle))
+
+
 def load_graph_node_labels(
     sqlite_paths: Iterable[Path],
 ) -> dict[tuple[int, int], tuple[str, str]]:
-    """Map ``(pid, graphNodeId)`` to an MoE phase from graph construction."""
+    """Map ``(pid, graphNodeId)`` to an MoE phase from graph construction.
+
+    Reads CUDA_GRAPH_NODE_EVENTS when it is still on disk and caches the
+    resolved map beside the trace; falls back to that cache once the
+    capture-range sqlite holding the table has been reclaimed.
+    """
     normalized = tuple(dict.fromkeys(path.resolve() for path in sqlite_paths))
-    return _load_graph_node_labels_cached(normalized)
+    labels = _load_graph_node_labels_cached(normalized)
+    sidecar = _label_sidecar_path(normalized)
+    if sidecar is None:
+        return labels
+    if labels:
+        if not sidecar.exists():
+            try:
+                save_graph_node_labels(sidecar, labels)
+            except OSError as exc:  # pragma: no cover - best-effort cache
+                print(f"[warn] could not cache graph labels: {exc}", file=sys.stderr)
+        return labels
+    if sidecar.exists():
+        try:
+            recovered = read_graph_node_labels(sidecar)
+        except (OSError, ValueError, KeyError, IndexError) as exc:
+            print(f"[warn] unreadable {sidecar}: {exc}", file=sys.stderr)
+            return labels
+        print(
+            f"[info] graph node labels recovered from {sidecar.name} "
+            f"({len(recovered)} nodes); the capture-range sqlite holding "
+            "CUDA_GRAPH_NODE_EVENTS is gone",
+            file=sys.stderr,
+        )
+        return recovered
+    return labels
 
 
 @lru_cache(maxsize=32)
@@ -952,6 +1037,7 @@ MOE_GROUPS = (
     "comm_combine",
     "expert_gemm",
     "expert_activation",
+    "expert_other",
     "shared_expert",
     "moe_routing",
     "moe_layout",
@@ -1117,6 +1203,7 @@ def interval_analyze(
 
     total_ns = sum(total_op_ns.values())
     unmatched_ns = sum(entry[1] for entry in classifier.unmatched.values())
+    defaulted_ns = sum(entry[1] for entry in classifier.defaulted.values())
     diagnostics = {
         "instrumentation": instrumentation,
         "sqlite_path": str(sqlite_path),
@@ -1131,7 +1218,23 @@ def interval_analyze(
         "skipped_other_thread_ms": trace.skipped_other_thread_ns / ni.NS_PER_MS,
         "rule_fallback_ops": sum(e[0] for e in classifier.unmatched.values()),
         "rule_fallback_ms": unmatched_ns / ni.NS_PER_MS,
+        # Names carried only by a per-location catch-all. Unlike
+        # rule_fallback_* this can actually be nonzero, and a large value
+        # means the rule table has stopped describing the workload.
+        "rule_default_ops": sum(e[0] for e in classifier.defaulted.values()),
+        "rule_default_ms": defaulted_ns / ni.NS_PER_MS,
+        "rule_default_top": [
+            {"location": loc, "name": nm, "count": e[0],
+             "total_ms": e[1] / ni.NS_PER_MS}
+            for (loc, nm), e in sorted(
+                classifier.defaulted.items(), key=lambda kv: -kv[1][1]
+            )[:10]
+        ],
         "graph_ops": trace.graph_ops,
+        "graph_ops_labelled": trace.graph_ops_labelled,
+        "graph_label_coverage": (
+            trace.graph_ops_labelled / trace.graph_ops if trace.graph_ops else 1.0
+        ),
         "step_window_overlaps": {
             rank.tag: rank.window_overlaps for rank in ranks
         },
@@ -2452,9 +2555,33 @@ def main() -> None:
                 f"  rule-fallback (unclassified name) GPU time: "
                 f"{diag['rule_fallback_ms']:.1f} ms "
                 f"across {diag['rule_fallback_ops']} ops\n"
+                f"  rule-default (catch-all only) GPU time: "
+                f"{diag.get('rule_default_ms', 0.0):.1f} ms "
+                f"across {diag.get('rule_default_ops', 0)} ops\n"
                 f"  step-window overlaps: {diag['step_window_overlaps']}; "
-                f"graph ops: {diag['graph_ops']}"
+                f"graph ops: {diag['graph_ops']} "
+                f"(labelled {diag.get('graph_label_coverage', 1.0):.2%})"
             )
+            coverage = diag.get("graph_label_coverage", 1.0)
+            if diag["graph_ops"] and coverage < GRAPH_LABEL_MIN_COVERAGE:
+                unlabelled = diag["graph_ops"] - diag.get("graph_ops_labelled", 0)
+                emit(
+                    f"  *** DEGRADED: {unlabelled} of {diag['graph_ops']} graph "
+                    f"ops carry no phase label ({coverage:.2%} covered). "
+                    "CUDA_GRAPH_NODE_EVENTS lives in the graph-capture range "
+                    f"(trace.1) and no {LABEL_SIDECAR_NAME} was found beside "
+                    "the trace, so those ops fall back to LOC_STEP and their "
+                    "expert kernels are counted as moe_glue_step. The MoE "
+                    "breakdown for this report is NOT trustworthy -- re-export "
+                    "the capture-range series or re-run the profile."
+                )
+            for row in diag.get("rule_default_top", [])[:5]:
+                if row["total_ms"] < 1.0:
+                    break
+                emit(
+                    f"    default[{row['location']}] {row['total_ms']:9.1f} ms "
+                    f"x{row['count']:<8} {row['name'][:60]}"
+                )
             if diag["assertion_errors"]:
                 emit(
                     f"  SANITY ASSERTION FAILURES: {len(diag['assertion_errors'])}"

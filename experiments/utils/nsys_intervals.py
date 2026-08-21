@@ -20,6 +20,13 @@ Semantics (documented once, used everywhere):
 - *wall duration* — end minus start of an envelope (``step_wall_ms``,
   ``moe_wall_ms``).
 
+Rank identity: one table per (pid, tid, deviceId). NVTX steps are per-thread
+but GPU ops are per-device, and unioning two devices' timelines into one rank
+would invent overlap that never happened -- Nsight's own overlap recipes group
+by (pid, deviceId) for the same reason. The tag stays ``pid<P>.tid<T>`` unless
+a thread actually drove more than one device, which keeps single-GPU-per-worker
+traces (every trace in this repo so far) tagged exactly as before.
+
 Step assignment policy: a GPU op belongs to the step whose CPU-side NVTX
 step range contained its launching API call. Ops launched between step
 ranges ("interstice": sampler, DP-sync collectives, dummy DP forwards) are
@@ -188,6 +195,12 @@ _MOE_GLUE_RE = r"vllm::moe::|moe_align|count_and_sort_expert|expert_first_token"
 _EXPERT_GEMM_RE = (
     r"fused_moe_kernel|deep_gemm|DeepGemm|fp8_gemm|grouped_gemm|group_gemm"
     r"|moe_wna16|marlin_moe|cutlass_moe|batched_.*gemm"
+    # BatchedTritonExperts -- the expert kernel of the DeepEP low-latency
+    # decode path -- launches ``batched_triton_kernel`` (and, when invoked
+    # per expert, ``expert_triton_kernel``). Neither name contains "gemm",
+    # so ``batched_.*gemm`` never matched them: the single largest kernel
+    # in every LL trace fell through to the compute catch-all below.
+    r"|batched_triton_kernel|expert_triton_kernel"
 )
 _EXPERT_ACT_RE = r"act_and_mul|silu|gelu|swiglu"
 _ATTENTION_RE = (
@@ -225,7 +238,20 @@ DEFAULT_RULES: tuple[Rule, ...] = (
     Rule(frozenset({LOC_COMPUTE}), _EXPERT_GEMM_RE, EXPERT, "expert_gemm"),
     Rule(frozenset({LOC_COMPUTE}), _EXPERT_ACT_RE, EXPERT, "expert_activation"),
     Rule(frozenset({LOC_COMPUTE}), _MOE_GLUE_RE, OTHER_MOE, "moe_glue_compute"),
-    Rule(frozenset({LOC_COMPUTE}), r".", OTHER_MOE, "moe_glue_compute"),
+    # Non-kernel ops are never compute. Nsight's own overlap recipes only
+    # ever classify CUPTI_ACTIVITY_KIND_KERNEL rows, so memcpy/memset must
+    # be taken out before the default-to-compute rule below sees them.
+    Rule(frozenset({LOC_COMPUTE}), r"^mem(cpy|set)$", OTHER_MOE,
+         "moe_glue_compute"),
+    # Default to compute, after nsys_recipe/lib/nccl.py::add_kernel_type,
+    # which marks a kernel as communication only when its name says so and
+    # calls everything else compute. Defaulting the other way (the previous
+    # behaviour) means an unrecognised expert kernel leaves compute_active
+    # and the comm/compute overlap silently, with the wall partition still
+    # balancing -- exactly how batched_triton_kernel went unnoticed. The
+    # group is named apart from expert_gemm so the audit map still shows
+    # which kernels were only classified by the default.
+    Rule(frozenset({LOC_COMPUTE}), r".", EXPERT, "expert_other"),
     # Sidecar staging copies (deepep_stats_logger): the tiny pinned D2H
     # copies are the only memcpys inside the dispatch phase, so a dedicated
     # group makes the instrumentation cost directly reportable from the
@@ -284,6 +310,11 @@ class KernelClassifier:
         # (location, name) -> [count, total_ns]; serialized as the audit map.
         self.observed: dict[tuple[str, str, str, str], list[int]] = {}
         self.unmatched: dict[tuple[str, str], list[int]] = {}
+        # Names that only matched a per-location catch-all (pattern ".").
+        # ``unmatched`` can never fire while every location has a catch-all,
+        # so this is the diagnostic that actually surfaces "the rules do not
+        # know this kernel".
+        self.defaulted: dict[tuple[str, str], list[int]] = {}
 
     def classify(self, location: str, name: str) -> tuple[str, str, int | None]:
         key = (location, name)
@@ -306,6 +337,12 @@ class KernelClassifier:
             miss = self.unmatched.setdefault((location, name), [0, 0])
             miss[0] += 1
             miss[1] += duration_ns
+        elif rule_index is not None and rule_index >= 0 and (
+            self.rules[rule_index].pattern == "."
+        ):
+            fell = self.defaulted.setdefault((location, name), [0, 0])
+            fell[0] += 1
+            fell[1] += duration_ns
         return coarse, group
 
     def mapping_report(self) -> dict[str, Any]:
@@ -358,7 +395,7 @@ class RawTrace:
     sqlite_path: str
     # per pid: list of op tuples
     # (gpu_start, gpu_end, stream, tid, api_start, name, kind, bytes,
-    #  graph_node_id, grid_crc_component)
+    #  graph_node_id, device_id)
     ops_by_pid: dict[int, list[tuple]] = field(default_factory=dict)
     # (pid, tid) -> sorted [(start, end, tokens)]
     steps: dict[tuple[int, int], list[tuple[int, int, int]]] = field(
@@ -373,6 +410,11 @@ class RawTrace:
     skipped_other_thread: int = 0
     skipped_other_thread_ns: int = 0
     graph_ops: int = 0
+    # Graph ops whose (pid, graphNodeId) resolved to a phase. When this falls
+    # short of graph_ops the phase NVTX could not be recovered and those ops
+    # degrade to LOC_STEP, where expert kernels become moe_glue_step -- a
+    # silently worse breakdown, so the analyzer reports the ratio loudly.
+    graph_ops_labelled: int = 0
 
 
 def load_raw_trace(
@@ -449,12 +491,12 @@ def load_raw_trace(
         def ingest(query: str, kind: str, has_name: bool, has_bytes: bool) -> None:
             for row in connection.execute(query):
                 if has_name and has_bytes:
-                    start, end, stream, gpid, corr, node, name, nbytes = row
+                    start, end, stream, gpid, corr, node, device, name, nbytes = row
                 elif has_name:
-                    start, end, stream, gpid, corr, node, name = row
+                    start, end, stream, gpid, corr, node, device, name = row
                     nbytes = 0
                 else:
-                    start, end, stream, gpid, corr, node, nbytes = row
+                    start, end, stream, gpid, corr, node, device, nbytes = row
                     name = kind
                 pid = _pid_of(gpid)
                 hit = api.get((pid, int(corr))) if corr is not None else None
@@ -465,6 +507,8 @@ def load_raw_trace(
                 tid, api_start = hit
                 if node is not None:
                     trace.graph_ops += 1
+                    if graph_node_labels and (pid, int(node)) in graph_node_labels:
+                        trace.graph_ops_labelled += 1
                 ops_by_pid[pid].append(
                     (
                         int(start),
@@ -476,13 +520,14 @@ def load_raw_trace(
                         kind,
                         int(nbytes or 0),
                         int(node) if node is not None else None,
+                        int(device) if device is not None else -1,
                     )
                 )
 
         if "CUPTI_ACTIVITY_KIND_KERNEL" in tables:
             ingest(
                 "SELECT k.start, k.end, k.streamId, k.globalPid, k.correlationId,"
-                " k.graphNodeId, s.value,"
+                " k.graphNodeId, k.deviceId, s.value,"
                 " (k.gridX * 1048576 + k.gridY * 1024 + k.gridZ)"
                 " FROM CUPTI_ACTIVITY_KIND_KERNEL AS k"
                 " JOIN StringIds AS s ON s.id = k.demangledName",
@@ -493,7 +538,7 @@ def load_raw_trace(
         if "CUPTI_ACTIVITY_KIND_MEMCPY" in tables:
             ingest(
                 "SELECT start, end, streamId, globalPid, correlationId,"
-                " graphNodeId, bytes FROM CUPTI_ACTIVITY_KIND_MEMCPY",
+                " graphNodeId, deviceId, bytes FROM CUPTI_ACTIVITY_KIND_MEMCPY",
                 "memcpy",
                 has_name=False,
                 has_bytes=True,
@@ -501,7 +546,7 @@ def load_raw_trace(
         if "CUPTI_ACTIVITY_KIND_MEMSET" in tables:
             ingest(
                 "SELECT start, end, streamId, globalPid, correlationId,"
-                " graphNodeId, bytes FROM CUPTI_ACTIVITY_KIND_MEMSET",
+                " graphNodeId, deviceId, bytes FROM CUPTI_ACTIVITY_KIND_MEMSET",
                 "memset",
                 has_name=False,
                 has_bytes=True,
@@ -676,6 +721,7 @@ class RankTable:
     pid: int
     tid: int
     records: list[StepRecord]
+    device_id: int = -1
     step_window_overlaps: int = 0
     assertion_errors: list[str] = field(default_factory=list)
 
@@ -731,212 +777,229 @@ def build_step_tables(
             continue
         # This fork emits steps from one thread per worker process.
         for tid, step_ranges in sorted(pid_step_threads.items()):
-            phase_ranges = trace.phases.get((pid, tid), [])
-            records = [
-                StepRecord(
-                    seq=index + 1,
-                    tokens=tokens,
-                    cpu_start=start,
-                    cpu_end=end,
-                )
-                for index, (start, end, tokens) in enumerate(step_ranges)
-            ]
-            if not records:
+            # GPU ops are per-device while NVTX steps are per-thread. Nsight's
+            # own overlap recipes group by (pid, deviceId) for exactly this
+            # reason: unioning two GPUs' timelines into one rank would invent
+            # overlap that never happened. Build one table per device the
+            # thread actually drove, and only widen the tag when there is more
+            # than one, so single-GPU-per-process traces keep their tags.
+            thread_devices = sorted({op[9] for op in ops if op[3] == tid})
+            if not thread_devices:
                 continue
-            table = RankTable(
-                tag=f"pid{pid}.tid{tid}", pid=pid, tid=tid, records=records
-            )
-
-            # Pre-index dispatch ranges per step for routing-op attribution.
-            phase_starts = [r[0] for r in phase_ranges]
-
-            for op in ops:
-                (
-                    gpu_start,
-                    gpu_end,
-                    stream,
-                    op_tid,
-                    api_start,
-                    name,
-                    kind,
-                    extra,
-                    node_id,
-                ) = op
-                if op_tid != tid:
-                    # Op launched from a different thread of this process.
-                    # It is handled by that thread's own table when one
-                    # exists; otherwise it is counted as skipped so coverage
-                    # reporting stays honest.
-                    if op_tid not in pid_step_threads:
-                        trace.skipped_other_thread += 1
-                        trace.skipped_other_thread_ns += gpu_end - gpu_start
-                    continue
-                step_index = _locate(step_ranges, api_start)
-                phase_index = _locate(phase_ranges, api_start) if step_index is not None else None
-
-                # CUDA-graph node path: phase/layer from graph construction.
-                phase = layer = None
-                if phase_index is not None:
-                    _, _, phase, layer = phase_ranges[phase_index]
-                elif node_id is not None:
-                    label = node_labels.get((pid, node_id))
-                    if label is not None:
-                        phase, layer = label
-
-                if step_index is None:
-                    location = LOC_INTERSTICE
-                    target = _preceding(step_ranges, api_start)
-                    if target is None:
-                        continue  # before the first step: warmup, ignore
-                    record = records[target]
-                elif phase is None:
-                    location = LOC_STEP
-                    record = records[step_index]
-                else:
-                    location = phase
-                    record = records[step_index]
-
-                duration = gpu_end - gpu_start
-                coarse, group = classifier.record(location, name, duration)
-                interval = (gpu_start, gpu_end)
-                record.sums[coarse] += duration
-                record.sums["group:" + group] += duration
-                record.counts[coarse] += 1
-                if kind != "kernel":
-                    record.memcpy_bytes += extra if kind == "memcpy" else 0
-
-                if location == LOC_INTERSTICE:
-                    if coarse == DUMMY_MOE:
-                        record.dummy.append(interval)
-                    else:
-                        record.interstice.append(interval)
-                    continue
-
-                # Forward op: extend step GPU window.
-                if record.gpu_start < 0 or gpu_start < record.gpu_start:
-                    record.gpu_start = gpu_start
-                if gpu_end > record.gpu_end:
-                    record.gpu_end = gpu_end
-
-                if coarse == COMM:
-                    record.comm.append(interval)
-                    if group == "comm_combine":
-                        record.comm_combine.append(interval)
-                    else:
-                        record.comm_dispatch.append(interval)
-                elif coarse == EXPERT:
-                    record.expert.append(interval)
-                elif coarse == OTHER_MOE:
-                    record.other_moe.append(interval)
-                else:
-                    record.non_moe.append(interval)
-                    if kind == "kernel":
-                        record.non_moe_kernels += 1
-
-                # Layer attribution for envelopes / comm windows.
-                env_layer = None
-                if phase is not None and layer is not None:
-                    env_layer = layer
-                elif coarse == OTHER_MOE and location == LOC_STEP:
-                    # Routing op: attribute to the next dispatch range in the
-                    # same step on this thread.
-                    nxt = bisect_right(phase_starts, api_start)
-                    while nxt < len(phase_ranges):
-                        candidate = phase_ranges[nxt]
-                        if candidate[0] > record.cpu_end:
-                            break
-                        if candidate[2] == LOC_DISPATCH:
-                            env_layer = candidate[3]
-                            break
-                        nxt += 1
-                if env_layer is not None:
-                    env = record.layer_env.get(env_layer)
-                    if env is None:
-                        record.layer_env[env_layer] = [gpu_start, gpu_end]
-                    else:
-                        if gpu_start < env[0]:
-                            env[0] = gpu_start
-                        if gpu_end > env[1]:
-                            env[1] = gpu_end
-                if coarse == COMM and layer is not None:
-                    slot = record.layer_comm.setdefault(
-                        layer,
-                        {
-                            "dispatch": [None, None, 0],
-                            "combine": [None, None, 0],
-                        },
+            for device in thread_devices:
+                phase_ranges = trace.phases.get((pid, tid), [])
+                records = [
+                    StepRecord(
+                        seq=index + 1,
+                        tokens=tokens,
+                        cpu_start=start,
+                        cpu_end=end,
                     )
-                    part = "combine" if group == "comm_combine" else "dispatch"
-                    window = slot[part]
-                    if window[0] is None or gpu_start < window[0]:
-                        window[0] = gpu_start
-                    if window[1] is None or gpu_end > window[1]:
-                        window[1] = gpu_end
-                    window[2] += duration
-
-            # Legacy phase spans: per phase-range instance, span of its ops.
-            span_state: dict[int, list[int]] = {}
-            for op in ops:
-                gpu_start, gpu_end, _, op_tid, api_start = op[0], op[1], op[2], op[3], op[4]
-                if op_tid != tid:
+                    for index, (start, end, tokens) in enumerate(step_ranges)
+                ]
+                if not records:
                     continue
-                phase_index = _locate(phase_ranges, api_start)
-                if phase_index is None:
-                    continue
-                window = span_state.get(phase_index)
-                if window is None:
-                    span_state[phase_index] = [gpu_start, gpu_end]
-                else:
-                    if gpu_start < window[0]:
-                        window[0] = gpu_start
-                    if gpu_end > window[1]:
-                        window[1] = gpu_end
-            for phase_index, (lo, hi) in span_state.items():
-                start, _, phase, _ = phase_ranges[phase_index]
-                step_index = _locate(step_ranges, start)
-                if step_index is not None:
-                    records[step_index].phase_spans[phase] += hi - lo
-
-            # Workload signature: crc over launch-ordered non-MoE kernels.
-            for record in records:
-                record.finalize()
-            crc_by_step: dict[int, int] = {}
-            for op in ops:
-                gpu_start, gpu_end, _, op_tid, api_start, name, kind = (
-                    op[0], op[1], op[2], op[3], op[4], op[5], op[6]
+                tag = f"pid{pid}.tid{tid}"
+                if len(thread_devices) > 1:
+                    tag = f"{tag}.dev{device}"
+                table = RankTable(
+                    tag=tag, pid=pid, tid=tid, records=records,
+                    device_id=device,
                 )
-                if op_tid != tid or kind != "kernel":
-                    continue
-                step_index = _locate(step_ranges, api_start)
-                if step_index is None:
-                    continue
-                phase_index = _locate(phase_ranges, api_start)
-                location = phase_ranges[phase_index][2] if phase_index is not None else LOC_STEP
-                coarse, group, _ = classifier.classify(location, name)
-                # Workload signature over ATTENTION kernels only: they are
-                # router-independent and capture batch/seqlen shapes fully.
-                # Broader NON_MOE hashing leaks router-adjacent elementwise
-                # ops (e.g. top-k weight renormalisation) and then differs on
-                # every step between routers by construction.
-                if coarse != NON_MOE or group != "attention":
-                    continue
-                grid = op[7]
-                seq = records[step_index].seq
-                crc_by_step[seq] = zlib.crc32(
-                    struct.pack("<IQ", zlib.crc32(name.encode()) & 0xFFFFFFFF, grid),
-                    crc_by_step.get(seq, 0),
-                )
-            for record in records:
-                record.non_moe_crc = crc_by_step.get(record.seq, 0)
 
-            # next-step windows + overlap detection + assertions.
-            with_window = [r for r in records if r.gpu_start >= 0]
-            for current, following in zip(with_window, with_window[1:]):
-                current.next_gpu_start = following.gpu_start
-                if following.gpu_start < current.gpu_end:
-                    table.step_window_overlaps += 1
-            for record in records:
-                table.assertion_errors.extend(record.assert_sane())
-            tables[table.tag] = table
+                # Pre-index dispatch ranges per step for routing-op attribution.
+                phase_starts = [r[0] for r in phase_ranges]
+
+                for op in ops:
+                    (
+                        gpu_start,
+                        gpu_end,
+                        stream,
+                        op_tid,
+                        api_start,
+                        name,
+                        kind,
+                        extra,
+                        node_id,
+                        op_device,
+                    ) = op
+                    if op_device != device:
+                        continue
+                    if op_tid != tid:
+                        # Op launched from a different thread of this process.
+                        # It is handled by that thread's own table when one
+                        # exists; otherwise it is counted as skipped so coverage
+                        # reporting stays honest.
+                        if op_tid not in pid_step_threads:
+                            trace.skipped_other_thread += 1
+                            trace.skipped_other_thread_ns += gpu_end - gpu_start
+                        continue
+                    step_index = _locate(step_ranges, api_start)
+                    phase_index = _locate(phase_ranges, api_start) if step_index is not None else None
+
+                    # CUDA-graph node path: phase/layer from graph construction.
+                    phase = layer = None
+                    if phase_index is not None:
+                        _, _, phase, layer = phase_ranges[phase_index]
+                    elif node_id is not None:
+                        label = node_labels.get((pid, node_id))
+                        if label is not None:
+                            phase, layer = label
+
+                    if step_index is None:
+                        location = LOC_INTERSTICE
+                        target = _preceding(step_ranges, api_start)
+                        if target is None:
+                            continue  # before the first step: warmup, ignore
+                        record = records[target]
+                    elif phase is None:
+                        location = LOC_STEP
+                        record = records[step_index]
+                    else:
+                        location = phase
+                        record = records[step_index]
+
+                    duration = gpu_end - gpu_start
+                    coarse, group = classifier.record(location, name, duration)
+                    interval = (gpu_start, gpu_end)
+                    record.sums[coarse] += duration
+                    record.sums["group:" + group] += duration
+                    record.counts[coarse] += 1
+                    if kind != "kernel":
+                        record.memcpy_bytes += extra if kind == "memcpy" else 0
+
+                    if location == LOC_INTERSTICE:
+                        if coarse == DUMMY_MOE:
+                            record.dummy.append(interval)
+                        else:
+                            record.interstice.append(interval)
+                        continue
+
+                    # Forward op: extend step GPU window.
+                    if record.gpu_start < 0 or gpu_start < record.gpu_start:
+                        record.gpu_start = gpu_start
+                    if gpu_end > record.gpu_end:
+                        record.gpu_end = gpu_end
+
+                    if coarse == COMM:
+                        record.comm.append(interval)
+                        if group == "comm_combine":
+                            record.comm_combine.append(interval)
+                        else:
+                            record.comm_dispatch.append(interval)
+                    elif coarse == EXPERT:
+                        record.expert.append(interval)
+                    elif coarse == OTHER_MOE:
+                        record.other_moe.append(interval)
+                    else:
+                        record.non_moe.append(interval)
+                        if kind == "kernel":
+                            record.non_moe_kernels += 1
+
+                    # Layer attribution for envelopes / comm windows.
+                    env_layer = None
+                    if phase is not None and layer is not None:
+                        env_layer = layer
+                    elif coarse == OTHER_MOE and location == LOC_STEP:
+                        # Routing op: attribute to the next dispatch range in the
+                        # same step on this thread.
+                        nxt = bisect_right(phase_starts, api_start)
+                        while nxt < len(phase_ranges):
+                            candidate = phase_ranges[nxt]
+                            if candidate[0] > record.cpu_end:
+                                break
+                            if candidate[2] == LOC_DISPATCH:
+                                env_layer = candidate[3]
+                                break
+                            nxt += 1
+                    if env_layer is not None:
+                        env = record.layer_env.get(env_layer)
+                        if env is None:
+                            record.layer_env[env_layer] = [gpu_start, gpu_end]
+                        else:
+                            if gpu_start < env[0]:
+                                env[0] = gpu_start
+                            if gpu_end > env[1]:
+                                env[1] = gpu_end
+                    if coarse == COMM and layer is not None:
+                        slot = record.layer_comm.setdefault(
+                            layer,
+                            {
+                                "dispatch": [None, None, 0],
+                                "combine": [None, None, 0],
+                            },
+                        )
+                        part = "combine" if group == "comm_combine" else "dispatch"
+                        window = slot[part]
+                        if window[0] is None or gpu_start < window[0]:
+                            window[0] = gpu_start
+                        if window[1] is None or gpu_end > window[1]:
+                            window[1] = gpu_end
+                        window[2] += duration
+
+                # Legacy phase spans: per phase-range instance, span of its ops.
+                span_state: dict[int, list[int]] = {}
+                for op in ops:
+                    gpu_start, gpu_end, _, op_tid, api_start = op[0], op[1], op[2], op[3], op[4]
+                    if op_tid != tid or op[9] != device:
+                        continue
+                    phase_index = _locate(phase_ranges, api_start)
+                    if phase_index is None:
+                        continue
+                    window = span_state.get(phase_index)
+                    if window is None:
+                        span_state[phase_index] = [gpu_start, gpu_end]
+                    else:
+                        if gpu_start < window[0]:
+                            window[0] = gpu_start
+                        if gpu_end > window[1]:
+                            window[1] = gpu_end
+                for phase_index, (lo, hi) in span_state.items():
+                    start, _, phase, _ = phase_ranges[phase_index]
+                    step_index = _locate(step_ranges, start)
+                    if step_index is not None:
+                        records[step_index].phase_spans[phase] += hi - lo
+
+                # Workload signature: crc over launch-ordered non-MoE kernels.
+                for record in records:
+                    record.finalize()
+                crc_by_step: dict[int, int] = {}
+                for op in ops:
+                    gpu_start, gpu_end, _, op_tid, api_start, name, kind = (
+                        op[0], op[1], op[2], op[3], op[4], op[5], op[6]
+                    )
+                    if op_tid != tid or kind != "kernel" or op[9] != device:
+                        continue
+                    step_index = _locate(step_ranges, api_start)
+                    if step_index is None:
+                        continue
+                    phase_index = _locate(phase_ranges, api_start)
+                    location = phase_ranges[phase_index][2] if phase_index is not None else LOC_STEP
+                    coarse, group, _ = classifier.classify(location, name)
+                    # Workload signature over ATTENTION kernels only: they are
+                    # router-independent and capture batch/seqlen shapes fully.
+                    # Broader NON_MOE hashing leaks router-adjacent elementwise
+                    # ops (e.g. top-k weight renormalisation) and then differs on
+                    # every step between routers by construction.
+                    if coarse != NON_MOE or group != "attention":
+                        continue
+                    grid = op[7]
+                    seq = records[step_index].seq
+                    crc_by_step[seq] = zlib.crc32(
+                        struct.pack("<IQ", zlib.crc32(name.encode()) & 0xFFFFFFFF, grid),
+                        crc_by_step.get(seq, 0),
+                    )
+                for record in records:
+                    record.non_moe_crc = crc_by_step.get(record.seq, 0)
+
+                # next-step windows + overlap detection + assertions.
+                with_window = [r for r in records if r.gpu_start >= 0]
+                for current, following in zip(with_window, with_window[1:]):
+                    current.next_gpu_start = following.gpu_start
+                    if following.gpu_start < current.gpu_end:
+                        table.step_window_overlaps += 1
+                for record in records:
+                    table.assertion_errors.extend(record.assert_sane())
+                tables[table.tag] = table
 
     return tables, classifier
