@@ -1003,7 +1003,11 @@ def zero_experts_compute_triton(
 
 # Adapted from: https://github.com/sgl-project/sglang/pull/2628
 def get_config_file_name(
-    E: int, N: int, dtype: str | None, block_shape: list[int] | None = None
+    E: int,
+    N: int,
+    dtype: str | None,
+    block_shape: list[int] | None = None,
+    batched: bool = False,
 ) -> str:
     device_name = current_platform.get_device_name().replace(" ", "_")
     # Set device_name to H200 if a device from the H200 family is detected
@@ -1013,7 +1017,13 @@ def get_config_file_name(
     block_shape_selector = (
         "" if not block_shape or not all(block_shape) else f",block_shape={block_shape}"
     ).replace(" ", "")
-    return f"E={E},N={N},device_name={device_name}{dtype_selector}{block_shape_selector}.json"  # noqa: E501
+    # BatchedTritonExperts (the DeepEP low-latency expert GEMM) has a padded,
+    # fixed-capacity-per-expert layout, so its optimum differs from the
+    # contiguous fused_experts kernel at the same (E, N). Keep the two tuned
+    # config sets in separate files instead of letting them overwrite each
+    # other.
+    batched_selector = ",batched=true" if batched else ""
+    return f"E={E},N={N},device_name={device_name}{dtype_selector}{block_shape_selector}{batched_selector}.json"  # noqa: E501
 
 
 # Adapted from: https://github.com/sgl-project/sglang/pull/2628
@@ -1024,6 +1034,7 @@ def get_moe_configs(
     dtype: str | None,
     block_n: int | None = None,
     block_k: int | None = None,
+    batched: bool = False,
 ) -> dict[int, Any] | None:
     """
     Return optimized configurations for the fused MoE kernel.
@@ -1041,22 +1052,30 @@ def get_moe_configs(
     # First look up if an optimized configuration is available in the configs
     # directory
     block_shape = [block_n, block_k] if block_n and block_k else None
-    json_file_name = get_config_file_name(E, N, dtype, block_shape)
+    # A batched caller prefers its own tuned file, then falls back to the
+    # contiguous one (which is what it used before batched tuning existed).
+    json_file_names = []
+    if batched:
+        json_file_names.append(
+            get_config_file_name(E, N, dtype, block_shape, batched=True)
+        )
+    json_file_names.append(get_config_file_name(E, N, dtype, block_shape))
 
     config_file_paths = []
-
     # note that we prioritize user defined config
     user_defined_config_folder = envs.VLLM_TUNED_CONFIG_FOLDER
-    if user_defined_config_folder is not None:
-        user_defined_config_file_path = os.path.join(
-            user_defined_config_folder, json_file_name
+    for json_file_name in json_file_names:
+        if user_defined_config_folder is not None:
+            config_file_paths.append(
+                os.path.join(user_defined_config_folder, json_file_name)
+            )
+        config_file_paths.append(
+            os.path.join(
+                os.path.dirname(os.path.realpath(__file__)),
+                "configs",
+                json_file_name,
+            )
         )
-        config_file_paths.append(user_defined_config_file_path)
-
-    default_config_file_path = os.path.join(
-        os.path.dirname(os.path.realpath(__file__)), "configs", json_file_name
-    )
-    config_file_paths.append(default_config_file_path)
 
     for config_file_path in config_file_paths:
         if os.path.exists(config_file_path):
@@ -1249,7 +1268,7 @@ def try_get_optimal_moe_config(
             N = N * 2
         block_n = block_shape[0] if block_shape else 0
         block_k = block_shape[1] if block_shape else 0
-        configs = get_moe_configs(E, N, dtype, block_n, block_k)
+        configs = get_moe_configs(E, N, dtype, block_n, block_k, batched=batched)
 
         if configs:
             # If an optimal configuration map has been found, look up the
