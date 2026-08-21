@@ -663,6 +663,18 @@ def spawn_workers(
                 # join only exists if nsys is capturing during graph capture.
                 # Without it every MoE interval reads 0.00 ms.
                 env["VLLM_MOE_NSYS_CAPTURE_GRAPHS"] = "1"
+                # ...but the worker STOPS the cuda profiler once capture_model()
+                # returns unless this is set, and nsys runs with
+                # --capture-range-end=stop, so that first stop ends the whole
+                # session -- before the measured batch has run. The trace then
+                # holds only the graph-capture window: phase NVTX (emitted from
+                # the MoE layers during _dummy_run) but no
+                # `vllm_moe_step|tokens=` (emitted in _model_forward, which only
+                # execute_model calls), and the analyzer aborts with "No
+                # 'vllm_moe_step|tokens=' GPU-projected NVTX ranges found".
+                # run_m_sweep.py already pairs the two flags; this path did not,
+                # which cost job 40535707 its first profiling cells.
+                env["VLLM_MOE_NSYS_CONTINUOUS_CAPTURE"] = "1"
                 # The DeepEP stats sidecar polls its staging events from the
                 # host (cudaEventQuery), which is illegal while a stream is
                 # capturing and invalidates the capture outright -- the engine
