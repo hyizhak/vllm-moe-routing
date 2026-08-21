@@ -348,6 +348,19 @@ def main() -> None:
             "default: comm-only."
         ),
     )
+    parser.add_argument(
+        "--batches",
+        type=int,
+        nargs="+",
+        default=None,
+        help=(
+            "Per-DP-rank batch sizes to profile (default: the DATASET_BATCHES "
+            "table, 64 and 512). Serving runs at a per-rank in-flight count "
+            "set by offered load -- job 40228591 measured 35-394 -- so a "
+            "profiling batch matching that regime is what makes the two "
+            "comparable; 64 and 512 bracket it without matching it."
+        ),
+    )
     parser.add_argument("--min-free-gb", type=float, default=8.0)
     parser.add_argument(
         "--post-balance-capacity-factor",
@@ -430,11 +443,12 @@ def main() -> None:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     variants = list(dict.fromkeys(args.variants))
+    batches_override = list(dict.fromkeys(args.batches)) if args.batches else None
     cells = [
         (model, dataset, batch)
         for model in models
         for dataset in DATASET_BATCHES
-        for batch in DATASET_BATCHES[dataset]
+        for batch in (batches_override or DATASET_BATCHES[dataset])
     ]
     log(
         f"{len(cells)} workload cells x {len(variants)} LASER variants "
