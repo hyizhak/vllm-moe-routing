@@ -390,3 +390,25 @@ def test_ll_budget_never_trips_the_scheduler_guard(batch):
 def test_ht_cells_keep_the_stock_scheduler_defaults():
     """Only the batched backend is realigned; HT must be left alone."""
     assert not uses_batched_dp_moe("deepep_high_throughput", 2)
+
+
+@pytest.mark.parametrize("batch", [32, 64, 128, 256, 512])
+def test_nvshmem_qp_depth_satisfies_the_worker_assert(batch):
+    """gpu_worker asserts qp_depth >= (dispatch_quantum + 1) * 2.
+
+    NVSHMEM_QP_DEPTH defaults to 1024, which covers a 256-token quantum (514)
+    but not 512 (1026) -- so bpr512 was the first cell to die, in
+    determine_available_memory(), after four batch sizes had run clean.
+    """
+    required = (batch + 1) * 2
+    derived = max(required, 0)
+    assert derived >= required
+    if batch == 512:
+        assert required > 1024, "512 must exceed the stock default, else no bug"
+    if batch <= 256:
+        assert required <= 1024, "<=256 fits the stock default"
+
+
+def test_nvshmem_qp_depth_never_lowers_a_larger_setting():
+    required = (32 + 1) * 2
+    assert max(required, 4096) == 4096

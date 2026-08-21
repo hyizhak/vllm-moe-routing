@@ -151,6 +151,18 @@ def main() -> int:
         # Must precede the vllm import: envs.VLLM_MOE_DP_CHUNK_SIZE is read at
         # class-definition time by FusedMoEConfig.max_num_tokens.
         os.environ["VLLM_MOE_DP_CHUNK_SIZE"] = str(ll_token_budget)
+        # The NVSHMEM queue has to hold the whole dispatch, and gpu_worker.py
+        # asserts it outright:
+        #   assert nvshmem_qp_depth >= (num_max_dispatch_tokens_per_rank+1)*2
+        # NVSHMEM_QP_DEPTH defaults to 1024, so a 512-token quantum needs 1026
+        # and dies during determine_available_memory() -- the first batch size
+        # large enough to break, since 256 only needs 514. Derive it from the
+        # same budget rather than leaving it to the caller's environment, and
+        # never lower a larger value someone set deliberately.
+        required_qp_depth = (ll_token_budget + 1) * 2
+        os.environ["NVSHMEM_QP_DEPTH"] = str(
+            max(required_qp_depth, int(os.environ.get("NVSHMEM_QP_DEPTH", 0)))
+        )
 
     # DP group membership must be in the environment before vllm is imported.
     os.environ["VLLM_DP_RANK"] = str(args.rank)
@@ -370,6 +382,11 @@ def main() -> int:
             # None under a non-batched backend, where the scheduler keeps its
             # usage-context default and the env var is irrelevant.
             "max_num_batched_tokens": ll_token_budget,
+            "nvshmem_qp_depth": (
+                int(os.environ["NVSHMEM_QP_DEPTH"])
+                if ll_token_budget is not None
+                else None
+            ),
             "moe_dp_chunk_size": (
                 int(os.environ["VLLM_MOE_DP_CHUNK_SIZE"])
                 if ll_token_budget is not None
