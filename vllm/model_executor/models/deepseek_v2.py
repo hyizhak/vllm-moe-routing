@@ -24,6 +24,7 @@
 # limitations under the License.
 """Inference-only DeepseekV2/DeepseekV3 model."""
 
+import os
 import typing
 from collections.abc import Callable, Iterable
 from itertools import islice
@@ -351,7 +352,14 @@ class DeepseekV2MoE(nn.Module):
                 reduce_results=False,
                 renormalize=config.norm_topk_prob,
                 quant_config=quant_config,
-                use_grouped_topk=True,
+                # With a single expert group (deepseek-moe V1) grouped top-k
+                # degenerates to plain top-k; take the fused topk_softmax
+                # kernel instead of the eager grouped chain (~6 launches per
+                # layer of host overhead in eager mode).
+                # VLLM_DEEPSEEK_FORCE_GROUPED_TOPK=1 restores the eager
+                # grouped path for A/B comparisons.
+                use_grouped_topk=(getattr(config, "n_group", 1) or 1) > 1
+                or os.environ.get("VLLM_DEEPSEEK_FORCE_GROUPED_TOPK") == "1",
                 num_expert_group=getattr(config, "n_group", 1),
                 topk_group=getattr(config, "topk_group", 1),
                 prefix=f"{prefix}.experts",
