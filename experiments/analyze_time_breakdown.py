@@ -80,6 +80,11 @@ class ProjectedRange:
     gpu_ops: int
     range_id: int
     range_stack: tuple[int, ...]
+    # True when this range came from CPU-side NVTX_EVENTS rather than the
+    # nvtx_gpu_proj_trace report, i.e. it has NO GPU projection.  Such a range
+    # is usable ONLY for logical step identity and NVTX hierarchy; its
+    # timestamps must never be treated as GPU execution-time boundaries.
+    cpu_only: bool = False
 
 
 @dataclass
@@ -203,6 +208,73 @@ def _indexed_steps(
     return indexed
 
 
+def load_cpu_step_ranges(sqlite_path: Path) -> list[ProjectedRange]:
+    """Read ``vllm_moe_step`` NVTX ranges straight from ``NVTX_EVENTS``.
+
+    Under CUDA graph replay the step range wraps only a ``cudaGraphLaunch``.
+    With ``--cuda-graph-trace=node`` Nsight does not trace graphs as a whole,
+    so that range encloses no projectable GPU operation and is absent from the
+    ``nvtx_gpu_proj_trace`` report entirely -- while the *phase* ranges survive,
+    because they are additionally bound to replayed work through
+    ``CUDA_GRAPH_NODE_EVENTS``/``graphNodeId``.  The result is a report holding
+    hundreds of thousands of phases and zero steps, which strands every phase
+    as "without a containing model-forward range".
+
+    These recovered ranges carry CPU timestamps, so they are marked
+    ``cpu_only`` and are used ONLY for logical step identity and NVTX
+    hierarchy.  Their GPU columns are left at zero and are never read; the
+    forward's GPU extent is derived from its own phases instead.
+    """
+    ranges: list[ProjectedRange] = []
+    uri = sqlite_path.as_uri() + "?mode=ro"
+    with sqlite3.connect(uri, uri=True) as connection:
+        tables = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        if "NVTX_EVENTS" not in tables:
+            return ranges
+        has_strings = "StringIds" in tables
+        text_expr = "COALESCE(n.text, s.value)" if has_strings else "n.text"
+        join = "LEFT JOIN StringIds AS s ON s.id = n.textId " if has_strings else ""
+        query = (
+            f"SELECT n.start, n.end, n.globalTid, {text_expr} "
+            f"FROM NVTX_EVENTS AS n {join}"
+            "WHERE n.end IS NOT NULL AND n.globalTid IS NOT NULL"
+        )
+        for synthetic_id, (start, end, global_tid, text_value) in enumerate(
+            connection.execute(query)
+        ):
+            name = str(text_value or "")
+            marker = _parse_marker(name)
+            if marker is None or marker[0] != "step":
+                continue
+            _, _, _, num_tokens = marker
+            ranges.append(
+                ProjectedRange(
+                    name=name,
+                    kind="step",
+                    phase=None,
+                    layer=None,
+                    num_tokens=num_tokens,
+                    gpu_ms=0.0,
+                    gpu_start_ns=0,
+                    gpu_end_ns=0,
+                    orig_start_ns=int(start),
+                    orig_end_ns=int(end),
+                    pid=_serialized_pid(int(global_tid)),
+                    tid=_serialized_tid(int(global_tid)),
+                    gpu_ops=0,
+                    range_id=-1 - synthetic_id,
+                    range_stack=(),
+                    cpu_only=True,
+                )
+            )
+    return ranges
+
+
 def projection_to_rows(
     ranges: Iterable[ProjectedRange],
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, tuple[int, int]]]:
@@ -216,19 +288,11 @@ def projection_to_rows(
         defaultdict(list)
     )
 
+    # GPU extent of each step's own phases, used only for cpu_only steps.
+    phase_gpu_extent: dict[tuple[str, int], tuple[int, int, int]] = {}
+
     for tag, seq, step in indexed_steps:
         assert step.num_tokens is not None
-        per_rank[tag].append(
-            {
-                "kind": "model_forward",
-                "layer": None,
-                "phase": "total",
-                "ms": step.gpu_ms,
-                "num_tokens": step.num_tokens,
-                "seq": seq,
-                "gpu_ops": step.gpu_ops,
-            }
-        )
         step_info = (tag, seq, step)
         step_by_range_id[(step.pid, step.range_id)] = step_info
         steps_by_thread[(step.pid, step.tid)].append(step_info)
@@ -267,6 +331,21 @@ def projection_to_rows(
             unmatched += 1
             continue
         tag, seq, step = parent
+        if step.cpu_only and phase_range.gpu_ops:
+            key = (tag, seq)
+            previous = phase_gpu_extent.get(key)
+            if previous is None:
+                phase_gpu_extent[key] = (
+                    phase_range.gpu_start_ns,
+                    phase_range.gpu_end_ns,
+                    phase_range.gpu_ops,
+                )
+            else:
+                phase_gpu_extent[key] = (
+                    min(previous[0], phase_range.gpu_start_ns),
+                    max(previous[1], phase_range.gpu_end_ns),
+                    previous[2] + phase_range.gpu_ops,
+                )
         per_rank[tag].append(
             {
                 "kind": "moe_phase",
@@ -279,6 +358,32 @@ def projection_to_rows(
             }
         )
 
+    for tag, seq, step in indexed_steps:
+        # A cpu_only step has NO model-forward GPU projection.  Report that as
+        # null rather than substituting the MoE phase envelope: the envelope
+        # excludes every non-MoE kernel in the forward, so using it as "total"
+        # would silently redefine the metric.  The envelope is exposed
+        # alongside, clearly named, for callers that want it.
+        envelope = phase_gpu_extent.get((tag, seq))
+        envelope_ms = (
+            (envelope[1] - envelope[0]) / 1_000_000.0 if envelope else None
+        )
+        per_rank[tag].append(
+            {
+                "kind": "model_forward",
+                "layer": None,
+                "phase": "total",
+                "ms": None if step.cpu_only else step.gpu_ms,
+                "model_forward_gpu_ms": None if step.cpu_only else step.gpu_ms,
+                "moe_envelope_gpu_ms": envelope_ms,
+                "num_tokens": step.num_tokens,
+                "seq": seq,
+                "gpu_ops": (envelope[2] if envelope else 0)
+                if step.cpu_only
+                else step.gpu_ops,
+                "gpu_projection": not step.cpu_only,
+            }
+        )
     if unmatched:
         print(
             f"[warn] ignored {unmatched} MoE phase ranges without a containing "
@@ -569,6 +674,9 @@ def load_graph_phase_rows(
         op_counts: dict[tuple[str, int, str, str], int] = defaultdict(int)
         graph_gpu_ops = 0
         labeled_graph_gpu_ops = 0
+        unassigned_ops = 0
+        ambiguous_ops = 0
+        via_correlation = 0
         for table in tables:
             if not table.startswith("CUPTI_ACTIVITY_KIND_"):
                 continue
@@ -604,19 +712,29 @@ def load_graph_phase_rows(
                 step_info = None
                 if correlation_id is not None:
                     step_info = correlation_to_step.get((pid, int(correlation_id)))
+                if step_info is not None:
+                    via_correlation += 1
                 if step_info is None:
+                    # GPU-timestamp containment, so cpu_only steps are excluded
+                    # by construction: their timestamps are host-side and must
+                    # never bound GPU work.  The correlationId path above is
+                    # the only association they may use.
                     containing = [
                         item
                         for item in steps_by_pid[pid]
-                        if item[2].gpu_start_ns <= int(start)
+                        if not item[2].cpu_only
+                        and item[2].gpu_start_ns <= int(start)
                         and item[2].gpu_end_ns >= int(end)
                     ]
+                    if len(containing) > 1:
+                        ambiguous_ops += 1
                     if containing:
                         step_info = min(
                             containing,
                             key=lambda item: item[2].gpu_end_ns - item[2].gpu_start_ns,
                         )
                 if step_info is None:
+                    unassigned_ops += 1
                     continue
                 tag, seq, _ = step_info
                 phase, layer = label
@@ -637,14 +755,33 @@ def load_graph_phase_rows(
                 "num_tokens": None,
                 "seq": seq,
                 "gpu_ops": op_counts[(tag, seq, phase, layer)],
+                "gpu_start_ns": gpu_start,
+                "gpu_end_ns": gpu_end,
                 "source": "cuda_graph_node",
             }
         )
+    phases_per_step: dict[tuple[str, int], int] = defaultdict(int)
+    for tag, seq, _phase, _layer in intervals:
+        phases_per_step[(tag, seq)] += 1
+    counts = sorted(phases_per_step.values())
+    cpu_steps = sum(1 for _tag, _seq, step in indexed_steps if step.cpu_only)
+    diagnostics = {
+        "cpu_steps": cpu_steps,
+        "total_steps": len(indexed_steps),
+        "steps_with_recovered_phases": len(phases_per_step),
+        "phase_ops_via_correlation": via_correlation,
+        "phase_ops_unassigned": unassigned_ops,
+        "phase_ops_multiply_assignable": ambiguous_ops,
+        "phases_per_step_min": counts[0] if counts else 0,
+        "phases_per_step_median": counts[len(counts) // 2] if counts else 0,
+        "phases_per_step_max": counts[-1] if counts else 0,
+    }
     return (
         dict(per_rank),
         len(node_labels),
         graph_gpu_ops,
         labeled_graph_gpu_ops,
+        diagnostics,
     )
 
 
@@ -810,19 +947,46 @@ def load_trace(report: str, nsys_bin: str = "nsys") -> TraceData:
     if sqlite_path not in series_sqlite_paths:
         series_sqlite_paths.append(sqlite_path)
     ranges = load_projected_ranges(sqlite_path, nsys_bin)
+    if any(item.kind == "phase" for item in ranges) and not any(
+        item.kind == "step" for item in ranges
+    ):
+        # Graph-replay traces project phases but not steps; recover the step
+        # hierarchy from CPU-side NVTX.  See load_cpu_step_ranges.
+        for candidate in series_sqlite_paths:
+            ranges.extend(load_cpu_step_ranges(candidate))
+            if any(item.kind == "step" for item in ranges):
+                break
     per_rank, windows = projection_to_rows(ranges)
     direct_phase_rows = sum(
         row["kind"] == "moe_phase"
         for rows in per_rank.values()
         for row in rows
     )
-    graph_rows, labeled_nodes, graph_gpu_ops, labeled_graph_gpu_ops = (
-        load_graph_phase_rows(
-            sqlite_path,
-            ranges,
-            series_sqlite_paths,
-        )
+    (
+        graph_rows,
+        labeled_nodes,
+        graph_gpu_ops,
+        labeled_graph_gpu_ops,
+        graph_diagnostics,
+    ) = load_graph_phase_rows(
+        sqlite_path,
+        ranges,
+        series_sqlite_paths,
     )
+    if graph_diagnostics.get("cpu_steps"):
+        d = graph_diagnostics
+        print(
+            "[graph-replay recovery] "
+            f"CPU steps {d['cpu_steps']}/{d['total_steps']}; "
+            f"steps with recovered phases {d['steps_with_recovered_phases']}; "
+            f"phase ops via correlationId {d['phase_ops_via_correlation']}, "
+            f"unassigned {d['phase_ops_unassigned']}, "
+            f"multiply-assignable {d['phase_ops_multiply_assignable']}; "
+            f"phases/step min {d['phases_per_step_min']} "
+            f"median {d['phases_per_step_median']} "
+            f"max {d['phases_per_step_max']}",
+            file=sys.stderr,
+        )
     graph_phase_rows = 0
     for tag, rows in graph_rows.items():
         existing = {
@@ -893,10 +1057,23 @@ def collect_step_classes(
         if row["kind"] == "model_forward":
             entry["total"] = row["ms"]
             entry["num_tokens"] = row["num_tokens"]
+            entry["model_forward_gpu_ms"] = row.get("model_forward_gpu_ms")
+            entry["moe_envelope_gpu_ms"] = row.get("moe_envelope_gpu_ms")
+            entry["gpu_projection"] = row.get("gpu_projection", True)
         else:
             entry["phases"][row["phase"]] += row["ms"]
 
-    matched = {seq: entry for seq, entry in steps.items() if entry["total"] is not None}
+    # Retain a step when it carries valid recovered phase measurements even if
+    # the model-forward GPU projection is unavailable.  Under CUDA graph replay
+    # the forward range has no projection at all (see load_cpu_step_ranges), so
+    # the old `total is not None` gate discarded the step AND every phase
+    # measured under it -- which is how a trace with 115k recovered phases
+    # produced zero analysable steps.
+    matched = {
+        seq: entry
+        for seq, entry in steps.items()
+        if entry["total"] is not None or entry["phases"]
+    }
     ordered = [matched[seq] for seq in sorted(matched)]
     skipped = ordered[:skip_first_steps]
     kept = ordered[skip_first_steps:]
