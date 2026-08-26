@@ -152,11 +152,24 @@ def test_graph_nodes_join_metadata_capture_to_measured_replay(tmp_path):
         "0,10,,:10\n"
     )
     ranges = analyzer.parse_projection_csv(projection)
-    rows, labeled_nodes, graph_ops, labeled_ops = analyzer.load_graph_phase_rows(
+    (
+        rows,
+        labeled_nodes,
+        graph_ops,
+        labeled_ops,
+        graph_diagnostics,
+    ) = analyzer.load_graph_phase_rows(
         measured_path,
         ranges,
         [metadata_path],
     )
+
+    # This projection carries a real GPU-projected step, so nothing is
+    # recovered from CPU-side NVTX and the ops associate via correlationId.
+    assert graph_diagnostics["cpu_steps"] == 0
+    assert graph_diagnostics["phase_ops_unassigned"] == 0
+    assert graph_diagnostics["phase_ops_multiply_assignable"] == 0
+    assert graph_diagnostics["steps_with_recovered_phases"] == 1
 
     assert labeled_nodes == 2
     assert graph_ops == labeled_ops == 1
@@ -169,6 +182,8 @@ def test_graph_nodes_join_metadata_capture_to_measured_replay(tmp_path):
             "num_tokens": None,
             "seq": 1,
             "gpu_ops": 1,
+            "gpu_start_ns": 10000,
+            "gpu_end_ns": 11000,
             "source": "cuda_graph_node",
         }
     ]
