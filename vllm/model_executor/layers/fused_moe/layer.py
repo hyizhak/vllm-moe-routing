@@ -1687,6 +1687,10 @@ class FusedMoE(CustomOp):
                 expert_load_view=expert_load_view,
                 logical_to_physical_map=logical_to_physical_map,
                 logical_replica_count=logical_replica_count,
+                # Local-copy dispatch: send each assignment to the replica on
+                # this rank when one exists, so LASER's locality routing and
+                # EPLB replication compound. expert_map marks local slots.
+                expert_map=expert_map,
             )
 
         if (indices_type is not None) and topk_ids.dtype != indices_type:
@@ -2637,6 +2641,60 @@ class LaserRoutingMixin:
         self._laser_rank_node_ids_cache = node_ids
         return node_ids
 
+    def _laser_expert_replica_rank_mask(
+        self, device: torch.device
+    ) -> torch.Tensor | None:
+        """`[num_logical, ep_size]` bool: does logical expert ``e`` have an EPLB
+        physical replica on EP rank ``r``. Returns ``None`` when EPLB is
+        inactive, so callers fall back to the static linear/round-robin
+        placement.
+
+        Physical slots are statically partitioned to ranks in contiguous blocks
+        (slot ``p`` -> rank ``p // num_local_physical``); EPLB rearranges which
+        logical expert's weights occupy each slot, recorded in
+        ``logical_to_physical_map``. A replicated hot expert therefore becomes
+        local to several ranks -- the multi-owner nature every LASER variant
+        must read instead of the single-owner linear formula."""
+        if not getattr(self, "enable_eplb", False):
+            return None
+        l2p = getattr(self, "logical_to_physical_map", None)
+        if l2p is None:
+            return None
+        ep_size = max(int(getattr(self, "ep_size", 1)), 1)
+        if ep_size <= 1:
+            return None
+        num_local = max(int(self.global_num_experts) // ep_size, 1)
+        l2p = l2p.to(device=device, dtype=torch.long)
+        valid = l2p >= 0
+        slot_rank = torch.div(
+            l2p.clamp(min=0), num_local, rounding_mode="floor"
+        ).clamp(max=ep_size - 1)
+        num_logical = l2p.shape[0]
+        mask = torch.zeros(
+            (num_logical, ep_size), dtype=torch.bool, device=device
+        )
+        for r in range(ep_size):
+            mask[:, r] = ((slot_rank == r) & valid).any(dim=1)
+        return mask
+
+    def _laser_maybe_refresh_for_eplb(self) -> None:
+        """Recompute LASER's locality state when the live EPLB placement has
+        changed since the last refresh, so ONLINE (non-frozen) EPLB composes
+        with LASER without a freeze. A normal online rearrange updates
+        logical_to_physical_map in place and never calls update_expert_map (that
+        only fires on EEP resize), so the cached costs would otherwise go stale.
+        The check is O(1) -- tensor identity + in-place version counter -- and
+        the (heavier) recompute runs only on an actual change."""
+        if not getattr(self, "enable_eplb", False):
+            return
+        l2p = getattr(self, "logical_to_physical_map", None)
+        if l2p is None:
+            return
+        sig = (id(l2p), int(l2p._version))
+        if sig != getattr(self, "_laser_eplb_map_sig", None):
+            self._laser_eplb_map_sig = sig
+            self._refresh_laser_locality_state()
+
     def _laser_apply_comm_tiers(
         self,
         local_experts: torch.Tensor,
@@ -2645,23 +2703,40 @@ class LaserRoutingMixin:
     ) -> None:
         """Fill `out` (default laser_locality_costs) with tier values per
         expert: local rank -> tiers['local'], same node ->
-        tiers['intra_node'], other node -> tiers['inter_node']."""
+        tiers['intra_node'], other node -> tiers['inter_node']. Under EPLB each
+        expert's cost is the MIN tier over its physical replicas (a hot expert
+        replicated onto this rank/node is local/intra)."""
         costs = self.laser_locality_costs if out is None else out
+        node_ids = self._laser_lookup_rank_node_ids()
+        my_node = node_ids[int(getattr(self, "ep_rank", 0))]
+        intra = tiers.get("intra_node", 1.0)
+        inter = tiers.get("inter_node", intra)
+        local = tiers.get("local", 0.0)
+
+        replica_mask = self._laser_expert_replica_rank_mask(costs.device)
+        if replica_mask is not None:
+            n = replica_mask.shape[0]
+            node_tensor = torch.tensor(
+                node_ids, device=costs.device, dtype=torch.long
+            )
+            same_node = node_tensor == my_node  # [ep_size]
+            has_local = replica_mask[:, int(getattr(self, "ep_rank", 0))]
+            has_intra = (replica_mask & same_node.unsqueeze(0)).any(dim=1)
+            costs.fill_(inter)
+            costs[:n].masked_fill_(has_intra, intra)
+            costs[:n].masked_fill_(has_local, local)
+            return
+
         expert_ids = torch.arange(
             self.global_num_experts, device=costs.device, dtype=torch.long
         )
         owner_ranks = self._laser_expert_owner_ranks(expert_ids)
-        node_ids = self._laser_lookup_rank_node_ids()
-        my_node = node_ids[int(getattr(self, "ep_rank", 0))]
         owner_nodes = torch.tensor(
             node_ids, device=costs.device, dtype=torch.long
         )[owner_ranks]
-
-        intra = tiers.get("intra_node", 1.0)
-        inter = tiers.get("inter_node", intra)
         costs.fill_(inter)
         costs.masked_fill_(owner_nodes == my_node, intra)
-        costs.masked_fill_(local_experts, tiers.get("local", 0.0))
+        costs.masked_fill_(local_experts, local)
 
     def _laser_resolved_freeze_slots(self, top_k: int) -> int:
         """Frozen slot count, resolving comm-tail's 0.75 fraction of top_k."""
@@ -2745,6 +2820,32 @@ class LaserRoutingMixin:
                 dtype=torch.long,
             )
         )
+        pb_replica_mask = self._laser_expert_replica_rank_mask(
+            ep_owner_ranks.device
+        )
+        if pb_replica_mask is not None:
+            # EPLB: attribute each logical expert's load to the replica rank its
+            # tokens actually reach. In a DeepEP pb launch every token is owned
+            # by this rank; with locality-aware replica selection its dispatch
+            # goes to the LOCAL replica when one exists, else the closest (here
+            # lowest-index) replica. Feeding that resolved owner to the
+            # already-in-kernel rank-load count (laserPostBalanceCount) makes it
+            # multi-owner-correct with no kernel change -- each assignment
+            # resolves to exactly one physical replica. Pair with locality-aware
+            # eplb_map_to_physical_and_record so the estimate matches dispatch.
+            n = pb_replica_mask.shape[0]
+            my_rank = int(getattr(self, "ep_rank", 0))
+            first_replica = torch.argmax(
+                pb_replica_mask.to(torch.int8), dim=1
+            ).to(dtype=ep_owner_ranks.dtype)
+            has_local = pb_replica_mask[:, my_rank]
+            resolved = torch.where(
+                has_local,
+                torch.full_like(first_replica, my_rank),
+                first_replica,
+            )
+            ep_owner_ranks = ep_owner_ranks.clone()
+            ep_owner_ranks[:n] = resolved
         # VLLM_LASER_PB_VIRTUAL_RANKS: pretend the experts are spread over N
         # ranks for the POST-BALANCE stage only. Physical dispatch, locality
         # costs and RF are untouched -- this re-partitions the expert->rank map
@@ -2895,6 +2996,20 @@ class LaserRoutingMixin:
                 device=self.laser_locality_costs.device,
             )
             local_experts = expert_map != -1
+            replica_mask = self._laser_expert_replica_rank_mask(
+                local_experts.device
+            )
+            if replica_mask is not None:
+                # EPLB: expert_map above is the static physical-contiguous map,
+                # blind to EPLB's logical->physical rearrangement. A logical
+                # expert is local iff any of its physical replicas sits on this
+                # rank; override so the binary/continuous fills below (and every
+                # LASER variant) read the live multi-owner placement.
+                local_experts = torch.zeros_like(local_experts)
+                n = replica_mask.shape[0]
+                local_experts[:n] = replica_mask[
+                    :, int(getattr(self, "ep_rank", 0))
+                ]
             if continuous:
                 # Raw continuous costs; _laser_comm_tiers stays None so the
                 # ordinal token-tier machinery remains inert.
@@ -3474,16 +3589,14 @@ class LaserRoutingMixin:
             )
         if union_batch:
             self._laser_post_balance = False
-        # EPLB maps logical expert ids to physical replicas only after the
-        # custom router returns. The post-balance stage sees logical ids and
-        # cannot safely infer the live physical destination rank.
-        if getattr(self, "enable_eplb", False) and self._laser_post_balance:
-            logger.warning_once(
-                "[%s] post-balancing disabled with EPLB: logical-to-physical "
-                "expert mapping occurs after LASER routing.",
-                self.__class__.__name__,
-            )
-            self._laser_post_balance = False
+        # EPLB maps logical expert ids to physical replicas after the custom
+        # router returns. Post-balance now reads the live logical->physical
+        # placement: laser_expert_ep_ranks is filled from
+        # logical_to_physical_map (_refresh_laser_locality_state), attributing
+        # each logical expert's load to the replica rank its tokens reach, so
+        # the rank-load the capacity rule sees is multi-owner-correct. Kept
+        # enabled under EPLB. (Consistency assumes locality-aware replica
+        # selection in eplb_map_to_physical_and_record.)
         # Post-balance tunability. Post-balance only runs on the single-launch
         # comm-only CUDA fast path, and only with real EP.
         self._laser_post_balance_capable = (
@@ -4246,6 +4359,11 @@ class LaserRoutingMixin:
         # gating_output corresponds to router_logits [batch_size, num_experts]
         M, E = gating_output.shape
         device = gating_output.device
+        # Online EPLB rearranges logical_to_physical_map in place without going
+        # through update_expert_map, so LASER's cached locality costs would go
+        # stale after a rearrange. Cheap identity/version check -> recompute the
+        # locality state only when the map actually changed (no-op when frozen).
+        self._laser_maybe_refresh_for_eplb()
         scoring_func_id = self.laser_scoring_func_id
         comm_cost_only = self._laser_comm_cost_only
         is_random_mode = self._laser_is_random_mode
