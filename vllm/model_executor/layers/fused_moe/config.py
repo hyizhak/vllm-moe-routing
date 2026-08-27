@@ -1175,6 +1175,17 @@ class LaserConfig:
     comm_tail_only: bool = False
     freeze_top_slots: int = 0
     locality_stratified_pool: bool = False
+    # Replace the random C-to-M subsample key with a probability-ordered
+    # positional key: inside a pool class the cut keeps the strongest experts
+    # and routing becomes bit-reproducible given the logits (removes the
+    # run-to-run rank-work skew the random cut can produce). Requires
+    # non-random mode; accuracy-gated like any pool-rule change.
+    deterministic_pool_cut: bool = False
+    # Post-balance destination policy: prefer the highest-prob pool candidate
+    # among ranks with room instead of the least-loaded rank (any under-cap
+    # destination satisfies the capacity contract). Experimental; gate on
+    # validate_kernel_vs_replay like every placement change.
+    post_balance_accuracy_first: bool = False
     comm_virtual_ranks: int = 0
     comm_virtual_gpus_per_node: int = 1
 
@@ -1218,6 +1229,12 @@ class LaserConfig:
                     "combined with enable_locality: false"
                 )
         self.__post_init_mode__()
+        if self.deterministic_pool_cut and self.mode == LaserMode.RANDOM:
+            raise ValueError(
+                "deterministic_pool_cut orders the C-to-M cut by descending "
+                "score, which random candidate selection does not have; "
+                "disable one of them"
+            )
 
     def __post_init_mode__(self):
         # additional_config arrives as JSON, so laser_configs carries mode as

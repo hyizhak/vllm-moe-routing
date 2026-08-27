@@ -62,7 +62,31 @@ def make_binding_source(kernel_path: Path) -> str:
     # and the three vllm::moe::laserPostBalance* kernels but registers no
     # TORCH_LIBRARY of its own) and adds standalone wrappers + registration.
     kernel_source = kernel_path.read_text()
-    if "launchLaserPostBalanceDerivePools" in kernel_source:
+    # Three kernel generations are supported for A/B:
+    # - "new": derive takes (topk_ids, rank_of_expert) for the immovable-token
+    #   skip and a deterministic_pool_cut flag; place takes accuracy_first.
+    # - "wrapped": the pre-skip launchLaserPostBalanceDerivePools wrapper.
+    # - "raw": pre-C64 kernels without the wrapper.
+    new_signature = "slot_on_over_cap_rank" in kernel_source
+    if new_signature:
+        derive_launch = """
+  PB_DISPATCH_IND(topk_ids, IndT, {
+    vllm::moe::launchLaserPostBalanceDerivePools<InputType, IndT>(
+        reinterpret_cast<const InputType*>(gating.data_ptr()),
+        reinterpret_cast<const InputType*>(subsample_noise.data_ptr()),
+        topk_ids.data_ptr<IndT>(), rank_of_expert.data_ptr<int>(),
+        pool_ids.data_ptr<int>(), pool_prob.data_ptr<float>(), num_rows,
+        num_experts, static_cast<int>(top_k), static_cast<int>(max_candidates),
+        static_cast<int>(m_choices), static_cast<float>(t_fix),
+        t_fix_use_topk_ref, /*is_compact=*/false, /*is_generated=*/false,
+        /*is_device_counter=*/false, /*subsample_seed=*/0ull,
+        rank_load.data_ptr<int>(), static_cast<int>(num_ranks),
+        static_cast<float>(capacity_factor), nullptr,
+        static_cast<int>(scoring_func), /*deterministic_pool_cut=*/false,
+        stream);
+  });
+"""
+    elif "launchLaserPostBalanceDerivePools" in kernel_source:
         derive_launch = """
   vllm::moe::launchLaserPostBalanceDerivePools<InputType>(
       reinterpret_cast<const InputType*>(gating.data_ptr()),
@@ -93,6 +117,26 @@ def make_binding_source(kernel_path: Path) -> str:
       static_cast<float>(capacity_factor), nullptr,
       static_cast<int>(scoring_func));
 """
+    # Place gained accuracy_first (before update_counts) and production moved
+    # its launch to 64-thread blocks alongside the derive skip; mirror both so
+    # timings reflect the production launch. The laser_routing schema tail
+    # likewise tracks the op's appended defaulted args for the new kernel.
+    place_tpb = 64 if new_signature else 256
+    place_accuracy_arg = "/*accuracy_first=*/false, " if new_signature else ""
+    if new_signature:
+        laser_schema_tail = (
+            ", int freeze_top_slots=0, bool locality_stratified_pool=False, "
+            "bool renormalize=False, bool deterministic_pool_cut=False, "
+            "bool post_balance_accuracy_first=False"
+        )
+    elif "locality_stratified_pool" in kernel_source:
+        # The pool-rule generation: freeze/strat exist, the newer flags do
+        # not. The registered schema must match the C++ arity exactly.
+        laser_schema_tail = (
+            ", int freeze_top_slots=0, bool locality_stratified_pool=False"
+        )
+    else:
+        laser_schema_tail = ""
     return f"""
 #include "{REGISTRATION_HEADER.as_posix()}"
 #include "{kernel_path.as_posix()}"
@@ -132,6 +176,8 @@ void pb_count(torch::Tensor& topk_ids, torch::Tensor& rank_of_expert,
 template <typename InputType>
 void pb_derive_pools_typed(const torch::Tensor& gating,
                            const torch::Tensor& subsample_noise,
+                           const torch::Tensor& topk_ids,
+                           const torch::Tensor& rank_of_expert,
                            torch::Tensor& pool_ids, torch::Tensor& pool_prob,
                            torch::Tensor& rank_load, int64_t num_ranks,
                            double capacity_factor,
@@ -141,12 +187,15 @@ void pb_derive_pools_typed(const torch::Tensor& gating,
   const int num_experts = gating.size(1);
   const int num_rows = gating.size(0);
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  (void)topk_ids;
+  (void)rank_of_expert;
   // Drive with explicit full-width (per-expert) subsample noise so the golden
   // is bit-exact (no generated-hash / device-counter path).
 {derive_launch}
 }}
 
 void pb_derive_pools(torch::Tensor& gating, torch::Tensor& subsample_noise,
+                     torch::Tensor& topk_ids, torch::Tensor& rank_of_expert,
                      torch::Tensor& pool_ids, torch::Tensor& pool_prob,
                      torch::Tensor& rank_load, int64_t num_ranks,
                      double capacity_factor,
@@ -154,18 +203,21 @@ void pb_derive_pools(torch::Tensor& gating, torch::Tensor& subsample_noise,
                      double t_fix, bool t_fix_use_topk_ref,
                      int64_t scoring_func) {{
   if (gating.scalar_type() == at::ScalarType::Float) {{
-    pb_derive_pools_typed<float>(gating, subsample_noise, pool_ids, pool_prob,
+    pb_derive_pools_typed<float>(gating, subsample_noise, topk_ids,
+                                 rank_of_expert, pool_ids, pool_prob,
                                  rank_load, num_ranks, capacity_factor,
                                  top_k, max_candidates, m_choices, t_fix,
                                  t_fix_use_topk_ref, scoring_func);
   }} else if (gating.scalar_type() == at::ScalarType::Half) {{
-    pb_derive_pools_typed<__half>(gating, subsample_noise, pool_ids, pool_prob,
+    pb_derive_pools_typed<__half>(gating, subsample_noise, topk_ids,
+                                 rank_of_expert, pool_ids, pool_prob,
                                   rank_load, num_ranks, capacity_factor,
                                   top_k, max_candidates, m_choices, t_fix,
                                   t_fix_use_topk_ref, scoring_func);
   }} else {{
     TORCH_CHECK(gating.scalar_type() == at::ScalarType::BFloat16);
-    pb_derive_pools_typed<__nv_bfloat16>(gating, subsample_noise, pool_ids,
+    pb_derive_pools_typed<__nv_bfloat16>(gating, subsample_noise, topk_ids,
+                                         rank_of_expert, pool_ids,
                                          pool_prob, rank_load, num_ranks,
                                          capacity_factor, top_k, max_candidates,
                                          m_choices, t_fix, t_fix_use_topk_ref,
@@ -182,7 +234,7 @@ void pb_place(torch::Tensor& topk_ids, torch::Tensor& topk_weights,
   const int top_k = topk_ids.size(1);
   const int num_experts = rank_of_expert.size(0);
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  constexpr int TPB = 256;
+  constexpr int TPB = {place_tpb};
   const int rblk = (num_rows + TPB - 1) / TPB;
   PB_DISPATCH_IND(topk_ids, IndT, {{
     vllm::moe::laserPostBalancePlace<IndT><<<rblk, TPB, 0, stream>>>(
@@ -191,7 +243,8 @@ void pb_place(torch::Tensor& topk_ids, torch::Tensor& topk_weights,
         rank_of_expert.data_ptr<int>(), pool_ids.data_ptr<int>(),
         pool_prob.data_ptr<float>(), num_rows, top_k, num_experts,
         static_cast<int>(pool_width), static_cast<int>(num_ranks),
-        static_cast<float>(capacity_factor), nullptr, false);
+        static_cast<float>(capacity_factor), nullptr,
+        {place_accuracy_arg}false);
   }});
 }}
 
@@ -215,14 +268,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {{
       "fanout_source_rank=0, int fanout_num_ranks=0, Tensor? "
       "post_balance_rank_load_workspace=None, Tensor? "
       "post_balance_pool_ids_workspace=None, Tensor? "
-      "post_balance_pool_prob_workspace=None) -> ()");
+      "post_balance_pool_prob_workspace=None{laser_schema_tail}) -> ()");
   m.impl("laser_routing", torch::kCUDA, &laser_routing);
 
   m.def("pb_count(Tensor! topk_ids, Tensor rank_of_expert, Tensor! rank_load, "
         "int num_ranks) -> ()");
   m.impl("pb_count", torch::kCUDA, &pb_count);
 
-  m.def("pb_derive_pools(Tensor gating, Tensor subsample_noise, Tensor! "
+  m.def("pb_derive_pools(Tensor gating, Tensor subsample_noise, Tensor "
+        "topk_ids, Tensor rank_of_expert, Tensor! "
         "pool_ids, Tensor! pool_prob, Tensor! rank_load, int num_ranks, float "
         "capacity_factor, int top_k, int max_candidates, int m_choices, float "
         "t_fix, bool t_fix_use_topk_ref, int scoring_func) "
@@ -361,6 +415,14 @@ def golden_derive_pools(gating, subsample_noise, top_k, max_candidates,
     pool_ids = torch.full((num_rows, m_choices), -1, dtype=torch.int64)
     pool_prob = torch.zeros((num_rows, m_choices), dtype=torch.float32)
     NEG = float("-inf")
+    # Emission ORDER is path-dependent in the kernel and matters here only
+    # because the comparison is exact: the narrow (C<=16) kernel emits the
+    # M-subset in noise-descending selection order; the wide kernel's
+    # eviction path (0 < count - M < M, the served pb regime) emits the
+    # SURVIVORS in candidate (probability-descending) order — see the
+    # "evict_is_cheaper" comment in laser_routing_kernels.cu. Placement
+    # ranks by (load, prob), so order only breaks exact ties there.
+    wide = max_candidates > 16
     for m in range(num_rows):
         surviving = [c for c in range(max_candidates) if ci[m][c] >= 0]
         if len(surviving) <= m_choices:
@@ -369,6 +431,7 @@ def golden_derive_pools(gating, subsample_noise, top_k, max_candidates,
                 pool_prob[m, out] = cp[m][c]
         else:
             taken = set()
+            order = []
             for s in range(m_choices):
                 best_noise, best_c = NEG, -1
                 for c in range(max_candidates):
@@ -379,8 +442,13 @@ def golden_derive_pools(gating, subsample_noise, top_k, max_candidates,
                         best_noise, best_c = nv, c
                 if best_c >= 0 and best_noise > NEG * 0.5:
                     taken.add(best_c)
-                    pool_ids[m, s] = ci[m][best_c]
-                    pool_prob[m, s] = cp[m][best_c]
+                    order.append(best_c)
+            evict_count = len(surviving) - m_choices
+            if wide and 0 < evict_count < m_choices:
+                order = sorted(order)
+            for s, c in enumerate(order):
+                pool_ids[m, s] = ci[m][c]
+                pool_prob[m, s] = cp[m][c]
     return pool_ids.to(device), pool_prob.to(device)
 
 
@@ -465,8 +533,11 @@ def check_kernels(mod, shape, capacity_factor=1.25, t_fix=0.3,
                             dtype=torch.float32)
     active_rank_load = torch.zeros(num_ranks + 1, device=device,
                                    dtype=torch.int32)
-    active_rank_load[0] = num_rows * top_k
-    mod.pb_derive_pools(inp["gating"], inp["subsample_noise"], pool_ids,
+    # Record every rank above cap so the immovable-token skip never fires and
+    # the golden covers every row; the skip itself is checked separately below.
+    active_rank_load[:num_ranks] = num_rows * top_k
+    mod.pb_derive_pools(inp["gating"], inp["subsample_noise"],
+                        inp["topk_ids"], inp["rank_of_expert"], pool_ids,
                         pool_prob, active_rank_load, num_ranks,
                         float(capacity_factor), top_k, max_candidates, m_choices,
                         float(t_fix), t_fix_use_topk_ref, sf)
@@ -485,6 +556,35 @@ def check_kernels(mod, shape, capacity_factor=1.25, t_fix=0.3,
         "pool_ids_match": bool(ids_match),
         "pool_prob_max_diff": prob_diff,
         "pool_prob_ok": prob_diff < 3e-3,
+    }
+
+    # ---- immovable-token skip (rank 0 alone above cap) ----
+    # Tokens with no slot on rank 0 can never shed, so derive must leave their
+    # pool untouched apart from the position-0 sentinel; movable tokens must
+    # still match the golden exactly.
+    skip_pool_ids = torch.full_like(pool_ids, -7)
+    skip_pool_prob = torch.zeros_like(pool_prob)
+    skip_rank_load = torch.zeros(num_ranks + 1, device=device,
+                                 dtype=torch.int32)
+    skip_rank_load[0] = num_rows * top_k
+    mod.pb_derive_pools(inp["gating"], inp["subsample_noise"],
+                        inp["topk_ids"], inp["rank_of_expert"],
+                        skip_pool_ids, skip_pool_prob, skip_rank_load,
+                        num_ranks, float(capacity_factor), top_k,
+                        max_candidates, m_choices, float(t_fix),
+                        t_fix_use_topk_ref, sf)
+    torch.cuda.synchronize()
+    movable = (
+        inp["rank_of_expert"][inp["topk_ids"].long()] == 0
+    ).any(dim=1)
+    sk_ids = skip_pool_ids.reshape(num_rows, m_choices).to(torch.int64)
+    skipped = (sk_ids[:, 0] < 0) & (sk_ids[:, 1:] == -7).all(dim=1)
+    valid = g_ids >= 0
+    ok_elem = torch.where(valid, sk_ids == g_ids, sk_ids < 0)
+    results["derive_skip"] = {
+        "immovable_rows_skipped": bool(torch.equal(skipped, ~movable)),
+        "movable_rows_match_golden": bool(ok_elem[movable].all()),
+        "movable_fraction": float(movable.float().mean().item()),
     }
 
     # ---- count ----
@@ -513,7 +613,8 @@ def check_kernels(mod, shape, capacity_factor=1.25, t_fix=0.3,
     skew_pool_ids = torch.empty_like(pool_ids)
     skew_pool_prob = torch.empty_like(pool_prob)
     mod.pb_derive_pools(
-        inp_s["gating"], inp_s["subsample_noise"], skew_pool_ids,
+        inp_s["gating"], inp_s["subsample_noise"], inp_s["topk_ids"],
+        inp_s["rank_of_expert"], skew_pool_ids,
         skew_pool_prob, rank_load_s, num_ranks, float(capacity_factor), top_k,
         max_candidates, m_choices, float(t_fix), t_fix_use_topk_ref, sf)
     ids_in = inp_s["topk_ids"].clone()
@@ -551,9 +652,13 @@ def check_kernels(mod, shape, capacity_factor=1.25, t_fix=0.3,
 
 def all_ok(results) -> bool:
     d = results["derive_pools"]
+    ds = results["derive_skip"]
     c = results["count"]
     p = results["place"]
-    return (d["pool_ids_match"] and d["pool_prob_ok"] and c["rank_load_match"]
+    return (d["pool_ids_match"] and d["pool_prob_ok"]
+            and ds["immovable_rows_skipped"]
+            and ds["movable_rows_match_golden"]
+            and c["rank_load_match"]
             and all(value for key, value in p.items() if key != "cap"))
 
 
@@ -661,12 +766,24 @@ def bench_trace_derive(
     rank_load = torch.zeros(
         num_ranks + 1, device="cuda", dtype=torch.int32
     )
-    rank_load[0] = num_rows * top_k
+    # Record every rank above cap: the immovable-token skip then never fires,
+    # so this keeps timing the full reconstruction cost as before.
+    rank_load[:num_ranks] = num_rows * top_k
+    trace_topk_ids = torch.topk(
+        gating.float(), top_k, dim=-1
+    ).indices.to(torch.int32).contiguous()
+    experts_per_rank = max(1, num_experts // num_ranks)
+    trace_rank_of_expert = (
+        torch.arange(num_experts, device="cuda", dtype=torch.int32)
+        // experts_per_rank
+    ).clamp(0, num_ranks - 1).to(torch.int32)
 
     def run_derive():
         mod.pb_derive_pools(
             gating,
             gating,
+            trace_topk_ids,
+            trace_rank_of_expert,
             pool_ids,
             pool_prob,
             rank_load,
@@ -735,7 +852,8 @@ def bench_kernels(mod, shape, capacity_factor=1.25, t_fix=0.3,
     rank_load = torch.zeros(num_ranks + 1, device=device, dtype=torch.int32)
 
     def run_derive():
-        mod.pb_derive_pools(inp["gating"], inp["subsample_noise"], pool_ids,
+        mod.pb_derive_pools(inp["gating"], inp["subsample_noise"],
+                            inp["topk_ids"], inp["rank_of_expert"], pool_ids,
                             pool_prob, rank_load, num_ranks,
                             float(capacity_factor), top_k, max_candidates,
                             m_choices,
@@ -799,7 +917,8 @@ def bench_kernels(mod, shape, capacity_factor=1.25, t_fix=0.3,
         mod.pb_count(stage_ids, inp["rank_of_expert"], stage_rank_load,
                      num_ranks)
         mod.pb_derive_pools(
-            inp["gating"], inp["subsample_noise"], stage_pool_ids,
+            inp["gating"], inp["subsample_noise"], stage_ids,
+            inp["rank_of_expert"], stage_pool_ids,
             stage_pool_prob, stage_rank_load, num_ranks,
             float(capacity_factor), top_k, max_candidates, m_choices,
             float(t_fix), t_fix_use_topk_ref, sf)

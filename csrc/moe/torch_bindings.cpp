@@ -32,7 +32,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
       "Tensor? post_balance_pool_ids_workspace=None, "
       "Tensor? post_balance_pool_prob_workspace=None, "
       "int freeze_top_slots=0, "
-      "bool locality_stratified_pool=False) -> ()");
+      "bool locality_stratified_pool=False, "
+      "bool renormalize=False, "
+      "bool deterministic_pool_cut=False, "
+      "bool post_balance_accuracy_first=False) -> ()");
   m.impl("laser_routing", torch::kCUDA, &laser_routing);
 
   // Calculate the result of moe by summing up the partial results

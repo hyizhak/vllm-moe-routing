@@ -2000,6 +2000,9 @@ def laser_routing(
     post_balance_pool_prob_workspace: torch.Tensor | None = None,
     freeze_top_slots: int = 0,
     locality_stratified_pool: bool = False,
+    renormalize: bool = False,
+    deterministic_pool_cut: bool = False,
+    post_balance_accuracy_first: bool = False,
 ) -> None:
     if expert_locality_ranks is None:
         expert_locality_ranks = torch.empty(
@@ -2051,6 +2054,9 @@ def laser_routing(
         post_balance_pool_prob_workspace,
         freeze_top_slots,
         locality_stratified_pool,
+        renormalize,
+        deterministic_pool_cut,
+        post_balance_accuracy_first,
     )
 
 

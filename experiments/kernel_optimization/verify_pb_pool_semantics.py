@@ -183,11 +183,31 @@ def main() -> None:
             expected = reference_pool(
                 probs, noise, top_k, c_param, m_param, args.t_fix
             )
-            bad_member = bad_prefix = bad_pair = 0
+            # Derive skips tokens with no slot on an over-cap rank (their
+            # pool can never be read by place), writing a single -1 sentinel.
+            # Recompute movability from the pre-place plain top-k assignment
+            # and require the skip to match it exactly.
+            native = core.stable_topk(probs, top_k)
+            slot_ranks = expert_ranks_np[native]
+            init_load = np.bincount(
+                slot_ranks.reshape(-1), minlength=ranks
+            )
+            cap = core.post_balance_capacity(
+                rows * top_k, ranks, float(args.capacity_factor)
+            )
+            movable = (init_load[slot_ranks] > cap).any(axis=1)
+            bad_member = bad_prefix = bad_pair = bad_skip = 0
             for row in range(rows):
                 entry = pools[row]
                 if (entry == -7).all():
                     continue  # this row's warp exited before deriving
+                if entry[0] < 0 and (entry[1:] == -7).all():
+                    # Immovable-token skip sentinel.
+                    if movable[row]:
+                        bad_skip += 1
+                    continue
+                if not movable[row]:
+                    bad_skip += 1
                 negatives = np.flatnonzero(entry < 0)
                 cut = int(negatives[0]) if negatives.size else m_param
                 prefix = entry[:cut]
@@ -206,14 +226,17 @@ def main() -> None:
                 ):
                     bad_pair += 1
             status = (
-                "OK" if not (bad_member or bad_prefix or bad_pair) else "MISMATCH"
+                "OK"
+                if not (bad_member or bad_prefix or bad_pair or bad_skip)
+                else "MISMATCH"
             )
-            failures += bad_member + bad_prefix + bad_pair
+            failures += bad_member + bad_prefix + bad_pair + bad_skip
             print(
                 f"  {model} launch {index}: {status} "
                 f"(membership mismatches {bad_member}, "
                 f"prefix violations {bad_prefix}, "
-                f"id/prob desync {bad_pair}, rows {rows})"
+                f"id/prob desync {bad_pair}, "
+                f"skip-gate mismatches {bad_skip}, rows {rows})"
             )
 
     print(

@@ -491,7 +491,8 @@ __launch_bounds__(
         const uint64_t subsample_seed,
         const int scoring_func,
         const int freeze_top_slots,
-        const bool stratified_pool)
+        const bool stratified_pool,
+        const bool deterministic_pool_cut)
 {
     static_assert(std::is_same_v<InputType, float> || std::is_same_v<InputType, __nv_bfloat16> ||
                       std::is_same_v<InputType, __half>,
@@ -684,14 +685,13 @@ __launch_bounds__(
                 if (keep_candidate) {
                     candidate_count += 1;
                 }
-                if constexpr (FAST_COMM_ONLY_EPS_ONE_ONLY) {
-                    if (c_idx >= top_k && !keep_candidate) {
-                        // Extraction is probability-descending. Once a
-                        // post-top-k candidate misses t_fix, every remaining
-                        // candidate misses too. The serving traces typically
-                        // hit this well before C=32.
-                        break;
-                    }
+                // The fast branch is only entered in non-random mode, so
+                // extraction is probability-descending on every
+                // instantiation. Once a post-top-k candidate misses t_fix,
+                // every remaining candidate misses too. The serving traces
+                // typically hit this well before C=32.
+                if (c_idx >= top_k && !keep_candidate) {
+                    break;
                 }
                 if (has_candidate) {
                     const int ldg_group_for_expert =
@@ -710,6 +710,48 @@ __launch_bounds__(
                         }
                     }
                 }
+                // Threshold-known shortcut. threshold_ref < top_k, so after
+                // the top_k baseline rounds the t_fix threshold is final and
+                // eligibility is a register predicate on the untouched
+                // row_work entries (still holding raw probabilities; the
+                // baseline winners were just cleared above). One butterfly
+                // count decides use-all: when baseline + eligible fit in
+                // m_choices, the remaining extraction rounds and the C-to-M
+                // cut would keep exactly the eligibility set, so build the
+                // subset mask directly and skip them. Bit-identical to the
+                // full loop for this case. Narrow instantiations only: on
+                // the wide (C<=32) specialization the measured effect was a
+                // consistent ~3% regression (register pressure) while the
+                // early break above already bounds its extraction at the
+                // served t_fix >= 0.3 pool widths.
+                if constexpr (WARP_MAX_CANDIDATES <= kMaxCandidatesSupported) {
+                if (c_idx == top_k - 1 && top_k < max_candidates) {
+                    int eligible_extra = 0;
+#pragma unroll
+                    for (int ii = 0; ii < VPT; ++ii) {
+                        if (row_work[ii] > kNegInf * 0.5f &&
+                            row_work[ii] >= threshold) {
+                            eligible_extra += 1;
+                        }
+                    }
+#pragma unroll
+                    for (int off = THREADS_PER_ROW / 2; off > 0; off >>= 1) {
+                        eligible_extra += VLLM_SHFL_XOR_SYNC_WIDTH(
+                            eligible_extra, off, THREADS_PER_ROW);
+                    }
+                    if (top_k + eligible_extra <= m_choices) {
+                        candidate_count = top_k + eligible_extra;
+#pragma unroll
+                        for (int ii = 0; ii < VPT; ++ii) {
+                            if (row_work[ii] > kNegInf * 0.5f &&
+                                row_work[ii] >= threshold) {
+                                subset_local_mask |= (1u << ii);
+                            }
+                        }
+                        break;
+                    }
+                }
+                }
             }
 
             const int token_owner_rank =
@@ -724,9 +766,11 @@ __launch_bounds__(
                 m_choices >= max_candidates || candidate_count <= m_choices;
             if (!use_all_candidates) {
                 subset_local_mask = 0u;
-                const int candidate_scan_count =
-                    FAST_COMM_ONLY_EPS_ONE_ONLY ? candidate_count
-                                                : max_candidates;
+                // Extraction in the fast branch is probability-descending
+                // and the keep rule is monotone (baseline prefix, then a
+                // fixed threshold), so kept candidates always form a dense
+                // prefix of length candidate_count on every instantiation.
+                const int candidate_scan_count = candidate_count;
                 // Warp-parallel C-to-M selection, mirroring the shape the
                 // post-balance pool kernel already uses. The old form kept a
                 // WARP_MAX_CANDIDATES-wide score array in every lane and had
@@ -752,7 +796,18 @@ __launch_bounds__(
                     if (c_idx < candidate_scan_count) {
                         const int idx = candidate_idx[c_idx];
                         if (idx >= 0) {
-                            value = subsample_noise_is_generated
+                            // Deterministic mode replaces the subsample noise
+                            // with a positional key in (0, 1): candidates are
+                            // extracted probability-descending, so inside a
+                            // pool class the cut keeps the strongest experts
+                            // instead of a random subset, and the routing
+                            // becomes bit-reproducible given the logits.
+                            value = deterministic_pool_cut
+                                        ? static_cast<float>(
+                                              max_candidates - c_idx) /
+                                              static_cast<float>(
+                                                  max_candidates + 1)
+                                    : subsample_noise_is_generated
                                         ? laser_generated_subsample_noise(
                                               generated_row_seed,
                                               safe_thread_row, c_idx)
@@ -778,8 +833,7 @@ __launch_bounds__(
                 // the threshold monotonic), so a survivor scan is exact there.
                 const int evict_count = candidate_scan_count - m_choices;
                 const bool evict_is_cheaper =
-                    FAST_COMM_ONLY_EPS_ONE_ONLY && evict_count > 0 &&
-                    evict_count < m_choices;
+                    evict_count > 0 && evict_count < m_choices;
                 const int rounds = evict_is_cheaper ? evict_count : m_choices;
                 uint32_t taken_mask = 0u;
 #pragma unroll 1
@@ -1146,6 +1200,11 @@ __launch_bounds__(
 
     float row_loads[VPT];
     float row_locality_costs[VPT];
+    // A thread's expert columns are fixed by its lane, so their owner ranks
+    // are loop-invariant. The fan-out charge in the final selection used to
+    // re-gather them from global memory for every element in every slot
+    // round; cache them in registers like the fast branch does.
+    int thread_expert_ranks[VPT];
     const int token_owner_rank =
         (row_valid && use_token_locality) ? token_owner_ranks[safe_thread_row] : -1;
     if (use_token_locality) {
@@ -1159,8 +1218,10 @@ __launch_bounds__(
                 if constexpr (!COMM_ONLY) {
                     row_loads[local_idx] = loads[col + ii];
                 }
+                const int expert_rank = expert_locality_ranks[col + ii];
+                thread_expert_ranks[local_idx] = expert_rank;
                 row_locality_costs[local_idx] = laser_token_locality_cost(
-                    expert_locality_ranks[col + ii], token_owner_rank,
+                    expert_rank, token_owner_rank,
                     token_node, token_tiers);
             }
         }
@@ -1173,6 +1234,10 @@ __launch_bounds__(
                 const int local_idx = ldg * ELTS_PER_LDG + ii;
                 if constexpr (!COMM_ONLY) {
                     row_loads[local_idx] = loads[col + ii];
+                }
+                if (minimize_fanout) {
+                    thread_expert_ranks[local_idx] =
+                        expert_locality_ranks[col + ii];
                 }
                 row_locality_costs[local_idx] = locality_costs[col + ii];
             }
@@ -1323,9 +1388,15 @@ __launch_bounds__(
                 const int idx = candidate_idx[c_idx];
                 const int sub_idx =
                     subsample_noise_is_compact ? c_idx : idx;
+                // Deterministic mode: positional key in (0, 1). Extraction
+                // is score-descending (the op rejects the combination with
+                // random mode), so this keeps the strongest candidates.
                 cand_scores[c_idx] =
                     (idx >= 0)
-                        ? (subsample_noise_is_generated
+                        ? (deterministic_pool_cut
+                               ? static_cast<float>(max_candidates - c_idx) /
+                                     static_cast<float>(max_candidates + 1)
+                           : subsample_noise_is_generated
                                ? laser_generated_subsample_noise(
                                      generated_row_seed,
                                      safe_thread_row,
@@ -1410,7 +1481,7 @@ __launch_bounds__(
                 int idx = col + ii;
                 if (minimize_fanout && k_idx > 0 &&
                     laser_fanout_opens_remote_peer(
-                        expert_locality_ranks[idx],
+                        thread_expert_ranks[ldg * ELTS_PER_LDG + ii],
                         fanout_token_source_rank, fanout_state)) {
                     val -= locality_penalty_scale;
                 }
@@ -1502,7 +1573,8 @@ void laserRoutingGeneric(
     const uint64_t subsample_seed,
     const int scoring_func,
     const int freeze_top_slots,
-    const bool stratified_pool)
+    const bool stratified_pool,
+    const bool deterministic_pool_cut)
 {
     const int row = blockIdx.x;
     if (row >= num_rows) {
@@ -1734,8 +1806,14 @@ void laserRoutingGeneric(
                 }
                 const int sub_idx =
                     subsample_noise_is_compact ? c_idx : idx;
+                // Deterministic mode: positional key in (0, 1); extraction
+                // is score-descending here for non-random mode, which the op
+                // enforces for this flag.
                 float val =
-                    subsample_noise_is_generated
+                    deterministic_pool_cut
+                        ? static_cast<float>(max_candidates - c_idx) /
+                              static_cast<float>(max_candidates + 1)
+                    : subsample_noise_is_generated
                         ? laser_generated_subsample_noise(
                               generated_row_seed,
                               row,
@@ -1902,6 +1980,7 @@ void laserRoutingLauncherHelper(
     const int scoring_func,
     const int freeze_top_slots,
     const bool stratified_pool,
+    const bool deterministic_pool_cut,
     cudaStream_t stream)
 {
     static constexpr int BYTES_PER_LDG = MIN(MAX_BYTES_PER_LDG, sizeof(InputType) * EXPERTS);
@@ -1926,7 +2005,8 @@ void laserRoutingLauncherHelper(
             minimize_fanout, fanout_source_rank, token_tiers,
             t_fix_use_topk_ref, subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, scoring_func, freeze_top_slots, stratified_pool);
+            subsample_seed, scoring_func, freeze_top_slots, stratified_pool,
+            deterministic_pool_cut);
 }
 
 #ifndef USE_ROCM
@@ -1946,7 +2026,7 @@ void laserRoutingLauncherHelper(
         token_tiers, t_fix_use_topk_ref, subsample_noise_is_compact,      \
         subsample_noise_is_generated, subsample_noise_is_device_counter,  \
         subsample_seed, scoring_func, freeze_top_slots, stratified_pool,  \
-        stream);
+        deterministic_pool_cut, stream);
 #else
 #define LAUNCH_LASER_CONFIG(                                              \
     NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES, MAX_C, MAX_M, FAST_ONLY)        \
@@ -1963,7 +2043,8 @@ void laserRoutingLauncherHelper(
             t_fix_use_topk_ref, subsample_noise_is_compact,                \
             subsample_noise_is_generated,                                  \
             subsample_noise_is_device_counter, subsample_seed,             \
-            scoring_func, freeze_top_slots, stratified_pool, stream);      \
+            scoring_func, freeze_top_slots, stratified_pool,               \
+            deterministic_pool_cut, stream);                               \
     } else if (WARP_SIZE == 32) {                                         \
         laserRoutingLauncherHelper<                                       \
             COMM_ONLY, EPSILON_HIGH_IS_ONE, NUM_EXPERTS, WARPS_PER_TB,    \
@@ -1977,7 +2058,8 @@ void laserRoutingLauncherHelper(
             t_fix_use_topk_ref, subsample_noise_is_compact,                \
             subsample_noise_is_generated,                                  \
             subsample_noise_is_device_counter, subsample_seed,             \
-            scoring_func, freeze_top_slots, stratified_pool, stream);      \
+            scoring_func, freeze_top_slots, stratified_pool,               \
+            deterministic_pool_cut, stream);                               \
     } else {                                                              \
         assert(false && "Unsupported warp size. Only 32 and 64 are supported"); \
     }
@@ -2039,6 +2121,7 @@ void laserRoutingKernelLauncherImpl(
     const int scoring_func,
     const int freeze_top_slots,
     const bool stratified_pool,
+    const bool deterministic_pool_cut,
     cudaStream_t stream)
 {
     static constexpr int WARPS_PER_TB = 4;
@@ -2049,12 +2132,17 @@ void laserRoutingKernelLauncherImpl(
 #endif
 
     // freeze_top_slots and locality-stratified pooling are implemented in the
-    // generic one-block-per-token kernel only. The warp-specialized paths
-    // below would silently ignore them -- and silently returning a different
-    // routing rule than the caller asked for is worse than losing the fast
-    // path -- so those configurations take the generic route.
+    // generic one-block-per-token kernel and in the warp kernels' comm-only
+    // epsilon=1 fast branch (laser_warp_pool_bonus + the freeze bias). Only
+    // the warp kernels' general branch would silently ignore them -- and
+    // silently returning a different routing rule than the caller asked for
+    // is worse than losing the fast path -- so pool-rule configurations may
+    // take a warp kernel only when the fast branch is guaranteed to run.
     const bool experimental_pool_rules =
         freeze_top_slots > 0 || stratified_pool;
+    const bool pool_rules_on_fast_branch =
+        COMM_ONLY && EPSILON_HIGH_IS_ONE && !is_random_mode &&
+        top_k < num_experts;
 
     // C=32 is a common DeepSeek serving configuration. Keep it off the
     // one-block-per-token generic fallback when the compile-time/runtime
@@ -2089,6 +2177,10 @@ void laserRoutingKernelLauncherImpl(
                     LAUNCH_LASER_WIDE32(
                         128, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
                     return;
+                case 256:
+                    LAUNCH_LASER_WIDE32(
+                        256, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                    return;
                 default:
                     break;
             }
@@ -2106,6 +2198,10 @@ void laserRoutingKernelLauncherImpl(
                     LAUNCH_LASER_WIDE32_GENERAL(
                         128, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
                     return;
+                case 256:
+                    LAUNCH_LASER_WIDE32_GENERAL(
+                        256, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
+                    return;
                 default:
                     break;
             }
@@ -2122,7 +2218,8 @@ void laserRoutingKernelLauncherImpl(
         (max_candidates <= kMaxCandidatesSupported) &&
         (m_choices <= kMaxMChoicesSupported);
 
-    if (use_warp_kernel && !experimental_pool_rules) {
+    if (use_warp_kernel &&
+        (!experimental_pool_rules || pool_rules_on_fast_branch)) {
         switch (num_experts) {
             case 1:
                 LAUNCH_LASER(1, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);
@@ -2192,7 +2289,8 @@ void laserRoutingKernelLauncherImpl(
         minimize_fanout, fanout_source_rank, token_tiers,
         t_fix_use_topk_ref, subsample_noise_is_compact,
         subsample_noise_is_generated, subsample_noise_is_device_counter,
-        subsample_seed, scoring_func, freeze_top_slots, stratified_pool);
+        subsample_seed, scoring_func, freeze_top_slots, stratified_pool,
+        deterministic_pool_cut);
 }
 
 #undef LAUNCH_LASER_WIDE32_GENERAL
@@ -2234,6 +2332,7 @@ void laserRoutingKernelLauncher(
     const int scoring_func,
     const int freeze_top_slots,
     const bool stratified_pool,
+    const bool deterministic_pool_cut,
     cudaStream_t stream)
 {
     if (epsilon_high == 1.0f) {
@@ -2247,7 +2346,7 @@ void laserRoutingKernelLauncher(
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, scoring_func, freeze_top_slots,
-            stratified_pool, stream);
+            stratified_pool, deterministic_pool_cut, stream);
     } else {
         laserRoutingKernelLauncherImpl<COMM_ONLY, false, IndType, InputType>(
             input, select_noise, subsample_noise, loads, locality_costs,
@@ -2259,7 +2358,7 @@ void laserRoutingKernelLauncher(
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, scoring_func, freeze_top_slots,
-            stratified_pool, stream);
+            stratified_pool, deterministic_pool_cut, stream);
     }
 }
 
@@ -2279,8 +2378,13 @@ void laserRoutingKernelLauncher(
 //   2. Reconstruct each token's LASER candidate subset (top max_candidates
 //      experts clearing the t_fix threshold, then m_choices selected from
 //      that pool). A token may ONLY be redirected within this subset, so the
-//      move stays inside the same C-to-M candidate construction used by
-//      LASER assignment.
+//      move stays inside the same C-to-M candidate CONTRACT used by LASER
+//      assignment. With generated (device-counter) subsample noise the
+//      reconstruction draws fresh seeds, so when post-balancing is layered on
+//      a subsampling assignment the two M-subsets are contract-equal
+//      (t_fix-gated top-C) but not bit-identical; with explicit dense noise
+//      they match exactly. post_balance_only's plain top-k first stage is
+//      unaffected either way.
 //   3. Each token considers its current slots from weakest to strongest. A
 //      successful redirect atomically reserves both destination room and one
 //      unit of source excess before rewriting the slot. A mover with no
@@ -2403,10 +2507,12 @@ __global__ void laserPostBalanceCount(
 // the assignment kernel. Re-deriving here lets post_balance_only keep a plain
 // top-k first-stage assignment while still constraining moves to the LASER
 // subset.
-template <typename InputType, int CACHED_VALUES_PER_LANE = 0>
+template <typename InputType, typename IndType, int CACHED_VALUES_PER_LANE = 0>
 __global__ void laserPostBalanceDerivePools(
     const InputType* __restrict__ gating,
     const InputType* __restrict__ subsample_noise,
+    const IndType* __restrict__ topk_ids,
+    const int* __restrict__ rank_of_expert,
     int* __restrict__ pool_ids,
     float* __restrict__ pool_prob,
     const int num_rows,
@@ -2424,7 +2530,8 @@ __global__ void laserPostBalanceDerivePools(
     const int num_ranks,
     const float capacity_factor,
     const float* __restrict__ capacity_factor_ptr,
-    const int scoring_func) {
+    const int scoring_func,
+    const bool deterministic_pool_cut) {
     // One warp per token (launched as such): lane L owns the strided experts
     // L, L+warp_size, ... . The per-thread work (row_max, row_sum, and each
     // selection pass) is split across the warp lanes and combined with
@@ -2467,10 +2574,12 @@ __global__ void laserPostBalanceDerivePools(
     // row scans and leave the pool workspace untouched. One thread checks the
     // tiny rank histogram for the whole block.
     __shared__ int block_has_excess;
+    __shared__ int block_cap;
     if (threadIdx.x == 0) {
         const long n = static_cast<long>(num_rows) * top_k;
         const int cap = laser_post_balance_cap(
             n, num_ranks, capacity_factor, capacity_factor_ptr);
+        block_cap = cap;
         int has_excess = 0;
         for (int r = 0; r < num_ranks; ++r) {
             if (rank_load[r] > cap) {
@@ -2493,6 +2602,33 @@ __global__ void laserPostBalanceDerivePools(
     if (!row_valid) {  // whole warp shares m, so it exits together
         return;
     }
+    // Only tokens holding at least one slot on an over-cap rank can shed
+    // load: the over-cap set is fixed once Count has run (Place lets a rank
+    // rise only to cap and fall only toward it), so a token that fails this
+    // test can never pass Place's src-over-cap check and its pool is never
+    // read. Skip the expensive extraction for it. The one -1 sentinel keeps
+    // the (reused) pool workspace self-describing.
+    bool slot_on_over_cap_rank = false;
+    if (lane < top_k) {
+        const int slot_expert = static_cast<int>(
+            topk_ids[m * static_cast<long>(top_k) + lane]);
+        int slot_rank = (slot_expert >= 0 && slot_expert < num_experts)
+                            ? rank_of_expert[slot_expert]
+                            : 0;
+        if (slot_rank < 0) {
+            slot_rank = 0;
+        } else if (slot_rank >= num_ranks) {
+            slot_rank = num_ranks - 1;
+        }
+        slot_on_over_cap_rank = rank_load[slot_rank] > block_cap;
+    }
+    if (__ballot_sync(0xffffffffu, slot_on_over_cap_rank) == 0u) {
+        if (lane == 0) {
+            pool_ids[m * static_cast<long>(m_choices)] = -1;
+        }
+        return;
+    }
+
     const InputType* grow = gating + m * static_cast<long>(num_experts);
     const int sub_row_stride =
         subsample_noise_is_compact ? max_candidates : num_experts;
@@ -2567,6 +2703,8 @@ __global__ void laserPostBalanceDerivePools(
     int candidate_count = 0;
     float prev_val = 0.0f;
     int prev_e = -1;  // -1 sentinel: the first pass has no predecessor.
+    const int early_ref = t_fix_use_topk_ref ? (top_k - 1) : 0;
+    float early_ref_prob = 0.0f;
     int cand_ids[kMaxCandidatesSupported];
     float cand_probs[kMaxCandidatesSupported];
 #pragma unroll
@@ -2628,12 +2766,21 @@ __global__ void laserPostBalanceDerivePools(
             cand_probs[c] = 0.0f;
             continue;
         }
-        ++found;
         prev_val = best;
         prev_e = best_e;
         const float prob = (scoring_func == kLaserScoringSigmoid)
                                ? laser_sigmoid_accurate(best)
                                : expf(best - row_max) / row_sum;
+        if (c == early_ref) {
+            early_ref_prob = prob;
+        }
+        if (c >= top_k && prob < t_fix * early_ref_prob) {
+            // Values are descending, so every later candidate also fails
+            // the t_fix threshold -- the same early stop the wide kernel
+            // already takes. The post-loop filter below then sees only -1s.
+            break;
+        }
+        ++found;
         cand_ids[c] = best_e;
         cand_probs[c] = prob;
     }
@@ -2683,7 +2830,10 @@ __global__ void laserPostBalanceDerivePools(
         const int sub_idx =
             subsample_noise_is_compact ? lane : (owns ? cand_ids[lane] : 0);
         const float my_noise =
-            owns ? (subsample_noise_is_generated
+            owns ? (deterministic_pool_cut
+                        ? static_cast<float>(max_candidates - lane) /
+                              static_cast<float>(max_candidates + 1)
+                    : subsample_noise_is_generated
                         ? laser_generated_subsample_noise(
                               generated_row_seed, static_cast<int>(m), lane)
                         : toFloat(sub_row_ptr[sub_idx]))
@@ -2728,11 +2878,14 @@ __global__ void laserPostBalanceDerivePools(
 // value is also ineligible, so the expensive top-C loop can stop early.
 template <
     typename InputType,
+    typename IndType,
     int MAX_CANDIDATES,
     int CACHED_VALUES_PER_LANE = 0>
 __global__ void laserPostBalanceDerivePoolsWide(
     const InputType* __restrict__ gating,
     const InputType* __restrict__ subsample_noise,
+    const IndType* __restrict__ topk_ids,
+    const int* __restrict__ rank_of_expert,
     int* __restrict__ pool_ids,
     float* __restrict__ pool_prob,
     const int num_rows,
@@ -2750,7 +2903,8 @@ __global__ void laserPostBalanceDerivePoolsWide(
     const int num_ranks,
     const float capacity_factor,
     const float* __restrict__ capacity_factor_ptr,
-    const int scoring_func) {
+    const int scoring_func,
+    const bool deterministic_pool_cut) {
     static_assert(
         MAX_CANDIDATES == 32 || MAX_CANDIDATES == 64,
         "wide post-balance derive supports C=32 or C=64 specializations");
@@ -2789,10 +2943,12 @@ __global__ void laserPostBalanceDerivePoolsWide(
     // Preserve the existing balanced-batch fast exit. The extra rank-load slot
     // communicates this CTA-independent result to the placement kernel.
     __shared__ int block_has_excess;
+    __shared__ int block_cap;
     if (threadIdx.x == 0) {
         const long n = static_cast<long>(num_rows) * top_k;
         const int cap = laser_post_balance_cap(
             n, num_ranks, capacity_factor, capacity_factor_ptr);
+        block_cap = cap;
         int has_excess = 0;
         for (int r = 0; r < num_ranks; ++r) {
             if (rank_load[r] > cap) {
@@ -2810,6 +2966,33 @@ __global__ void laserPostBalanceDerivePoolsWide(
         return;
     }
     if (!row_valid) {
+        return;
+    }
+
+    // Only tokens holding at least one slot on an over-cap rank can shed
+    // load: the over-cap set is fixed once Count has run (Place lets a rank
+    // rise only to cap and fall only toward it), so a token that fails this
+    // test can never pass Place's src-over-cap check and its pool is never
+    // read. Skip the expensive extraction for it. The one -1 sentinel keeps
+    // the (reused) pool workspace self-describing.
+    bool slot_on_over_cap_rank = false;
+    if (lane < top_k) {
+        const int slot_expert = static_cast<int>(
+            topk_ids[m * static_cast<long>(top_k) + lane]);
+        int slot_rank = (slot_expert >= 0 && slot_expert < num_experts)
+                            ? rank_of_expert[slot_expert]
+                            : 0;
+        if (slot_rank < 0) {
+            slot_rank = 0;
+        } else if (slot_rank >= num_ranks) {
+            slot_rank = num_ranks - 1;
+        }
+        slot_on_over_cap_rank = rank_load[slot_rank] > block_cap;
+    }
+    if (__ballot_sync(0xffffffffu, slot_on_over_cap_rank) == 0u) {
+        if (lane == 0) {
+            pool_ids[m * static_cast<long>(m_choices)] = -1;
+        }
         return;
     }
 
@@ -2995,7 +3178,10 @@ __global__ void laserPostBalanceDerivePoolsWide(
     if (owns0) {
         const int sub_idx =
             subsample_noise_is_compact ? lane : cand_id0;
-        noise0 = subsample_noise_is_generated
+        noise0 = deterministic_pool_cut
+                     ? static_cast<float>(max_candidates - lane) /
+                           static_cast<float>(max_candidates + 1)
+                 : subsample_noise_is_generated
                      ? laser_generated_subsample_noise(
                            generated_row_seed, static_cast<int>(m), lane)
                      : toFloat(sub_row_ptr[sub_idx]);
@@ -3003,7 +3189,10 @@ __global__ void laserPostBalanceDerivePoolsWide(
     if (owns1) {
         const int sub_idx =
             subsample_noise_is_compact ? c1 : cand_id1;
-        noise1 = subsample_noise_is_generated
+        noise1 = deterministic_pool_cut
+                     ? static_cast<float>(max_candidates - c1) /
+                           static_cast<float>(max_candidates + 1)
+                 : subsample_noise_is_generated
                      ? laser_generated_subsample_noise(
                            generated_row_seed, static_cast<int>(m), c1)
                      : toFloat(sub_row_ptr[sub_idx]);
@@ -3146,10 +3335,12 @@ __global__ void laserPostBalanceDerivePoolsWide(
     }
 }
 
-template <typename InputType, int CACHED_VALUES_PER_LANE>
+template <typename InputType, typename IndType, int CACHED_VALUES_PER_LANE>
 void launchLaserPostBalanceDerivePoolsCached(
     const InputType* gating,
     const InputType* subsample_noise,
+    const IndType* topk_ids,
+    const int* rank_of_expert,
     int* pool_ids,
     float* pool_prob,
     int num_rows,
@@ -3168,26 +3359,30 @@ void launchLaserPostBalanceDerivePoolsCached(
     float capacity_factor,
     const float* capacity_factor_ptr,
     int scoring_func,
+    bool deterministic_pool_cut,
     cudaStream_t stream) {
     constexpr int TPB = 256;
     const int warps_per_tpb = TPB / WARP_SIZE;
     const int dblk = (num_rows + warps_per_tpb - 1) / warps_per_tpb;
 #define POST_BALANCE_DERIVE_ARGS                                         \
-    gating, subsample_noise, pool_ids, pool_prob, num_rows, num_experts, \
+    gating, subsample_noise, topk_ids, rank_of_expert, pool_ids,         \
+        pool_prob, num_rows, num_experts,                                \
         top_k, max_candidates, m_choices, t_fix, t_fix_use_topk_ref,     \
         subsample_noise_is_compact, subsample_noise_is_generated,        \
         subsample_noise_is_device_counter, subsample_seed, rank_load,    \
-        num_ranks, capacity_factor, capacity_factor_ptr, scoring_func
+        num_ranks, capacity_factor, capacity_factor_ptr, scoring_func,   \
+        deterministic_pool_cut
     if (max_candidates <= kMaxCandidatesSupported) {
-        laserPostBalanceDerivePools<InputType, CACHED_VALUES_PER_LANE>
+        laserPostBalanceDerivePools<InputType, IndType,
+                                    CACHED_VALUES_PER_LANE>
             <<<dblk, TPB, 0, stream>>>(POST_BALANCE_DERIVE_ARGS);
     } else if (max_candidates <= 32) {
         laserPostBalanceDerivePoolsWide<
-            InputType, 32, CACHED_VALUES_PER_LANE>
+            InputType, IndType, 32, CACHED_VALUES_PER_LANE>
             <<<dblk, TPB, 0, stream>>>(POST_BALANCE_DERIVE_ARGS);
     } else {
         laserPostBalanceDerivePoolsWide<
-            InputType, 64, CACHED_VALUES_PER_LANE>
+            InputType, IndType, 64, CACHED_VALUES_PER_LANE>
             <<<dblk, TPB, 0, stream>>>(POST_BALANCE_DERIVE_ARGS);
     }
 #undef POST_BALANCE_DERIVE_ARGS
@@ -3195,10 +3390,12 @@ void launchLaserPostBalanceDerivePoolsCached(
 
 // Shared by the production driver and the standalone benchmark harness so
 // correctness/performance checks exercise the exact same width dispatch.
-template <typename InputType>
+template <typename InputType, typename IndType>
 void launchLaserPostBalanceDerivePools(
     const InputType* gating,
     const InputType* subsample_noise,
+    const IndType* topk_ids,
+    const int* rank_of_expert,
     int* pool_ids,
     float* pool_prob,
     int num_rows,
@@ -3217,6 +3414,7 @@ void launchLaserPostBalanceDerivePools(
     float capacity_factor,
     const float* capacity_factor_ptr,
     int scoring_func,
+    bool deterministic_pool_cut,
     cudaStream_t stream) {
     TORCH_CHECK(max_candidates > 0 &&
                     max_candidates <= kMaxPostBalanceCandidatesSupported,
@@ -3231,13 +3429,15 @@ void launchLaserPostBalanceDerivePools(
 
 #define LAUNCH_POST_BALANCE_DERIVE(CACHED_VALUES)                         \
     launchLaserPostBalanceDerivePoolsCached<                              \
-        InputType, CACHED_VALUES>(                                        \
-        gating, subsample_noise, pool_ids, pool_prob, num_rows,           \
+        InputType, IndType, CACHED_VALUES>(                               \
+        gating, subsample_noise, topk_ids, rank_of_expert, pool_ids,      \
+        pool_prob, num_rows,                                              \
         num_experts, top_k, max_candidates, m_choices, t_fix,             \
         t_fix_use_topk_ref, subsample_noise_is_compact,                   \
         subsample_noise_is_generated, subsample_noise_is_device_counter,  \
         subsample_seed, rank_load, num_ranks, capacity_factor,            \
-        capacity_factor_ptr, scoring_func, stream)
+        capacity_factor_ptr, scoring_func, deterministic_pool_cut,        \
+        stream)
     if (num_experts <= 32) {
         LAUNCH_POST_BALANCE_DERIVE(1);
     } else if (num_experts <= 64) {
@@ -3284,6 +3484,7 @@ __global__ void laserPostBalancePlace(
     const int num_ranks,
     const float capacity_factor,
     const float* __restrict__ capacity_factor_ptr,
+    const bool accuracy_first,
     const bool update_counts) {
     const long m = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (rank_load[num_ranks] == 0) {
@@ -3298,7 +3499,19 @@ __global__ void laserPostBalancePlace(
     const int cap = laser_post_balance_cap(
         n, num_ranks, capacity_factor, capacity_factor_ptr);
 
-    // top_k is bounded by kMaxTopKSupported before this kernel is launched.
+    // This thread is the sole writer of its token's slots, so one register
+    // copy stays coherent for the kernel's lifetime and replaces the O(K^2)
+    // weakest-scan re-reads and the per-attempt id snapshots from global
+    // memory. top_k is bounded by kMaxTopKSupported before launch.
+    float slot_w[kMaxTopKSupported];
+    int slot_e[kMaxTopKSupported];
+#pragma unroll
+    for (int kk = 0; kk < kMaxTopKSupported; ++kk) {
+        slot_w[kk] = kk < top_k ? topk_weights[id_base + kk] : FLT_MAX;
+        slot_e[kk] =
+            kk < top_k ? static_cast<int>(topk_ids[id_base + kk]) : -1;
+    }
+
     uint32_t considered = 0u;
     for (int pass = 0; pass < top_k; ++pass) {
         int k = -1;
@@ -3307,7 +3520,7 @@ __global__ void laserPostBalancePlace(
             if ((considered & (1u << kk)) != 0u) {
                 continue;
             }
-            float weight = topk_weights[id_base + kk];
+            float weight = slot_w[kk];
             if (!(weight >= 0.0f)) {
                 weight = -FLT_MAX;  // non-finite/negative is weakest
             }
@@ -3322,7 +3535,7 @@ __global__ void laserPostBalancePlace(
         }
         considered |= (1u << k);
 
-        const int cur = static_cast<int>(topk_ids[id_base + k]);
+        const int cur = slot_e[k];
         if (cur < 0 || cur >= num_experts) {
             continue;
         }
@@ -3335,14 +3548,6 @@ __global__ void laserPostBalancePlace(
         // A failed claim means another token filled that room. Re-scan live
         // loads so a different rank can be tried in this same pass.
         for (int attempt = 0; attempt < pool_width; ++attempt) {
-            // Snapshot the token's current slots once per attempt rather than
-            // re-reading them for every pool entry examined.
-            int selected[kMaxTopKSupported];
-#pragma unroll
-            for (int kk = 0; kk < kMaxTopKSupported; ++kk) {
-                selected[kk] =
-                    kk < top_k ? static_cast<int>(topk_ids[id_base + kk]) : -1;
-            }
             int best_rank = -1;
             int best_load = 0;
             int best_e = -1;
@@ -3365,7 +3570,7 @@ __global__ void laserPostBalancePlace(
                 bool dup = false;
 #pragma unroll
                 for (int kk = 0; kk < kMaxTopKSupported; ++kk) {
-                    if (selected[kk] == e) {
+                    if (slot_e[kk] == e) {
                         dup = true;
                     }
                 }
@@ -3377,9 +3582,24 @@ __global__ void laserPostBalancePlace(
                     continue;
                 }
                 const float prob = pool_prob[pool_base + c];
-                if (best_e < 0 || load < best_load ||
-                    (load == best_load && prob > best_prob) ||
-                    (load == best_load && prob == best_prob && e < best_e)) {
+                // Default: shed to the least-loaded rank with room, prob as
+                // the tie-break. accuracy_first inverts the ordering: any
+                // under-cap destination satisfies the capacity contract, so
+                // preferring the highest-prob candidate preserves more score
+                // mass at the same post-balance straggler load. Gated on
+                // validate_kernel_vs_replay like every placement change.
+                const bool better =
+                    best_e < 0 ||
+                    (accuracy_first
+                         ? (prob > best_prob ||
+                            (prob == best_prob && load < best_load) ||
+                            (prob == best_prob && load == best_load &&
+                             e < best_e))
+                         : (load < best_load ||
+                            (load == best_load && prob > best_prob) ||
+                            (load == best_load && prob == best_prob &&
+                             e < best_e)));
+                if (better) {
                     best_rank = rr;
                     best_load = load;
                     best_e = e;
@@ -3401,11 +3621,39 @@ __global__ void laserPostBalancePlace(
 
             topk_ids[id_base + k] = static_cast<IndType>(best_e);
             topk_weights[id_base + k] = best_prob;
+            slot_e[k] = best_e;
+            slot_w[k] = best_prob;
             if (update_counts) {
                 atomicAdd(&counts[cur], -1.0f);
                 atomicAdd(&counts[best_e], 1.0f);
             }
             break;
+        }
+    }
+}
+
+// Optional fused epilogue: renormalize each row's top_k weights to sum to 1.
+// Replaces the two eager Python launches (sum + div) per routing call; runs
+// after post-balancing so rewritten slot weights are included. A zero row sum
+// (pathological all-zero weights) is left untouched instead of producing
+// NaNs, which is the only intended deviation from the Python sum/div_ pair.
+__global__ void laserRenormalizeRows(
+    float* __restrict__ topk_weights,
+    const int num_rows,
+    const int top_k) {
+    const long row = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= num_rows) {
+        return;
+    }
+    float* w = topk_weights + row * static_cast<long>(top_k);
+    float sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        sum += w[k];
+    }
+    if (sum > 0.0f) {
+        const float inv = 1.0f / sum;
+        for (int k = 0; k < top_k; ++k) {
+            w[k] *= inv;
         }
     }
 }
@@ -3463,6 +3711,7 @@ void dispatch_laser_routing_launch(
     int scoring_func,
     int freeze_top_slots,
     bool stratified_pool,
+    bool deterministic_pool_cut,
     cudaStream_t stream)
 {
     // An empty select_noise means the kernel generates it per (row, expert)
@@ -3489,7 +3738,7 @@ void dispatch_laser_routing_launch(
                 subsample_noise_is_compact,
                 subsample_noise_is_generated, subsample_noise_is_device_counter,
                 subsample_seed, scoring_func, freeze_top_slots,
-            stratified_pool, stream);
+            stratified_pool, deterministic_pool_cut, stream);
             return;
         }
         vllm::moe::laserRoutingKernelLauncher<false, int, ComputeType>(
@@ -3510,7 +3759,7 @@ void dispatch_laser_routing_launch(
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, scoring_func, freeze_top_slots,
-            stratified_pool, stream);
+            stratified_pool, deterministic_pool_cut, stream);
     } else if (topk_indices.scalar_type() == at::ScalarType::UInt32) {
         if (comm_cost_only) {
             vllm::moe::laserRoutingKernelLauncher<true, uint32_t, ComputeType>(
@@ -3531,7 +3780,7 @@ void dispatch_laser_routing_launch(
                 subsample_noise_is_compact,
                 subsample_noise_is_generated, subsample_noise_is_device_counter,
                 subsample_seed, scoring_func, freeze_top_slots,
-            stratified_pool, stream);
+            stratified_pool, deterministic_pool_cut, stream);
             return;
         }
         vllm::moe::laserRoutingKernelLauncher<false, uint32_t, ComputeType>(
@@ -3552,7 +3801,7 @@ void dispatch_laser_routing_launch(
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, scoring_func, freeze_top_slots,
-            stratified_pool, stream);
+            stratified_pool, deterministic_pool_cut, stream);
     } else {
         TORCH_CHECK(topk_indices.scalar_type() == at::ScalarType::Long);
         if (comm_cost_only) {
@@ -3574,7 +3823,7 @@ void dispatch_laser_routing_launch(
                 subsample_noise_is_compact,
                 subsample_noise_is_generated, subsample_noise_is_device_counter,
                 subsample_seed, scoring_func, freeze_top_slots,
-            stratified_pool, stream);
+            stratified_pool, deterministic_pool_cut, stream);
             return;
         }
         vllm::moe::laserRoutingKernelLauncher<false, int64_t, ComputeType>(
@@ -3595,7 +3844,7 @@ void dispatch_laser_routing_launch(
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, scoring_func, freeze_top_slots,
-            stratified_pool, stream);
+            stratified_pool, deterministic_pool_cut, stream);
     }
 }
 
@@ -3628,6 +3877,8 @@ void launch_laser_post_balance(
     bool subsample_noise_is_device_counter,
     uint64_t subsample_seed,
     int scoring_func,
+    bool deterministic_pool_cut,
+    bool accuracy_first,
     bool update_counts,
     const std::optional<torch::Tensor>& rank_load_workspace,
     const std::optional<torch::Tensor>& pool_ids_workspace,
@@ -3668,18 +3919,28 @@ void launch_laser_post_balance(
     torch::Tensor pool_prob = pool_prob_workspace.has_value()
                                   ? pool_prob_workspace.value()
                                   : at::empty({pool_elements}, f32_opts);
-    const int rblk = (num_rows + TPB - 1) / TPB;
-    vllm::moe::launchLaserPostBalanceDerivePools<InputType>(
+    vllm::moe::launchLaserPostBalanceDerivePools<InputType, IndType>(
         reinterpret_cast<const InputType*>(gating_output.data_ptr()),
         reinterpret_cast<const InputType*>(subsample_noise.data_ptr()),
+        topk_indices.data_ptr<IndType>(),
+        rank_of_expert.data_ptr<int>(),
         pool_ids.data_ptr<int>(), pool_prob.data_ptr<float>(), num_rows,
         num_experts, top_k, max_candidates, m_choices, t_fix,
         t_fix_use_topk_ref, subsample_noise_is_compact,
         subsample_noise_is_generated, subsample_noise_is_device_counter,
         subsample_seed, rank_load.data_ptr<int>(), num_ranks, capacity_factor,
-        capacity_factor_ptr, scoring_func, stream);
+        capacity_factor_ptr, scoring_func, deterministic_pool_cut, stream);
 
-    vllm::moe::laserPostBalancePlace<IndType><<<rblk, TPB, 0, stream>>>(
+    // One thread per token leaves a small grid at 256 threads per block
+    // (4096 tokens -> 16 blocks), concentrating the latency-bound serial
+    // scans on a few SMs. A smaller block spreads the same threads across
+    // 4x the SMs without changing per-token semantics; claim ordering was
+    // already nondeterministic. Any change here is gated on
+    // validate_kernel_vs_replay, like every place change.
+    constexpr int PLACE_TPB = 64;
+    const int place_blk = (num_rows + PLACE_TPB - 1) / PLACE_TPB;
+    vllm::moe::laserPostBalancePlace<IndType>
+        <<<place_blk, PLACE_TPB, 0, stream>>>(
         topk_indices.data_ptr<IndType>(),
         topk_weights.data_ptr<float>(),
         counts.data_ptr<float>(),
@@ -3687,7 +3948,8 @@ void launch_laser_post_balance(
         rank_of_expert.data_ptr<int>(),
         pool_ids.data_ptr<int>(),
         pool_prob.data_ptr<float>(), num_rows, top_k, num_experts, m_choices,
-        num_ranks, capacity_factor, capacity_factor_ptr, update_counts);
+        num_ranks, capacity_factor, capacity_factor_ptr, accuracy_first,
+        update_counts);
 }
 
 template <typename InputType>
@@ -3713,6 +3975,8 @@ void dispatch_laser_post_balance(
     bool subsample_noise_is_device_counter,
     uint64_t subsample_seed,
     int scoring_func,
+    bool deterministic_pool_cut,
+    bool accuracy_first,
     bool update_counts,
     const std::optional<torch::Tensor>& rank_load_workspace,
     const std::optional<torch::Tensor>& pool_ids_workspace,
@@ -3726,7 +3990,8 @@ void dispatch_laser_post_balance(
             m_choices, num_ranks, capacity_factor, capacity_factor_ptr, t_fix,
             t_fix_use_topk_ref, subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, scoring_func, update_counts, rank_load_workspace,
+            subsample_seed, scoring_func, deterministic_pool_cut,
+            accuracy_first, update_counts, rank_load_workspace,
             pool_ids_workspace, pool_prob_workspace, stream);
     } else if (topk_indices.scalar_type() == at::ScalarType::UInt32) {
         launch_laser_post_balance<uint32_t, InputType>(
@@ -3735,7 +4000,8 @@ void dispatch_laser_post_balance(
             m_choices, num_ranks, capacity_factor, capacity_factor_ptr, t_fix,
             t_fix_use_topk_ref, subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, scoring_func, update_counts, rank_load_workspace,
+            subsample_seed, scoring_func, deterministic_pool_cut,
+            accuracy_first, update_counts, rank_load_workspace,
             pool_ids_workspace, pool_prob_workspace, stream);
     } else {
         TORCH_CHECK(topk_indices.scalar_type() == at::ScalarType::Long);
@@ -3745,7 +4011,8 @@ void dispatch_laser_post_balance(
             m_choices, num_ranks, capacity_factor, capacity_factor_ptr, t_fix,
             t_fix_use_topk_ref, subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
-            subsample_seed, scoring_func, update_counts, rank_load_workspace,
+            subsample_seed, scoring_func, deterministic_pool_cut,
+            accuracy_first, update_counts, rank_load_workspace,
             pool_ids_workspace, pool_prob_workspace, stream);
     }
 }
@@ -3790,7 +4057,10 @@ void laser_routing(
     const std::optional<torch::Tensor>& post_balance_pool_ids_workspace,
     const std::optional<torch::Tensor>& post_balance_pool_prob_workspace,
     int64_t freeze_top_slots,
-    bool locality_stratified_pool)
+    bool locality_stratified_pool,
+    bool renormalize,
+    bool deterministic_pool_cut,
+    bool post_balance_accuracy_first)
 {
     TORCH_CHECK(gating_output.dim() == 2 && gating_output.size(1) > 0,
                 "gating_output must have shape [num_rows, num_experts] with "
@@ -3987,6 +4257,10 @@ void laser_routing(
     TORCH_CHECK(freeze_top_slots < top_k,
                 "freeze_top_slots (", freeze_top_slots,
                 ") must be < top_k (", top_k, ")");
+    TORCH_CHECK(!(deterministic_pool_cut && is_random_mode),
+                "deterministic_pool_cut requires non-random candidate "
+                "selection (the positional cut key assumes score-descending "
+                "extraction)");
     const int safe_freeze_top_slots = static_cast<int>(freeze_top_slots);
     const int safe_scoring_func = static_cast<int>(scoring_func);
     TORCH_CHECK(safe_scoring_func == vllm::moe::kLaserScoringSoftmax ||
@@ -4009,7 +4283,7 @@ void laser_routing(
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, safe_scoring_func, safe_freeze_top_slots,
-            locality_stratified_pool, stream);
+            locality_stratified_pool, deterministic_pool_cut, stream);
     } else if (gating_output.scalar_type() == at::ScalarType::Half) {
         dispatch_laser_routing_launch<__half>(
             topk_weights, topk_indices, counts, gating_output, loads,
@@ -4025,7 +4299,7 @@ void laser_routing(
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, safe_scoring_func, safe_freeze_top_slots,
-            locality_stratified_pool, stream);
+            locality_stratified_pool, deterministic_pool_cut, stream);
     } else if (gating_output.scalar_type() == at::ScalarType::BFloat16) {
         dispatch_laser_routing_launch<__nv_bfloat16>(
             topk_weights, topk_indices, counts, gating_output, loads,
@@ -4041,7 +4315,7 @@ void laser_routing(
             subsample_noise_is_compact,
             subsample_noise_is_generated, subsample_noise_is_device_counter,
             subsample_seed, safe_scoring_func, safe_freeze_top_slots,
-            locality_stratified_pool, stream);
+            locality_stratified_pool, deterministic_pool_cut, stream);
     } else {
         TORCH_CHECK(false, "Unsupported gating_output data type: ", gating_output.scalar_type());
     }
@@ -4165,7 +4439,8 @@ void laser_routing(
                 static_cast<float>(t_fix), t_fix_use_topk_ref,
                 subsample_noise_is_compact, subsample_noise_is_generated,
                 subsample_noise_is_device_counter, subsample_seed,
-                safe_scoring_func, !comm_cost_only,
+                safe_scoring_func, deterministic_pool_cut,
+                post_balance_accuracy_first, !comm_cost_only,
                 post_balance_rank_load_workspace,
                 post_balance_pool_ids_workspace,
                 post_balance_pool_prob_workspace, stream);
@@ -4178,7 +4453,8 @@ void laser_routing(
                 static_cast<float>(t_fix), t_fix_use_topk_ref,
                 subsample_noise_is_compact, subsample_noise_is_generated,
                 subsample_noise_is_device_counter, subsample_seed,
-                safe_scoring_func, !comm_cost_only,
+                safe_scoring_func, deterministic_pool_cut,
+                post_balance_accuracy_first, !comm_cost_only,
                 post_balance_rank_load_workspace,
                 post_balance_pool_ids_workspace,
                 post_balance_pool_prob_workspace, stream);
@@ -4191,10 +4467,22 @@ void laser_routing(
                 static_cast<float>(t_fix), t_fix_use_topk_ref,
                 subsample_noise_is_compact, subsample_noise_is_generated,
                 subsample_noise_is_device_counter, subsample_seed,
-                safe_scoring_func, !comm_cost_only,
+                safe_scoring_func, deterministic_pool_cut,
+                post_balance_accuracy_first, !comm_cost_only,
                 post_balance_rank_load_workspace,
                 post_balance_pool_ids_workspace,
                 post_balance_pool_prob_workspace, stream);
         }
+    }
+
+    // Optional fused renormalization. Runs after post-balancing (still on the
+    // routing stream) so rewritten slot weights are included, replacing the
+    // two eager sum/div launches the Python side otherwise issues per call.
+    if (renormalize) {
+        constexpr int kRenormTPB = 256;
+        const int renorm_blocks = (num_rows + kRenormTPB - 1) / kRenormTPB;
+        vllm::moe::laserRenormalizeRows<<<renorm_blocks, kRenormTPB, 0,
+                                          stream>>>(
+            topk_weights.data_ptr<float>(), num_rows, safe_top_k);
     }
 }

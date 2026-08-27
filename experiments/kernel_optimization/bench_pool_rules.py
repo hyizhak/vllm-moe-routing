@@ -4,9 +4,11 @@
 
 A pool rule that cuts inter-node traffic is only worth shipping if the router
 itself stays cheap. `freeze_top_slots` and `locality_stratified_pool` are
-implemented in the generic one-block-per-token kernel, and the launcher sends
-those configurations there instead of the warp-specialized fast path, so this
-measures what that costs at serving batch sizes.
+implemented in the warp kernels' comm-only epsilon=1 fast branch (any C up to
+32) and in the generic one-block-per-token kernel; only configurations the
+fast branch cannot take (random mode, epsilon<1, load-scaled, top_k ==
+num_experts) fall to the generic route. This measures what the rules cost at
+serving batch sizes on whichever path the launcher picks.
 
 Timing covers the routing op alone -- no expert compute, no dispatch -- so the
 ratios here are an upper bound on the end-to-end impact.
