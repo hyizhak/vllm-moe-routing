@@ -73,6 +73,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--laser-config-json", default=None,
                         help="JSON for additional_config['laser_configs']; "
                         "absent = baseline top-k router.")
+    parser.add_argument("--grouped-topk", default=None,
+                        help="Impose grouped top-k on this arm via "
+                             "VLLM_DEEPSEEK_GROUPED_TOPK "
+                             "('<n_group>,<topk_group>').")
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--warmup-max-tokens", type=int, default=8)
     parser.add_argument("--max-num-seqs", type=int, default=32)
@@ -94,6 +98,18 @@ def parse_args() -> argparse.Namespace:
                                  "deepep_low_latency"),
                         help="DeepEP all2all kernel family. Both emit the "
                         "same stats sidecar.")
+    parser.add_argument("--enable-eplb", action="store_true",
+                        help="Enable vLLM EPLB: LPT placement + hottest-expert "
+                        "replication (num_redundant_experts).")
+    parser.add_argument("--num-redundant-experts", type=int, default=0,
+                        help="EPLB redundant physical experts (the hottest get "
+                        "replicated). top-1/8: deepseek 8, qwen 16, mixtral 2.")
+    parser.add_argument("--eplb-window-size", type=int, default=1000,
+                        help="EPLB load-measurement sliding window (steps).")
+    parser.add_argument("--eplb-step-interval", type=int, default=1_000_000_000,
+                        help="Steps between EPLB rearranges. Huge default = "
+                        "freeze after the initial placement, required so the "
+                        "forced-token replay stays step-identical.")
     return parser.parse_args()
 
 
@@ -133,6 +149,10 @@ def main() -> int:
     os.environ["VLLM_DP_SIZE"] = str(args.dp_size)
     os.environ["VLLM_DP_MASTER_IP"] = args.master_ip
     os.environ["VLLM_DP_MASTER_PORT"] = str(args.master_port)
+    if args.grouped_topk:
+        # Variant-arm routing rule; must be set before the engine builds
+        # the model.
+        os.environ["VLLM_DEEPSEEK_GROUPED_TOPK"] = args.grouped_topk
 
     import torch
     import vllm
@@ -158,6 +178,19 @@ def main() -> int:
         gpu_memory_utilization=args.gpu_memory_utilization,
         seed=args.seed,
     )
+    if args.enable_eplb:
+        # Pass the FLAT EngineArgs fields, not eplb_config={...}. The deprecated
+        # flat fields default to 0/values (not None) and are unconditionally
+        # forwarded onto eplb_config at arg_utils.py:1616-1623, so an
+        # eplb_config dict is silently clobbered back to num_redundant=0. A huge
+        # step_interval freezes placement after the initial arrangement so the
+        # forced-token replay stays step-identical; small values let it
+        # rearrange from measured load (validation only).
+        engine_kwargs["enable_eplb"] = True
+        engine_kwargs["num_redundant_experts"] = args.num_redundant_experts
+        engine_kwargs["eplb_window_size"] = args.eplb_window_size
+        engine_kwargs["eplb_step_interval"] = args.eplb_step_interval
+        engine_kwargs["eplb_log_balancedness"] = True
     if args.laser_config_json:
         laser_configs = json.loads(args.laser_config_json)
         engine_kwargs["additional_config"] = {"laser_configs": laser_configs}
