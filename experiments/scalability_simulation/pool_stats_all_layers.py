@@ -47,7 +47,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO))
 
 import kernel_replay_core as core  # noqa: E402
-from kernel_driver import run_laser_routing  # noqa: E402
+from kernel_driver import run_laser_routing, trace_scoring_func  # noqa: E402
 from simulate_from_scores import MODEL_SPECS, ScoreTrace, native_topk_ids  # noqa: E402
 
 T_FIX_SWEEP = (0.30, 0.20, 0.15, 0.10, 0.05, 0.00)
@@ -124,22 +124,59 @@ def main() -> None:
         launches = select_launches(trace, args.layers, args.max_rows)
         top_k = int(launches[0][1]["top_k"])
 
+        # Everything except the score gate itself is t_fix-invariant --
+        # probabilities, the native baseline, the noise draw, the virtual
+        # topology and the device uploads -- so build it once per launch
+        # rather than once per (t_fix, launch).
+        contexts: list[dict] = []
+        for index, record, values in launches:
+            experts = int(record["experts"])
+            scoring = trace_scoring_func(record)
+            probs = core.probabilities(values, scoring)
+            native = native_topk_ids(probs, record, top_k).astype(np.int32)
+            n = probs.shape[0]
+            rng = np.random.default_rng(args.seed + index)
+            noise = rng.random((n, experts), dtype=np.float32)
+            expert_ranks = core.linear_expert_ranks(experts, ranks)
+            sources = core.virtual_source_ranks(n, ranks, args.seed + index)
+            rank_nodes = core.rank_node_ids(ranks, gpn)
+            contexts.append(
+                {
+                    "scoring": scoring,
+                    "probs": probs,
+                    "native": native,
+                    "n": n,
+                    "c_param": max(top_k, min(spec.max_candidates, experts)),
+                    "m_param": max(
+                        top_k,
+                        min(
+                            args.m_choices,
+                            max(top_k, min(spec.max_candidates, experts)),
+                        ),
+                    ),
+                    "noise": noise,
+                    "expert_ranks": expert_ranks,
+                    "rank_nodes": rank_nodes,
+                    "source_node": rank_nodes[sources],
+                    "values_t": torch.from_numpy(values).to(device),
+                    "noise_t": torch.from_numpy(noise).to(device),
+                    "expert_ranks_t": torch.from_numpy(expert_ranks).to(device),
+                    "sources_t": torch.from_numpy(sources).to(device),
+                    "rank_nodes_t": torch.from_numpy(rank_nodes).to(device),
+                }
+            )
+
         for t_fix in T_FIX_SWEEP:
             acc = np.zeros(7)
-            for index, record, values in launches:
-                experts = int(record["experts"])
-                probs = core.probabilities(values, str(record["scoring_func"]))
-                native = native_topk_ids(probs, record, top_k).astype(np.int32)
-                n = probs.shape[0]
-                c_param = max(top_k, min(spec.max_candidates, experts))
-                m_param = max(top_k, min(args.m_choices, c_param))
-
-                rng = np.random.default_rng(args.seed + index)
-                noise = rng.random((n, experts), dtype=np.float32)
-                expert_ranks = core.linear_expert_ranks(experts, ranks)
-                sources = core.virtual_source_ranks(n, ranks, args.seed + index)
-                rank_nodes = core.rank_node_ids(ranks, gpn)
-                source_node = rank_nodes[sources]
+            for ctx in contexts:
+                probs = ctx["probs"]
+                native = ctx["native"]
+                n = ctx["n"]
+                c_param = ctx["c_param"]
+                m_param = ctx["m_param"]
+                expert_ranks = ctx["expert_ranks"]
+                rank_nodes = ctx["rank_nodes"]
+                source_node = ctx["source_node"]
 
                 # Score gate, exactly as the kernel applies it.
                 threshold = probs.max(axis=1, keepdims=True) * np.float32(t_fix)
@@ -156,18 +193,19 @@ def main() -> None:
                 ).sum(axis=1)
 
                 ids = run_laser_routing(
-                    torch.from_numpy(values).to(device),
-                    torch.from_numpy(noise).to(device),
+                    ctx["values_t"],
+                    ctx["noise_t"],
                     top_k=top_k,
                     max_candidates=c_param,
                     m_choices=m_param,
                     t_fix=t_fix,
-                    expert_ranks=torch.from_numpy(expert_ranks).to(device),
-                    token_owner_ranks=torch.from_numpy(sources).to(device),
+                    expert_ranks=ctx["expert_ranks_t"],
+                    token_owner_ranks=ctx["sources_t"],
                     num_ranks=ranks,
-                    rank_nodes=torch.from_numpy(rank_nodes).to(device),
+                    rank_nodes=ctx["rank_nodes_t"],
                     tiers=core.HIER_TIERS,
                     minimize_fanout=True,
+                    scoring_func=ctx["scoring"],
                 )
                 achieved = np.mean(
                     rank_nodes[expert_ranks[ids]] != source_node[:, None]
@@ -175,7 +213,7 @@ def main() -> None:
                 # The op picks top_k of the M subsample, so the reachable bound
                 # is set by the same-node entries that survive that cut.
                 subset = core.candidate_subset(
-                    probs, noise, top_k, c_param, m_param, t_fix
+                    probs, ctx["noise"], top_k, c_param, m_param, t_fix
                 )
                 subset_local = (
                     (subset >= 0)
@@ -204,20 +242,14 @@ def main() -> None:
                 "oracle_inter": a[5],
             })
 
-        # top-k baseline for the cut column.
+        # top-k baseline for the cut column, from the same cached contexts.
         base_acc = np.zeros(2)
-        for index, record, values in launches:
-            probs = core.probabilities(values, str(record["scoring_func"]))
-            native = native_topk_ids(probs, record, top_k).astype(np.int32)
-            n = probs.shape[0]
-            experts = int(record["experts"])
-            expert_ranks = core.linear_expert_ranks(experts, ranks)
-            sources = core.virtual_source_ranks(n, ranks, args.seed + index)
-            rank_nodes = core.rank_node_ids(ranks, gpn)
+        for ctx in contexts:
             base_acc[0] += float(np.mean(
-                rank_nodes[expert_ranks[native]] != rank_nodes[sources][:, None]
-            )) * n
-            base_acc[1] += n
+                ctx["rank_nodes"][ctx["expert_ranks"][ctx["native"]]]
+                != ctx["source_node"][:, None]
+            )) * ctx["n"]
+            base_acc[1] += ctx["n"]
         topk_inter = base_acc[0] / base_acc[1]
 
         for row in rows_out:

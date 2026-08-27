@@ -34,50 +34,64 @@ OVERHEAD_CSV = (
     / "pool_rule_overhead"
     / "pool_rule_overhead.csv"
 )
+POOL_RULES_CSV = (
+    REPO
+    / "experiments"
+    / "scalability_simulation"
+    / "results"
+    / "pool_rules"
+    / "pool_rules.csv"
+)
 
 # Inter-node fraction at 32 ranks / 8 nodes, from verify_pool_rules.py over
 # ALL MoE layers (deepseek 27, qwen 48). M=22 except the -m32 arms.
+# Router logits: the FULL HumanEval test split (164 problems, widest prefill
+# launch per layer = 16384 rows, subsampled to 1024). Recaptured 2026-08-19;
+# the previous basis was the first 32 problems, whose widest launch was only
+# 3574 rows. Every cut moved by <= 0.6pp, so no verdict here changed.
 # Keyed (model, arm dir suffix) -> (inter_node, cut_pct).
 SIM_CUT = {
-    ("deepseek", "control-tfix0p3"): (0.825, 5.8),
-    ("deepseek", "control-tfix0p3-m32"): (0.817, 6.7),
-    ("deepseek", "frz3-tfix0p05-strat"): (0.557, 36.5),
-    ("deepseek", "frz3-tfix0p1-strat"): (0.639, 27.1),
-    ("deepseek", "frz3-tfix0p15-strat"): (0.715, 18.3),
-    ("deepseek", "frz4-tfix0p02-strat"): (0.633, 27.7),
-    ("deepseek", "frz4-tfix0p05-strat"): (0.651, 25.7),
-    ("deepseek", "frz4-tfix0p1-strat"): (0.703, 19.7),
-    ("deepseek", "frz4-tfix0p05-m32"): (0.662, 24.4),
+    ("deepseek", "control-tfix0p3"): (0.820, 6.2),
+    ("deepseek", "control-tfix0p3-m32"): (0.812, 7.2),
+    ("deepseek", "frz3-tfix0p05-strat"): (0.557, 36.4),
+    ("deepseek", "frz3-tfix0p1-strat"): (0.636, 27.3),
+    ("deepseek", "frz3-tfix0p15-strat"): (0.709, 18.9),
+    ("deepseek", "frz4-tfix0p02-strat"): (0.632, 27.7),
+    ("deepseek", "frz4-tfix0p05-strat"): (0.650, 25.7),
+    ("deepseek", "frz4-tfix0p1-strat"): (0.701, 19.9),
+    ("deepseek", "frz4-tfix0p05-m32"): (0.661, 24.4),
     ("qwen", "control-tfix0p3"): (0.839, 4.1),
-    ("qwen", "control-tfix0p3-m32"): (0.829, 5.2),
-    ("qwen", "frz4-tfix0p05-strat"): (0.61, 30.3),
+    ("qwen", "control-tfix0p3-m32"): (0.831, 5.0),
+    ("qwen", "frz4-tfix0p05-strat"): (0.614, 29.8),
     ("qwen", "frz4-tfix0p15-strat"): (0.731, 16.5),
-    ("qwen", "frz5-tfix0p05-strat"): (0.664, 24.1),
-    ("qwen", "frz5-tfix0p1-strat"): (0.707, 19.1),
-    ("qwen", "frz6-tfix0p02-strat"): (0.714, 18.3),
-    ("qwen", "frz6-tfix0p05-strat"): (0.723, 17.4),
-    ("qwen", "frz6-tfix0p1-strat"): (0.752, 14.1),
-    ("qwen", "frz6-tfix0p05-m32"): (0.733, 16.2),
+    ("qwen", "frz5-tfix0p05-strat"): (0.666, 23.8),
+    ("qwen", "frz5-tfix0p1-strat"): (0.709, 19.0),
+    ("qwen", "frz6-tfix0p02-strat"): (0.716, 18.2),
+    ("qwen", "frz6-tfix0p05-strat"): (0.725, 17.2),
+    ("qwen", "frz6-tfix0p1-strat"): (0.753, 13.9),
+    ("qwen", "frz6-tfix0p05-m32"): (0.735, 16.0),
 }
 # Measured AFTER the warp-parallel C-to-M rewrite. 4096 tokens, CUDA events,
 # averaged over 8 real prefill launches (random gating misstates how many
 # experts clear t_fix, which decides the work, so it is not usable here).
 # Measured routing-op time at 4096 tokens (CUDA events, warp fast path)
-# relative to the SERVED default -- t_fix 0.3 at m_choices 22, i.e. 53.80us on
-# DeepSeek and 57.59us on Qwen. That is the "old algorithm" the cost has to
+# relative to the SERVED default -- t_fix 0.3 at m_choices 22, i.e. 59.6us on
+# DeepSeek and 55.6us on Qwen. That is the "old algorithm" the cost has to
 # match. M=32 arms skip the C-to-M subsample stage entirely
 # (use_all_candidates), which is where the wide-pool cost lived, so they come
 # in below the served baseline despite the wider pool.
-# Source: results/pool_rule_overhead/pool_rule_overhead_m{22,32}.csv
+# Re-measured 2026-08-19 on the full 164-problem HumanEval capture: the ratios
+# moved by <= 0.04x, since what they compare is two arms on the same logits.
+# Source: kernel_optimization/results/pool_rule_overhead/pool_rule_overhead.csv
 COST_RATIO = {
     ("deepseek", "control-tfix0p3"): 1.00,
-    ("deepseek", "frz4-tfix0p05-strat"): 1.26,
-    ("deepseek", "frz3-tfix0p05-strat"): 1.26,
-    ("deepseek", "frz4-tfix0p02-strat"): 1.26,
-    ("deepseek", "frz3-tfix0p1-strat"): 1.26,
-    ("deepseek", "frz4-tfix0p1-strat"): 1.26,
-    ("deepseek", "frz3-tfix0p15-strat"): 1.26,
-    ("deepseek", "frz4-tfix0p05-m32"): 0.82,
+    ("deepseek", "frz4-tfix0p05-strat"): 1.22,
+    ("deepseek", "frz3-tfix0p05-strat"): 1.22,
+    ("deepseek", "frz4-tfix0p02-strat"): 1.22,
+    ("deepseek", "frz3-tfix0p1-strat"): 1.22,
+    ("deepseek", "frz4-tfix0p1-strat"): 1.22,
+    ("deepseek", "frz3-tfix0p15-strat"): 1.22,
+    ("deepseek", "frz4-tfix0p05-m32"): 0.79,
     ("qwen", "control-tfix0p3"): 1.00,
     ("qwen", "frz4-tfix0p05-strat"): 1.08,
     ("qwen", "frz5-tfix0p05-strat"): 1.08,
@@ -86,8 +100,52 @@ COST_RATIO = {
     ("qwen", "frz6-tfix0p1-strat"): 1.08,
     ("qwen", "frz6-tfix0p02-strat"): 1.08,
     ("qwen", "frz4-tfix0p15-strat"): 1.08,
-    ("qwen", "frz6-tfix0p05-m32"): 0.7,
+    ("qwen", "frz6-tfix0p05-m32"): 0.69,
 }
+
+
+def load_sim_cut() -> dict[tuple[str, str], tuple[float, float]]:
+    """SIM_CUT, cross-checked against verify_pool_rules.py's own CSV.
+
+    The hardcoded table is a convenience copy; the CSV that
+    verify_pool_rules.py writes is the source. When the CSV exists, every arm
+    both tables know must agree to the table's rounding or this exits hard --
+    a silent divergence here is exactly how Table 5 and the replay drift
+    apart. Arms only in the CSV are adopted; arms only in the table are kept,
+    so a partial (single-model) regeneration still verifies what it can. With
+    no CSV present the hardcoded table stands alone, as before.
+    """
+    effective: dict[tuple[str, str], tuple[float, float]] = dict(SIM_CUT)
+    if not POOL_RULES_CSV.exists():
+        return effective
+    mismatches: list[str] = []
+    with POOL_RULES_CSV.open(encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            arm = row["arm"]
+            if arm == "topk":
+                continue
+            key = (row["model"], arm)
+            inter = float(row["inter_node"])
+            cut = float(row["cut_pct"])
+            if key in SIM_CUT:
+                table_inter, table_cut = SIM_CUT[key]
+                # SIM_CUT rounds inter to 3 decimals and cut to 1; anything
+                # past those half-ulps is a real disagreement.
+                if abs(inter - table_inter) > 0.0005 or abs(cut - table_cut) > 0.05:
+                    mismatches.append(
+                        f"  {key[0]}/{key[1]}: csv ({inter:.3f}, {cut:.1f}) "
+                        f"vs SIM_CUT ({table_inter:.3f}, {table_cut:.1f})"
+                    )
+            effective[key] = (inter, cut)
+    if mismatches:
+        raise SystemExit(
+            "pool_rules.csv disagrees with the hardcoded SIM_CUT table:\n"
+            + "\n".join(mismatches)
+            + "\nRegenerate it with verify_pool_rules.py (all layers, default "
+            "seed) and, if the kernel legitimately changed, update SIM_CUT "
+            f"to match.\ncsv: {POOL_RULES_CSV}"
+        )
+    return effective
 
 
 def parse_args() -> argparse.Namespace:
@@ -105,6 +163,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    sim_cut = load_sim_cut()
     labels = [label for _, label in HEADLINE.values()]
 
     header = (
@@ -136,7 +195,7 @@ def main() -> None:
             continue
         base = scores(base_dir / "results_all_tasks.json")
         arms = sorted(
-            {arm for (m, arm) in SIM_CUT if m == model},
+            {arm for (m, arm) in sim_cut if m == model},
             key=lambda a: (a != "control-tfix0p3", a),
         )
         for arm in arms:
@@ -153,7 +212,7 @@ def main() -> None:
                 delta = values[label] - base[label]
                 worst = min(worst, delta)
                 cells += f"{delta * 100:>+9.2f} "
-            cut = SIM_CUT[(model, arm)][1]
+            cut = sim_cut[(model, arm)][1]
             ratio = COST_RATIO.get((model, arm))
             ratio_cell = f"{ratio:>6.2f}x" if ratio else f"{'—':>7}"
 
@@ -165,7 +224,7 @@ def main() -> None:
                 verdict = f"REJECT (scores {-worst:.4f})"
             elif ratio and ratio > args.max_cost_ratio:
                 verdict = f"REJECT (cost {ratio:.2f}x)"
-            elif cut <= SIM_CUT[(model, "control-tfix0p3")][1]:
+            elif cut <= sim_cut[(model, "control-tfix0p3")][1]:
                 verdict = "REJECT (no comm gain)"
             else:
                 verdict = "ACCEPT"

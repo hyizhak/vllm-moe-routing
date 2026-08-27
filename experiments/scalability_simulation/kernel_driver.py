@@ -14,8 +14,49 @@ import torch
 
 from vllm import _custom_ops as ops
 
-# vllm.model_executor.layers.fused_moe.config.LASER_COMM_TIER_SEPARATION
-TIER_SEPARATION = 8.0
+# The tier-separation constant is the vllm source of truth; kernel_replay_core
+# keeps a numpy copy so it stays importable without a built vllm. This driver
+# always has vllm, so import the real value and fail loudly if either copy
+# ever drifts from it — a silent mismatch would desynchronize every simulated
+# routing decision from serving.
+from vllm.model_executor.layers.fused_moe.config import (  # noqa: E402
+    LASER_COMM_TIER_SEPARATION as TIER_SEPARATION,
+)
+
+import kernel_replay_core as _core_for_tier_check  # noqa: E402
+
+assert float(_core_for_tier_check.TIER_SEPARATION) == float(
+    TIER_SEPARATION
+), (
+    "kernel_replay_core.TIER_SEPARATION "
+    f"({float(_core_for_tier_check.TIER_SEPARATION)}) no longer matches "
+    f"vllm's LASER_COMM_TIER_SEPARATION ({float(TIER_SEPARATION)}); update "
+    "the numpy copy"
+)
+
+# The op's scoring_func encoding (csrc/moe/laser_routing_kernels.cu).
+SCORING_FUNCS = {"softmax": 0, "sigmoid": 1}
+
+
+def trace_scoring_func(record: dict) -> str:
+    """Scoring func of a captured launch, refusing shapes the op cannot mirror.
+
+    The op has no grouped-top-k support: its internal baseline (the t_fix
+    anchor and the freeze source) is a plain top-k over the raw logits, so a
+    genuinely grouped capture would silently compare against a different
+    baseline than serving routes with. Fail loudly instead.
+    """
+    groups = int(record.get("num_expert_group") or 1)
+    if record.get("use_grouped_topk") and groups > 1:
+        raise ValueError(
+            f"{record.get('layer_name', '?')}: num_expert_group={groups}; the "
+            "routing op has no grouped-top-k baseline, so this capture cannot "
+            "be replayed faithfully"
+        )
+    func = str(record.get("scoring_func", "softmax"))
+    if func not in SCORING_FUNCS:
+        raise ValueError(f"Unsupported scoring function {func!r} in trace")
+    return func
 
 
 def run_laser_routing(
@@ -42,13 +83,23 @@ def run_laser_routing(
     locality_stratified_pool: bool = False,
     use_token_locality: bool = True,
     locality_costs: torch.Tensor | None = None,
-) -> np.ndarray:
+    scoring_func: str = "softmax",
+    sync: bool = True,
+) -> np.ndarray | torch.Tensor:
     """``use_token_locality=False`` is the DeepEP-style static-cost path.
 
     There every token on a rank is owned by that rank, so the op reads this
     rank's view of each expert out of ``locality_costs`` (0 local / 1 intra /
     2 inter) instead of per-token owner ranks.
+
+    ``scoring_func`` must be the trace's own (see ``trace_scoring_func``);
+    routing a sigmoid capture through softmax silently changes the pool.
+    ``sync=False`` queues the op and returns the device int32 id tensor
+    without synchronizing, so a caller can batch many launches and pay one
+    sync; the default returns a NumPy array after a full synchronize.
     """
+    if scoring_func not in SCORING_FUNCS:
+        raise ValueError(f"Unsupported scoring function {scoring_func!r}")
     rows, experts = gating.shape
     device = gating.device
     topk_weights = torch.empty((rows, top_k), device=device, dtype=torch.float32)
@@ -80,7 +131,7 @@ def run_laser_routing(
         expert_locality_ranks=expert_ranks,
         token_owner_ranks=token_owner_ranks,
         use_token_locality=use_token_locality,
-        scoring_func=0,
+        scoring_func=SCORING_FUNCS[scoring_func],
         rank_node_ids=rank_nodes,
         token_tier_local=tiers[0],
         token_tier_intra=tiers[1],
@@ -98,5 +149,7 @@ def run_laser_routing(
         freeze_top_slots=freeze_top_slots,
         locality_stratified_pool=locality_stratified_pool,
     )
+    if not sync:
+        return topk_ids
     torch.cuda.synchronize()
     return topk_ids.cpu().numpy().astype(np.int32)

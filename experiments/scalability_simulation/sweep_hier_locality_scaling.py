@@ -32,7 +32,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO))
 
 import kernel_replay_core as core  # noqa: E402
-from kernel_driver import run_laser_routing  # noqa: E402
+from kernel_driver import run_laser_routing, trace_scoring_func  # noqa: E402
 from simulate_from_scores import MODEL_SPECS, ScoreTrace, native_topk_ids  # noqa: E402
 
 NODE_COUNTS = (2, 4, 8)
@@ -51,7 +51,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--models", nargs="+", default=["deepseek", "qwen"])
     parser.add_argument("--m-values", type=int, nargs="+", default=[16, 22])
-    parser.add_argument("--layers", type=int, default=8)
+    parser.add_argument(
+        "--layers",
+        type=int,
+        default=0,
+        help="MoE layers to average over (0 = every layer, the published "
+        "basis; the first-8 subset is biased by up to 2.4pp).",
+    )
     parser.add_argument("--max-rows", type=int, default=1024)
     parser.add_argument("--t-fix", type=float, default=0.3)
     parser.add_argument("--seed", type=int, default=20260710)
@@ -65,12 +71,15 @@ def parse_args() -> argparse.Namespace:
 
 
 def prefill_launches(trace: ScoreTrace, layers: int) -> list[int]:
-    """The widest launch of each of the first `layers` MoE layers."""
+    """The widest launch of each MoE layer (the first `layers` when > 0)."""
     by_layer: dict[str, list[int]] = defaultdict(list)
     for index, record in enumerate(trace.records):
         by_layer[str(record["layer_name"])].append(index)
+    names = list(by_layer)
+    if layers:
+        names = names[:layers]
     chosen = []
-    for name in list(by_layer)[:layers]:
+    for name in names:
         indices = by_layer[name]
         rows = [int(trace.records[i]["rows"]) for i in indices]
         chosen.append(indices[int(np.argmax(rows))])
@@ -112,17 +121,20 @@ def main() -> None:
                 continue
             top_k = int(record["top_k"])
             experts = int(record["experts"])
+            scoring = trace_scoring_func(record)
             values = np.ascontiguousarray(logits, dtype=np.float32)
             if values.shape[0] > args.max_rows:
                 pick = np.linspace(0, values.shape[0] - 1, args.max_rows).astype(int)
                 values = np.ascontiguousarray(values[pick])
             rows = values.shape[0]
-            probs = core.probabilities(values, str(record["scoring_func"]))
+            probs = core.probabilities(values, scoring)
             native = native_topk_ids(probs, record, top_k).astype(np.int32)
+            native_mass = np.take_along_axis(probs, native, axis=1).sum(axis=1)
             rng = np.random.default_rng(args.seed + index)
             noise = rng.random((rows, experts), dtype=np.float32)
             gating_t = torch.from_numpy(values).to(device)
             noise_t = torch.from_numpy(noise).to(device)
+            c_param = max(top_k, min(base.max_candidates, experts))
 
             grid = [
                 (m, n, g)
@@ -137,18 +149,56 @@ def main() -> None:
                 if m not in args.m_values
                 and 8 * args.pool_sweep_gpus_per_node <= min(MAX_RANKS, experts)
             ]
+            # Two requested m values that clamp to the same m_param would run
+            # the identical kernel config twice and double-count its tokens.
+            seen_cells: set[tuple[int, int, int]] = set()
+            deduped = []
+            for m_choices, nodes, gpus_per_node in grid:
+                cell = (
+                    max(top_k, min(m_choices, c_param)), nodes, gpus_per_node
+                )
+                if cell in seen_cells:
+                    continue
+                seen_cells.add(cell)
+                deduped.append((m_choices, nodes, gpus_per_node))
+            grid = deduped
+
+            # Topology tensors depend only on (ranks, gpus_per_node) and the
+            # top-k arm's stats only on those too, so cache both across the
+            # grid instead of rebuilding and re-scoring them per cell.
+            rank_cache: dict[int, tuple] = {}
+            node_cache: dict[tuple[int, int], tuple] = {}
             for m_choices, nodes, gpus_per_node in grid:
                 ranks = nodes * gpus_per_node
-                c_param = max(top_k, min(base.max_candidates, experts))
                 m_param = max(top_k, min(m_choices, c_param))
-                expert_ranks = core.linear_expert_ranks(experts, ranks)
-                sources = core.virtual_source_ranks(rows, ranks, args.seed + index)
-                rank_nodes = core.rank_node_ids(ranks, gpus_per_node)
-                expert_ranks_t = torch.from_numpy(expert_ranks).to(device)
-                sources_t = torch.from_numpy(sources).to(device)
-                rank_nodes_t = torch.from_numpy(rank_nodes).to(device)
+                if ranks not in rank_cache:
+                    expert_ranks = core.linear_expert_ranks(experts, ranks)
+                    sources = core.virtual_source_ranks(
+                        rows, ranks, args.seed + index
+                    )
+                    rank_cache[ranks] = (
+                        expert_ranks,
+                        sources,
+                        torch.from_numpy(expert_ranks).to(device),
+                        torch.from_numpy(sources).to(device),
+                    )
+                expert_ranks, sources, expert_ranks_t, sources_t = rank_cache[
+                    ranks
+                ]
+                if (ranks, gpus_per_node) not in node_cache:
+                    rank_nodes = core.rank_node_ids(ranks, gpus_per_node)
+                    node_cache[(ranks, gpus_per_node)] = (
+                        rank_nodes,
+                        torch.from_numpy(rank_nodes).to(device),
+                        inter_node_fraction(
+                            native, sources, expert_ranks, rank_nodes
+                        ),
+                    )
+                rank_nodes, rank_nodes_t, topk_stats = node_cache[
+                    (ranks, gpus_per_node)
+                ]
 
-                arms = {"topk": native}
+                arms = {}
                 for arm, tiers, node_arg in (
                     ("comm-flat", core.FLAT_TIERS, None),
                     ("comm-hier", core.HIER_TIERS, rank_nodes_t),
@@ -166,9 +216,14 @@ def main() -> None:
                         rank_nodes=node_arg,
                         tiers=tiers,
                         minimize_fanout=True,
+                        scoring_func=scoring,
                     )
                 bucket = totals[(m_param, nodes, gpus_per_node)]
                 bucket["tokens"] += rows
+                bucket["topk_inter"] += topk_stats[0] * rows
+                bucket["topk_nodefanout"] += topk_stats[1] * rows
+                # topk mass is mean(native_mass / native_mass) == 1 exactly.
+                bucket["topk_mass"] += 1.0 * rows
                 for arm, ids in arms.items():
                     crossing, node_fanout = inter_node_fraction(
                         ids, sources, expert_ranks, rank_nodes
@@ -176,7 +231,6 @@ def main() -> None:
                     bucket[f"{arm}_inter"] += crossing * rows
                     bucket[f"{arm}_nodefanout"] += node_fanout * rows
                     mass = np.take_along_axis(probs, ids, axis=1).sum(axis=1)
-                    native_mass = np.take_along_axis(probs, native, axis=1).sum(axis=1)
                     bucket[f"{arm}_mass"] += float(np.mean(mass / native_mass)) * rows
             print(f"  {model} launch {index} ({rows} rows)", flush=True)
 

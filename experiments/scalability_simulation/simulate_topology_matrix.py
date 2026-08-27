@@ -42,7 +42,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO))
 
 import kernel_replay_core as core  # noqa: E402
-from kernel_driver import run_laser_routing  # noqa: E402
+from kernel_driver import run_laser_routing, trace_scoring_func  # noqa: E402
 from simulate_from_scores import (  # noqa: E402
     MODEL_M_VALUES,
     MODEL_SPECS,
@@ -94,14 +94,45 @@ def parse_args() -> argparse.Namespace:
         default=2,
         help="Decode launches sampled per layer alongside each prefill launch.",
     )
+    parser.add_argument(
+        "--max-rows",
+        type=int,
+        default=0,
+        help="Subsample launches wider than this to it, like the sibling "
+        "scripts (0 = off, replay every captured row).",
+    )
+    parser.add_argument(
+        "--sources",
+        choices=("roundrobin", "contiguous"),
+        default="roundrobin",
+        help="Token->owner-rank assignment. roundrobin is what every "
+        "published number assumes; contiguous hands each rank a block of "
+        "consecutive tokens, keeping the within-rank correlation rank-local "
+        "post-balancing feeds on.",
+    )
     return parser.parse_args()
 
 
-def unique_per_row(values: np.ndarray) -> np.ndarray:
-    """Distinct-value count per row, without a Python loop."""
-    ordered = np.sort(values, axis=1)
-    changes = ordered[:, 1:] != ordered[:, :-1]
-    return 1 + changes.sum(axis=1)
+def classify_phases(trace: ScoreTrace) -> dict[int, str]:
+    """Launch index -> phase, from the trace's own structure.
+
+    A fixed row threshold misclassifies the current 164-problem captures,
+    whose decode steps run 133-164 rows. Instead a launch is prefill iff its
+    width exceeds 8x the median width of its own layer's launches -- prefill
+    chunks are orders of magnitude wider than the decode steps around them.
+    """
+    by_layer: dict[str, list[int]] = defaultdict(list)
+    for index, record in enumerate(trace.records):
+        by_layer[str(record["layer_name"])].append(index)
+    phases: dict[int, str] = {}
+    for indices in by_layer.values():
+        widths = np.asarray(
+            [int(trace.records[i]["rows"]) for i in indices], dtype=np.float64
+        )
+        cutoff = 8.0 * float(np.median(widths))
+        for launch, width in zip(indices, widths):
+            phases[launch] = "prefill" if width > cutoff else "decode"
+    return phases
 
 
 def metrics_for(
@@ -125,7 +156,7 @@ def metrics_for(
         "rank_imbalance": float(load.max() / mean),
         "max_violation": float((load.max() - mean) / mean),
         "remote_fraction": float(np.mean(dest != sources[:, None])),
-        "rank_fanout": float(np.mean(unique_per_row(dest))),
+        "rank_fanout": float(np.mean(core.unique_per_row(dest))),
         "score_mass_ratio": float(np.mean(selected_mass / native_mass)),
         "topk_retention": float(np.mean(retained / ids.shape[1])),
     }
@@ -133,15 +164,22 @@ def metrics_for(
         dest_node = rank_nodes[dest]
         source_node = rank_nodes[sources][:, None]
         result["inter_node_fraction"] = float(np.mean(dest_node != source_node))
-        result["node_fanout"] = float(np.mean(unique_per_row(dest_node)))
+        result["node_fanout"] = float(np.mean(core.unique_per_row(dest_node)))
     else:
         result["inter_node_fraction"] = 0.0
         result["node_fanout"] = 1.0
     return result
 
 
-def select_launches(trace: ScoreTrace, decode_per_layer: int) -> list[int]:
-    """Every prefill launch, plus a bounded decode sample from each layer."""
+def select_launches(
+    trace: ScoreTrace, decode_per_layer: int, phases: dict[int, str]
+) -> list[int]:
+    """Each layer's widest launch, plus a bounded decode sample from it.
+
+    Decode samples come only from decode-classified launches: the old
+    "anything but the widest" rule let a layer's second prefill chunk stand
+    in for decode.
+    """
     by_layer: dict[str, list[int]] = defaultdict(list)
     for index, record in enumerate(trace.records):
         by_layer[str(record["layer_name"])].append(index)
@@ -150,7 +188,9 @@ def select_launches(trace: ScoreTrace, decode_per_layer: int) -> list[int]:
         rows = [int(trace.records[i]["rows"]) for i in indices]
         widest = indices[int(np.argmax(rows))]
         chosen.append(widest)
-        decode = [i for i in indices if i != widest]
+        decode = [
+            i for i in indices if i != widest and phases[i] == "decode"
+        ]
         if decode and decode_per_layer > 0:
             step = max(len(decode) // decode_per_layer, 1)
             chosen.extend(decode[::step][:decode_per_layer])
@@ -187,36 +227,66 @@ def main() -> None:
         base = MODEL_SPECS[model]
         m_values = args.m_values or list(MODEL_M_VALUES[model])
         trace = ScoreTrace(args.trace_dir / model)
-        wanted = set(select_launches(trace, args.decode_launches_per_layer))
+        phases = classify_phases(trace)
+        wanted = set(
+            select_launches(trace, args.decode_launches_per_layer, phases)
+        )
         for index, (record, logits) in enumerate(trace.launches()):
             if index not in wanted:
                 continue
             top_k = int(record["top_k"])
             experts = int(record["experts"])
+            scoring = trace_scoring_func(record)
             values = np.ascontiguousarray(logits, dtype=np.float32)
+            if args.max_rows and values.shape[0] > args.max_rows:
+                pick = np.linspace(
+                    0, values.shape[0] - 1, args.max_rows
+                ).astype(int)
+                values = np.ascontiguousarray(values[pick])
             rows = values.shape[0]
-            probs = core.probabilities(values, str(record["scoring_func"]))
+            probs = core.probabilities(values, scoring)
             native = native_topk_ids(probs, record, top_k).astype(np.int32)
-            phase = "prefill" if rows > 128 else "decode"
+            phase = phases[index]
 
             rng = np.random.default_rng(args.seed + index)
             noise = rng.random((rows, experts), dtype=np.float32)
             gating_t = torch.from_numpy(values).to(device)
             noise_t = torch.from_numpy(noise).to(device)
 
-            for m_choices in m_values:
-                c_param = max(top_k, min(base.max_candidates, experts))
-                m_param = max(top_k, min(m_choices, c_param))
-                for label, num_ranks, gpus_per_node in TOPOLOGIES:
-                    expert_ranks = core.linear_expert_ranks(experts, num_ranks)
-                    sources = core.virtual_source_ranks(
-                        rows, num_ranks, args.seed + index
-                    )
-                    nodes = core.rank_node_ids(num_ranks, gpus_per_node)
-                    multi_node = int(nodes.max()) > 0
-                    expert_ranks_t = torch.from_numpy(expert_ranks).to(device)
-                    sources_t = torch.from_numpy(sources).to(device)
-                    nodes_t = torch.from_numpy(nodes).to(device)
+            c_param = max(top_k, min(base.max_candidates, experts))
+            for label, num_ranks, gpus_per_node in TOPOLOGIES:
+                # Topology data and the top-k arm's metrics depend only on
+                # the topology, so build and score them once, not once per M.
+                expert_ranks = core.linear_expert_ranks(experts, num_ranks)
+                sources = core.virtual_source_ranks(
+                    rows, num_ranks, args.seed + index, args.sources
+                )
+                nodes = core.rank_node_ids(num_ranks, gpus_per_node)
+                multi_node = int(nodes.max()) > 0
+                expert_ranks_t = torch.from_numpy(expert_ranks).to(device)
+                sources_t = torch.from_numpy(sources).to(device)
+                nodes_t = torch.from_numpy(nodes).to(device)
+                rank_token_index = [
+                    np.flatnonzero(sources == source)
+                    for source in range(num_ranks)
+                ]
+                rank_index_t = [
+                    torch.from_numpy(idx).to(device) if idx.size else None
+                    for idx in rank_token_index
+                ]
+                topk_metrics = metrics_for(
+                    native,
+                    probs,
+                    native,
+                    sources,
+                    expert_ranks,
+                    num_ranks,
+                    nodes,
+                    multi_node,
+                )
+
+                for m_choices in m_values:
+                    m_param = max(top_k, min(m_choices, c_param))
 
                     assignments = {"topk": native}
                     for arm, tiers, node_arg in (
@@ -238,39 +308,64 @@ def main() -> None:
                             rank_nodes=node_arg,
                             tiers=tiers,
                             minimize_fanout=True,
+                            scoring_func=scoring,
                         )
 
-                    # pb-only: one op call per EP rank over its own tokens.
+                    # pb-only: one op call per EP rank over its own tokens,
+                    # sliced on-device from the single upload; every rank's
+                    # call is queued and one synchronize covers them all.
                     pb_ids = np.empty_like(native)
+                    pending: list[tuple[np.ndarray, torch.Tensor]] = []
                     for source in range(num_ranks):
-                        mask = sources == source
-                        if not mask.any():
+                        idx = rank_token_index[source]
+                        if idx.size == 0:
                             continue
-                        pb_ids[mask] = run_laser_routing(
-                            torch.from_numpy(
-                                np.ascontiguousarray(values[mask])
-                            ).to(device),
-                            torch.from_numpy(
-                                np.ascontiguousarray(noise[mask])
-                            ).to(device),
-                            top_k=top_k,
-                            max_candidates=top_k,
-                            m_choices=top_k,
-                            t_fix=args.t_fix,
-                            expert_ranks=expert_ranks_t,
-                            token_owner_ranks=torch.from_numpy(
-                                np.ascontiguousarray(sources[mask])
-                            ).to(device),
-                            num_ranks=num_ranks,
-                            minimize_fanout=False,
-                            post_balance=True,
-                            pb_max_candidates=c_param,
-                            pb_m_choices=m_param,
-                            capacity_factor=args.capacity_factor,
+                        idx_t = rank_index_t[source]
+                        pending.append(
+                            (
+                                idx,
+                                run_laser_routing(
+                                    gating_t.index_select(0, idx_t),
+                                    noise_t.index_select(0, idx_t),
+                                    top_k=top_k,
+                                    max_candidates=top_k,
+                                    m_choices=top_k,
+                                    t_fix=args.t_fix,
+                                    expert_ranks=expert_ranks_t,
+                                    token_owner_ranks=sources_t.index_select(
+                                        0, idx_t
+                                    ),
+                                    num_ranks=num_ranks,
+                                    minimize_fanout=False,
+                                    post_balance=True,
+                                    pb_max_candidates=c_param,
+                                    pb_m_choices=m_param,
+                                    capacity_factor=args.capacity_factor,
+                                    scoring_func=scoring,
+                                    sync=False,
+                                ),
+                            )
                         )
+                    torch.cuda.synchronize()
+                    for idx, ids_dev in pending:
+                        pb_ids[idx] = ids_dev.cpu().numpy().astype(np.int32)
                     assignments["pb-only"] = pb_ids
 
                     for arm, ids in assignments.items():
+                        metrics = (
+                            topk_metrics
+                            if arm == "topk"
+                            else metrics_for(
+                                ids,
+                                probs,
+                                native,
+                                sources,
+                                expert_ranks,
+                                num_ranks,
+                                nodes,
+                                multi_node,
+                            )
+                        )
                         samples.append(
                             {
                                 "model": model,
@@ -284,16 +379,7 @@ def main() -> None:
                                 "launch": index,
                                 "layer": record["layer_name"],
                                 "tokens": rows,
-                                **metrics_for(
-                                    ids,
-                                    probs,
-                                    native,
-                                    sources,
-                                    expert_ranks,
-                                    num_ranks,
-                                    nodes,
-                                    multi_node,
-                                ),
+                                **metrics,
                             }
                         )
             print(f"  {model} launch {index:>5} ({phase}, {rows} rows)", flush=True)
@@ -312,7 +398,8 @@ def main() -> None:
                 "epsilon_high": 1.0,
                 "capacity_factor": args.capacity_factor,
                 "expert_placement": "single linear owner per expert",
-                "token_owner_assignment": "round robin over EP ranks",
+                "token_owner_assignment": f"{args.sources} over EP ranks",
+                "max_rows_per_launch": args.max_rows,
                 "assignment_source": "torch.ops._moe_C.laser_routing",
                 "models": args.models,
             },
