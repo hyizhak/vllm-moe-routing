@@ -24,10 +24,18 @@ import torch
 
 _LOCK = threading.Lock()
 _STATE: dict[str, Any] = {}
+_UNSET = object()
 
 
 def _capture_enabled() -> tuple[Path, str] | None:
-    raw_dir = os.environ.get("VLLM_ROUTER_SCORE_CAPTURE_DIR")
+    # The capture dir is fixed for the process lifetime, so resolve the env
+    # var once and memoize inside _STATE (tests reset by clearing _STATE).
+    # This keeps the disabled path — every MoE layer of every step calls this
+    # — to one dict lookup instead of two environment reads.
+    raw_dir = _STATE.get("dir_memo", _UNSET)
+    if raw_dir is _UNSET:
+        raw_dir = os.environ.get("VLLM_ROUTER_SCORE_CAPTURE_DIR") or None
+        _STATE["dir_memo"] = raw_dir
     if not raw_dir:
         return None
     trigger = os.environ.get("VLLM_ROUTER_SCORE_CAPTURE_TRIGGER")

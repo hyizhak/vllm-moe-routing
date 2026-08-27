@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import time
 import weakref
 from dataclasses import dataclass
@@ -136,6 +137,12 @@ class LaserStatsLogger:
         self._prev_time: float | None = None
         self._log_path: str | None = None
         self._log_file = None
+        # Async D2H staging (CUDA counters only): the snapshot copies into a
+        # pinned buffer without blocking, and is emitted one interval later
+        # once its event has long completed — the blocking unpinned copy used
+        # to stall the CPU run-ahead between engine steps.
+        self._pinned: torch.Tensor | None = None
+        self._pending: tuple | None = None
 
     @property
     def is_active(self) -> bool:
@@ -210,15 +217,66 @@ class LaserStatsLogger:
             pieces.append(layer.laser_stats_fanout_sum.reshape(1))
             pieces.append(layer.laser_stats_token_count.reshape(1))
             pieces.append(layer.laser_stats_call_count.reshape(1))
-        # One flat device tensor -> one D2H copy for the whole snapshot.
-        flat = torch.cat(pieces).to(device="cpu", dtype=torch.float64)
+        # One flat device tensor for the whole snapshot.
+        flat_dev = torch.cat(pieces)
+        if flat_dev.dtype != torch.float64:
+            flat_dev = flat_dev.to(dtype=torch.float64)
+        tokens = self._tokens_since
+        self._tokens_since = 0
+        if not flat_dev.is_cuda:
+            # CPU counters (tests): keep the synchronous, lag-free path.
+            self._ingest_snapshot(
+                flat_dev, now, tokens, eligible, self._step, self._last_reqs
+            )
+            return
+        # Emit the previous interval's snapshot (its copy finished intervals
+        # ago), then stage this one with a non-blocking pinned copy. The
+        # one-interval emission lag is harmless for a time-series log and
+        # removes the full-stream host sync from between engine steps.
+        self._drain_pending()
+        if self._pinned is None or self._pinned.numel() != flat_dev.numel():
+            self._pinned = torch.empty(
+                flat_dev.numel(), dtype=torch.float64, pin_memory=True
+            )
+        self._pinned.copy_(flat_dev, non_blocking=True)
+        event = torch.cuda.Event()
+        event.record()
+        self._pending = (
+            event,
+            now,
+            tokens,
+            eligible,
+            self._step,
+            self._last_reqs,
+        )
 
+    def _drain_pending(self) -> None:
+        pending = self._pending
+        if pending is None:
+            return
+        self._pending = None
+        event, now, tokens, eligible, step, last_reqs = pending
+        event.synchronize()
+        self._ingest_snapshot(
+            self._pinned, now, tokens, eligible, step, last_reqs
+        )
+
+    def _ingest_snapshot(
+        self,
+        flat: torch.Tensor,
+        now: float,
+        tokens: int,
+        eligible: list,
+        step: int,
+        last_reqs: int,
+    ) -> None:
+        # The pinned staging buffer is reused by the next sample; keep a
+        # stable copy (a few KB of host memcpy).
+        flat = flat.clone()
         prev = self._prev_flat
         self._prev_flat = flat
         prev_time = self._prev_time
         self._prev_time = now
-        tokens = self._tokens_since
-        self._tokens_since = 0
         if (
             prev is None
             or prev.numel() != flat.numel()
@@ -230,7 +288,10 @@ class LaserStatsLogger:
             return
 
         delta = flat - prev
-        record = self._build_record(now, prev_time, tokens, eligible, delta)
+        record = self._build_record(
+            now, prev_time, tokens, eligible, delta, step=step,
+            last_reqs=last_reqs,
+        )
         self._write(record)
 
     def _build_record(
@@ -240,6 +301,8 @@ class LaserStatsLogger:
         tokens: int,
         eligible: list[tuple[_LayerSlot, object]],
         delta: torch.Tensor,
+        step: int | None = None,
+        last_reqs: int | None = None,
     ) -> dict:
         first_slot = eligible[0][0]
         num_experts = first_slot.num_experts or 0
@@ -299,10 +362,12 @@ class LaserStatsLogger:
             # seconds included directly.
             "t": now,
             "interval_s": (now - prev_time) if prev_time is not None else None,
-            "step": self._step,
+            "step": step if step is not None else self._step,
             "steps": self.config.interval_steps,
             "sched_tokens": tokens,
-            "last_reqs": self._last_reqs,
+            "last_reqs": (
+                last_reqs if last_reqs is not None else self._last_reqs
+            ),
             "arm": arm,
             "arm_label": arm_label,
             "ep_size": ep_size,
@@ -351,13 +416,22 @@ class LaserStatsLogger:
 
     def _write(self, record: dict) -> None:
         if self._log_file is None:
-            self._log_file = open(
-                self._resolve_path(), "a", encoding="utf-8"
-            )
+            path = self._resolve_path()
+            # A missing parent directory would raise here, and the caller
+            # deactivates the logger for the rest of the run on any sampling
+            # failure -- a whole verification run lost to a mkdir.
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            self._log_file = open(path, "a", encoding="utf-8")
         self._log_file.write(json.dumps(record) + "\n")
         self._log_file.flush()
 
     def close(self) -> None:
+        try:
+            self._drain_pending()
+        except Exception:
+            pass
         if self._log_file is not None:
             try:
                 self._log_file.close()

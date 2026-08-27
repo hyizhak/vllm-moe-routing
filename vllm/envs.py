@@ -1484,6 +1484,46 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DEEPEP_LOW_LATENCY_FORCE_FP8_DISPATCH": lambda: bool(
         int(os.getenv("VLLM_DEEPEP_LOW_LATENCY_FORCE_FP8_DISPATCH", "0"))
     ),
+    # --- LASER routing knobs (see fused_moe/config.py:LaserConfig) ---
+    # Make any LASER CUDA fast-path failure fatal instead of falling back to
+    # the generic torch route. Pool-rule configs (freeze_top_slots /
+    # locality_stratified_pool) are fatal on fallback regardless of this.
+    "VLLM_LASER_DISABLE_FALLBACK": lambda: os.getenv(
+        "VLLM_LASER_DISABLE_FALLBACK", "0"
+    )
+    == "1",
+    # Pretend the EP group has this many ranks for post-balance capacity math
+    # (0 = off); reproduces a larger deployment's load skew on a small box.
+    "VLLM_LASER_PB_VIRTUAL_RANKS": lambda: int(
+        os.getenv("VLLM_LASER_PB_VIRTUAL_RANKS", "0")
+    ),
+    # Debug/diagnostic toggles: one-time locality-state dump, per-chunk device
+    # sync, and finalized-id validation. All add hot-path cost when set.
+    "VLLM_LASER_DEBUG_LOCALITY": lambda: os.getenv(
+        "VLLM_LASER_DEBUG_LOCALITY", "0"
+    )
+    == "1",
+    "VLLM_LASER_DEBUG_SYNC": lambda: os.getenv("VLLM_LASER_DEBUG_SYNC", "0")
+    == "1",
+    "VLLM_LASER_VALIDATE_IDS": lambda: os.getenv(
+        "VLLM_LASER_VALIDATE_IDS", "0"
+    )
+    == "1",
+    # Force dense torch-side noise tensors instead of in-kernel generation
+    # (keeps random mode off the single-launch fast path).
+    "VLLM_LASER_USE_TORCH_SUBSAMPLE_NOISE": lambda: os.getenv(
+        "VLLM_LASER_USE_TORCH_SUBSAMPLE_NOISE", "0"
+    )
+    == "1",
+    "VLLM_LASER_USE_TORCH_SELECT_NOISE": lambda: os.getenv(
+        "VLLM_LASER_USE_TORCH_SELECT_NOISE", "0"
+    )
+    == "1",
+    # Legacy padded-row accounting in the LASER logging path.
+    "VLLM_LASER_LEGACY_PADDED_LOGGING": lambda: os.getenv(
+        "VLLM_LASER_LEGACY_PADDED_LOGGING", "0"
+    )
+    == "1",
     # Allow DeepEP to use MNNVL (multi-node nvlink) for internode_ll kernel,
     # turn this for better latency on GB200 like system
     "VLLM_DEEPEP_LOW_LATENCY_USE_MNNVL": lambda: bool(

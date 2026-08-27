@@ -138,7 +138,7 @@ def _laser_pb_virtual_ranks() -> int:
     load skew of a larger deployment on a 2-GPU box.
     """
     try:
-        return int(os.environ.get("VLLM_LASER_PB_VIRTUAL_RANKS", "0"))
+        return int(envs.VLLM_LASER_PB_VIRTUAL_RANKS)
     except ValueError:
         return 0
 
@@ -411,16 +411,53 @@ class FusedMoE(CustomOp):
     ):
         super().__init__()
 
-        # LASER routing updates graph-captured routing state. Keep shared
-        # experts on the main stream so graph replay preserves ordering.
+        # LASER routing can update graph-captured routing state (working
+        # loads, load EMA), and graph replay must preserve ordering against
+        # the aux stream — that is why LASER historically disabled the
+        # shared-experts stream outright. A pure comm-only arm mutates no
+        # cross-step routing state, so when CUDA graphs are also explicitly
+        # off (DeepEP HT + DP>1 forces mode NONE) the disable only costs
+        # shared/routed overlap; keep it only where the original race can
+        # exist. Any doubt (unknown mode, load/EMA arms) keeps the disable.
         disable_shared_experts_stream_for_layer = getattr(
             self, "disable_shared_experts_stream", False
         )
         uses_laser_routing = getattr(self, "uses_laser_routing", False)
+        laser_needs_main_stream = uses_laser_routing
+        laser_cfg = getattr(self, "laser_config", None)
+        if uses_laser_routing and laser_cfg is not None:
+            try:
+                cudagraph_mode = getattr(
+                    get_current_vllm_config().compilation_config,
+                    "cudagraph_mode",
+                    None,
+                )
+                graphs_off = (
+                    cudagraph_mode is not None
+                    and getattr(
+                        cudagraph_mode, "name", str(cudagraph_mode)
+                    ) == "NONE"
+                )
+            except Exception:
+                graphs_off = False
+            comm_only_static = bool(
+                getattr(laser_cfg, "comm_cost_only", False)
+                or getattr(laser_cfg, "comm_tail_only", False)
+                or getattr(laser_cfg, "post_balance_only", False)
+            )
+            mutates_cross_step_state = (
+                not comm_only_static
+                or float(getattr(laser_cfg, "load_ema_weight", 0.0) or 0.0)
+                > 0.0
+                or bool(getattr(laser_cfg, "load_ema_only", False))
+            )
+            laser_needs_main_stream = (
+                mutates_cross_step_state or not graphs_off
+            )
         disable_shared_experts_stream = (
             envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM
             or disable_shared_experts_stream_for_layer
-            or uses_laser_routing
+            or laser_needs_main_stream
         )
         if disable_shared_experts_stream:
             if uses_laser_routing:
@@ -2233,6 +2270,8 @@ class LaserRoutingMixin:
     _laser_freeze_top_slots = 0
     _laser_freeze_auto = False
     _laser_stratified_pool = False
+    _laser_deterministic_pool_cut = False
+    _laser_pb_accuracy_first = False
     _laser_post_balance_max_candidates = 0
     _laser_post_balance_m_choices = 0
     _laser_post_balance_capable = False
@@ -2272,9 +2311,21 @@ class LaserRoutingMixin:
     _laser_seed_counter_ref = None
     _laser_working_loads_ref = None
     _laser_renorm_sums_cache = None
-    # (M, topk, device) -> (topk_weights, topk_ids) exact-scratch pair.
+    # (M, topk, device) -> (topk_weights, topk_ids) scratch-view pair.
     _laser_out_pair_sig = None
     _laser_out_pair = None
+    # Layer-static per-call routing parameters, memoized on (topk, E); the
+    # routing-plan rebuild invalidates the key.
+    _laser_call_plan_key = None
+    _laser_call_plan = None
+    # (scratch_rows, pb_m_param, device) -> post-balance workspace triple.
+    _laser_pb_ws_sig = None
+    _laser_pb_ws = None
+    # CUDA graphs capture raw tensor addresses; that is the only reason
+    # superseded scratch buffers are retained. False (set from the
+    # compilation config) skips retention, which otherwise leaks a tensor on
+    # every batch-shape change when graphs are off (DeepEP HT + DP>1).
+    _laser_graphs_possible = True
     # False only while working_loads is known to be all zeros.
     _laser_working_loads_dirty = True
     _laser_post_balance_rank_load_cache = None
@@ -2282,6 +2333,22 @@ class LaserRoutingMixin:
     _laser_post_balance_pool_prob_cache = None
     _laser_stats_fanout_cache = None
     _laser_stats_ones_cache = None
+    # Class-shared token owner-rank buffer (AGRS per-token locality): all
+    # layers of a step share the same DP chunk sizes, so one buffer + one
+    # fill serves every layer. Retention mirrors the scratch getters.
+    _laser_token_owner_ranks_buf = None
+    _laser_token_owner_ranks_signature = None
+    _laser_retained_owner_ranks_bufs = []
+    _laser_stats_ids64_cache = None
+    _laser_stats_owner_cache = None
+    # (data_ptr, numel) of the last fully-filled ones scratch, per cache.
+    _laser_stats_ones_filled = (0, 0)
+    _laser_ema_ones_filled = (0, 0)
+    # Physical expert -> EP-rank lookup table for the stats fanout.
+    _laser_stats_owner_table = None
+    # Per-step (attn_metadata, num_rows) -> active rows, shared by every
+    # layer: the metadata walk is identical across layers within a step.
+    _laser_active_rows_memo = (None, -1, -1)
     # Hierarchical comm-cost state; None means binary local/remote costs.
     _laser_comm_tiers = None
     _laser_rank_node_ids_cache = None
@@ -2313,12 +2380,10 @@ class LaserRoutingMixin:
 
         if kwargs.get("use_grouped_topk", False):
             logger.info_once(f"[{self.__class__.__name__}] Overriding use_grouped_topk=False to enable LASER.")
-            pass
         kwargs["use_grouped_topk"] = False
 
         if kwargs.get("e_score_correction_bias") is not None:
             logger.info_once(f"[{self.__class__.__name__}] Removing e_score_correction_bias to enable LASER.")
-            pass
         kwargs["e_score_correction_bias"] = None
 
         # Keep parent FusedMoE construction valid after disabling grouped top-k.
@@ -2491,16 +2556,11 @@ class LaserRoutingMixin:
         self._laser_rank_loads_cache: torch.Tensor | None = None
         self._laser_topk_weights_cache: torch.Tensor | None = None
         self._laser_topk_ids_cache: torch.Tensor | None = None
-        self._laser_token_owner_ranks_cache: torch.Tensor | None = None
         self._laser_post_balance_rank_load_cache: torch.Tensor | None = None
         self._laser_post_balance_pool_ids_cache: torch.Tensor | None = None
         self._laser_post_balance_pool_prob_cache: torch.Tensor | None = None
-        self._laser_token_owner_ranks_signature: tuple[
-            int,
-            torch.device,
-            list[int],
-            torch.Tensor,
-        ] | None = None
+        # Token owner-rank buffer + signature are class-shared (all layers
+        # see the same DP chunk sizes per step); see the class attributes.
         self._laser_renorm_sums_cache: torch.Tensor | None = None
         self._laser_topk_ids_dtype_cache = self._laser_topk_ids_dtype()
         self._laser_retained_scratch_caches: list[torch.Tensor] = []
@@ -2668,6 +2728,103 @@ class LaserRoutingMixin:
         if not self._laser_freeze_auto:
             return min(self._laser_freeze_top_slots, max(top_k - 1, 0))
         return min(max(int(round(0.75 * top_k)), 1), max(top_k - 1, 0))
+
+    def _laser_refresh_call_plan(self, topk: int, num_experts: int) -> None:
+        """Memoize the layer-static per-call routing parameters.
+
+        Everything here depends only on (topk, num_experts), the config, and
+        the expert map — all fixed between routing-plan rebuilds — yet used to
+        be re-derived by every routing call of every layer, which runs eagerly
+        per step under DeepEP HT. The one M-dependent quantity (the legacy
+        dynamic-load penalty scale) stays in the caller; the None sentinel in
+        the penalty slot selects it. _laser_rebuild_routing_plan clears the
+        key, so expert-map and config changes re-derive the plan.
+
+        Penalty-scale rationale (kept from the inline derivation): with
+        continuous integrated cost the per-expert values are quantized
+        buckets, and with hierarchical tiers or the binary comm cost the tier
+        gap is >= 1 versus a score range <= 1 — in all three cases the fixed
+        LASER_COMM_TIER_SEPARATION keeps the additive sort key exactly
+        lexicographic while preserving full fp32 score resolution for
+        within-tier tie-breaking. The legacy huge dynamic scale (bias * 1e6 /
+        expected load) quantizes fp32 scores inside the key and defeats score
+        tie-breaking, so it survives only for the legacy load-penalty mode.
+        """
+        c_param = max(topk, min(self._laser_max_candidates, num_experts))
+        m_param = max(topk, min(self._laser_m_choices, c_param))
+        pb_c_param = max(
+            topk, min(self._laser_post_balance_max_candidates, num_experts)
+        )
+        pb_m_param = max(
+            topk, min(self._laser_post_balance_m_choices, pb_c_param)
+        )
+        use_all = self._laser_comm_cost_only and m_param >= c_param
+        pb_needs_subsample = (
+            self._laser_post_balance and pb_m_param < pb_c_param
+        )
+        if (
+            self._laser_comm_cost_continuous
+            or self._laser_comm_tiers is not None
+            or self._laser_dynamic_load_scale == 0.0
+        ):
+            penalty_scale_static = LASER_COMM_TIER_SEPARATION
+        else:
+            penalty_scale_static = None
+        minimize_fanout = self._laser_minimize_fanout and topk > 1
+        fanout_source_rank = self._laser_current_expert_locality_rank()
+        virtual_ranks = self._laser_comm_virtual_ranks
+        if virtual_ranks > 1:
+            # Unused under token locality (the op reads each token's owner),
+            # but the physical rank id may sit outside the virtual domain the
+            # op range-checks against, and fanout_num_ranks must describe the
+            # same rank domain the locality map now uses.
+            fanout_source_rank = 0
+            fanout_num_ranks = virtual_ranks
+        elif self.dp_size > 1 and self.ep_size % self.dp_size == 0:
+            fanout_num_ranks = int(self.dp_size)
+        else:
+            fanout_num_ranks = int(self.ep_size)
+        self._laser_call_plan = (
+            c_param,
+            m_param,
+            pb_c_param,
+            pb_m_param,
+            use_all,
+            pb_needs_subsample,
+            penalty_scale_static,
+            minimize_fanout,
+            fanout_source_rank,
+            fanout_num_ranks,
+            self._laser_resolved_freeze_slots(topk),
+        )
+        self._laser_call_plan_key = (topk, num_experts)
+
+    def _laser_pb_op_refs(self, device):
+        """Resolve the post-balance expert-rank map and (when tuner-driven)
+        the device capacity scalar, shared by the fast and chunked op calls.
+        None values disable the corresponding op behavior."""
+        pb_expert_ranks = None
+        if self._laser_post_balance:
+            pb_expert_ranks = self._laser_expert_ep_ranks_i32_ref
+            if (
+                pb_expert_ranks is None
+                or pb_expert_ranks.device != device
+            ):
+                pb_expert_ranks = self._laser_runtime_buffer(
+                    "laser_expert_ep_ranks_i32",
+                    device,
+                )
+                self._laser_expert_ep_ranks_i32_ref = pb_expert_ranks
+        pb_capacity = None
+        if self._laser_post_balance_tuned:
+            pb_capacity = self._laser_post_balance_capacity_ref
+            if pb_capacity is None or pb_capacity.device != device:
+                pb_capacity = self._laser_runtime_buffer(
+                    "laser_post_balance_capacity",
+                    device,
+                )
+                self._laser_post_balance_capacity_ref = pb_capacity
+        return pb_expert_ranks, pb_capacity
 
     @property
     def _laser_comm_virtual_ranks(self) -> int:
@@ -2940,7 +3097,7 @@ class LaserRoutingMixin:
                     "comm-aware routing is INERT for this layer.",
                     self.__class__.__name__,
                 )
-        if os.environ.get("VLLM_LASER_DEBUG_LOCALITY") == "1":
+        if envs.VLLM_LASER_DEBUG_LOCALITY:
             logger.info(
                 "[laser-locality] %s enable=%s all2all=%s expert_map=%s "
                 "enabled=%s cost_sum=%.3f tiers=%s",
@@ -3257,12 +3414,12 @@ class LaserRoutingMixin:
             0.0 if comm_cost_only else load_scale_factor
         )
 
-        self._laser_debug_sync = os.environ.get("VLLM_LASER_DEBUG_SYNC") == "1"
+        self._laser_debug_sync = envs.VLLM_LASER_DEBUG_SYNC
         self._laser_debug_validate = (
-            os.environ.get("VLLM_LASER_VALIDATE_IDS") == "1"
+            envs.VLLM_LASER_VALIDATE_IDS
         )
         self._laser_torch_subsample_noise = (
-            os.environ.get("VLLM_LASER_USE_TORCH_SUBSAMPLE_NOISE") == "1"
+            envs.VLLM_LASER_USE_TORCH_SUBSAMPLE_NOISE
         )
         # Random mode's select noise is generated inside the CUDA op (an empty
         # select_noise tensor selects it), which removes the per-layer
@@ -3270,7 +3427,7 @@ class LaserRoutingMixin:
         # Setting this forces the dense tensor back, which also keeps random
         # mode off the single-launch fast path (that path has no broadcast).
         self._laser_torch_select_noise = (
-            os.environ.get("VLLM_LASER_USE_TORCH_SELECT_NOISE") == "1"
+            envs.VLLM_LASER_USE_TORCH_SELECT_NOISE
         )
 
         self._laser_needs_cross_rank_load_sync = (
@@ -3279,17 +3436,26 @@ class LaserRoutingMixin:
             or getattr(self, "pcp_size", 1) > 1
         )
 
+        compilation_config = getattr(
+            getattr(self, "vllm_config", None),
+            "compilation_config",
+            None,
+        )
         max_capture_size = getattr(
-            getattr(
-                getattr(self, "vllm_config", None),
-                "compilation_config",
-                None,
-            ),
+            compilation_config,
             "max_cudagraph_capture_size",
             None,
         )
         self._laser_min_scratch_rows = (
             int(max_capture_size) if max_capture_size is not None else 0
+        )
+        # Retain superseded scratch only when CUDA graphs can exist. Only an
+        # explicit NONE mode disables retention; when the mode is unknown the
+        # conservative (retaining) default stands.
+        cudagraph_mode = getattr(compilation_config, "cudagraph_mode", None)
+        self._laser_graphs_possible = not (
+            cudagraph_mode is not None
+            and getattr(cudagraph_mode, "name", str(cudagraph_mode)) == "NONE"
         )
 
         moe_config = getattr(self, "moe_config", None)
@@ -3388,6 +3554,12 @@ class LaserRoutingMixin:
         self._laser_stratified_pool = bool(
             getattr(cfg, "locality_stratified_pool", False)
         )
+        self._laser_deterministic_pool_cut = bool(
+            getattr(cfg, "deterministic_pool_cut", False)
+        )
+        self._laser_pb_accuracy_first = bool(
+            getattr(cfg, "post_balance_accuracy_first", False)
+        )
         # An unset freeze depth resolves per call, because the 0.75 fraction
         # needs top_k. A fixed count cannot serve both models: 4 guards 4 of
         # DeepSeek's 6 slots but only 4 of Qwen's 8, and the Qwen arm lost
@@ -3432,13 +3604,18 @@ class LaserRoutingMixin:
             self._laser_freeze_top_slots
             or self._laser_freeze_auto
             or self._laser_stratified_pool
-        ) and not self._laser_fast_path_static_ok:
+        ) and not (
+            self._laser_fast_path_static_ok
+            and getattr(self, "cuda_kernel", None) is not None
+        ):
             # Both rules live in the CUDA op. The torch route would drop them
-            # silently and report numbers for a different algorithm.
+            # silently and report numbers for a different algorithm — which
+            # also means an op that never loaded must fail here, not at the
+            # first routed batch.
             raise ValueError(
                 "freeze_top_slots/locality_stratified_pool require the "
                 "comm-only CUDA routing path (comm_cost_only, tp_size 1, no "
-                "log_metrics/debug flags)"
+                "log_metrics/debug flags) and a loaded _moe_C.laser_routing op"
             )
 
         # Bind the overload directly: skips OverloadPacket dispatch per call.
@@ -3530,6 +3707,9 @@ class LaserRoutingMixin:
             and getattr(pb_tuner, "tunes_ema_decay", False)
             and self._laser_ema_enabled
         )
+        # Everything the memoized per-call plan reads was (re)derived above.
+        self._laser_call_plan_key = None
+        self._laser_pb_ws_sig = None
 
     def _laser_use_token_locality(self) -> bool:
         return self._laser_token_locality_possible
@@ -3578,11 +3758,15 @@ class LaserRoutingMixin:
             except AssertionError:
                 sizes = None
 
-            # A hit returns the previously filled view directly. The backing
-            # scratch can only be reallocated by a request with a different
-            # (num_rows, device), which also overwrites this signature, so a
-            # matching signature implies the view and its contents are live.
-            signature = self._laser_token_owner_ranks_signature
+            # Every layer of a step sees the same DP chunk sizes, so the
+            # filled buffer and its signature are shared at class level: one
+            # fill per (num_rows, sizes) change serves all layers, instead of
+            # one refill per layer. A hit returns the previously filled view
+            # directly; the backing scratch can only be reallocated by a
+            # request with a different (num_rows, device), which also
+            # overwrites the signature, so a matching signature implies the
+            # view and its contents are live.
+            signature = type(self)._laser_token_owner_ranks_signature
             if (
                 sizes is not None
                 and signature is not None
@@ -3592,15 +3776,33 @@ class LaserRoutingMixin:
             ):
                 return signature[3], True
 
+        cls = type(self)
         scratch_rows = self._laser_scratch_rows(num_rows, device)
-        token_owner_ranks = self._get_laser_scratch(
-            "_laser_token_owner_ranks_cache",
-            (scratch_rows,),
-            dtype=torch.int32,
-            device=device,
+        buf = cls._laser_token_owner_ranks_buf
+        if (
+            buf is None
+            or buf.device != device
+            or buf.numel() < scratch_rows
+        ):
+            if (
+                device.type == "cuda"
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                raise RuntimeError(
+                    "LASER token-owner-rank scratch allocation would occur "
+                    f"during CUDA graph capture: requested {scratch_rows} "
+                    "rows"
+                )
+            if buf is not None and buf.is_cuda and self._laser_graphs_possible:
+                cls._laser_retained_owner_ranks_bufs.append(buf)
+            alloc = scratch_rows
+            if buf is not None and buf.device == device:
+                alloc = max(scratch_rows, buf.numel() * 2)
+            buf = torch.empty((alloc,), dtype=torch.int32, device=device)
+            cls._laser_token_owner_ranks_buf = buf
+        token_owner_ranks = (
+            buf if buf.numel() == num_rows else buf.narrow(0, 0, num_rows)
         )
-        if scratch_rows != num_rows:
-            token_owner_ranks = token_owner_ranks.narrow(0, 0, num_rows)
 
         if not use_token_locality:
             return token_owner_ranks, False
@@ -3615,7 +3817,7 @@ class LaserRoutingMixin:
             start += size
 
         # Copy sizes: the forward context may reuse or clear the list.
-        self._laser_token_owner_ranks_signature = (
+        cls._laser_token_owner_ranks_signature = (
             num_rows,
             device,
             list(sizes),
@@ -3875,13 +4077,17 @@ class LaserRoutingMixin:
             device=device,
         ).narrow(0, 0, num_assignments)
         flat_ids.copy_(topk_ids.reshape(-1))
-        ones = self._get_laser_scratch(
+        ones_full = self._get_laser_scratch(
             "_laser_ema_ones_cache",
             (scratch_len,),
             dtype=torch.float32,
             device=device,
-        ).narrow(0, 0, num_assignments)
-        ones.fill_(1.0)
+        )
+        ones_key = (ones_full.data_ptr(), ones_full.numel())
+        if self._laser_ema_ones_filled != ones_key:
+            ones_full.fill_(1.0)
+            self._laser_ema_ones_filled = ones_key
+        ones = ones_full.narrow(0, 0, num_assignments)
         counts.scatter_add_(0, flat_ids, ones)
         if self._laser_ema_decay_tuned:
             # Buffer-driven decay (tuner load_decay arms): captured graphs
@@ -3932,29 +4138,63 @@ class LaserRoutingMixin:
         if rows <= 0:
             return
         num_assignments = rows * topk
+        scratch_len = self._laser_scratch_rows(rows, device) * topk
         # Final ids are valid expert ids on every production path; the
-        # non-inplace clamp is a cheap guard so a sentinel could never
-        # corrupt the scatter (and never aliases topk_ids when it is
-        # already int64).
-        safe_ids = torch.clamp(
-            topk_ids[:rows].reshape(-1).to(dtype=torch.int64),
-            0,
-            self.global_num_experts - 1,
-        )
-        ones = self._get_laser_scratch(
-            "_laser_stats_ones_cache",
-            (self._laser_scratch_rows(rows, device) * topk,),
-            dtype=torch.float64,
+        # in-place clamp on a persistent scratch is a cheap guard so a
+        # sentinel could never corrupt the scatter, without the two fresh
+        # per-call allocations the .to() + clamp pair used to make.
+        safe_ids = self._get_laser_scratch(
+            "_laser_stats_ids64_cache",
+            (scratch_len,),
+            dtype=torch.int64,
             device=device,
         ).narrow(0, 0, num_assignments)
-        ones.fill_(1.0)
+        safe_ids.copy_(topk_ids[:rows].reshape(-1))
+        safe_ids.clamp_(0, self.global_num_experts - 1)
+        ones_full = self._get_laser_scratch(
+            "_laser_stats_ones_cache",
+            (scratch_len,),
+            dtype=torch.float64,
+            device=device,
+        )
+        # An all-ones scratch never changes; refill only when the underlying
+        # buffer was (re)allocated instead of on every call.
+        ones_key = (ones_full.data_ptr(), ones_full.numel())
+        if self._laser_stats_ones_filled != ones_key:
+            ones_full.fill_(1.0)
+            self._laser_stats_ones_filled = ones_key
+        ones = ones_full.narrow(0, 0, num_assignments)
         counts = self._laser_runtime_buffer("laser_stats_expert_counts", device)
         counts.scatter_add_(0, safe_ids, ones)
 
         # Token fan-out: distinct EP owner ranks per token. With ep_size == 1
-        # every token trivially covers the single rank (fanout == 1).
+        # every token trivially covers the single rank (fanout == 1). The
+        # physical expert->rank map is static, so gather from a precomputed
+        # table instead of re-deriving it arithmetically per call.
         num_ranks = max(int(self.ep_size), 1)
-        owner_ranks = self._laser_expert_owner_ranks(safe_ids)
+        owner_table = self._laser_stats_owner_table
+        if (
+            owner_table is None
+            or owner_table.device != device
+            or owner_table.numel() != self.global_num_experts
+        ):
+            owner_table = self._laser_expert_owner_ranks(
+                torch.arange(
+                    self.global_num_experts, device=device, dtype=torch.int64
+                )
+            )
+            self._laser_stats_owner_table = owner_table
+        owner_ranks = torch.index_select(
+            owner_table,
+            0,
+            safe_ids,
+            out=self._get_laser_scratch(
+                "_laser_stats_owner_cache",
+                (scratch_len,),
+                dtype=torch.int64,
+                device=device,
+            ).narrow(0, 0, num_assignments),
+        )
         fan = self._get_laser_scratch(
             "_laser_stats_fanout_cache",
             (self._laser_scratch_rows(rows, device), num_ranks),
@@ -4052,7 +4292,11 @@ class LaserRoutingMixin:
                     f"capture for {cache_name}: requested shape={shape}, "
                     f"existing shape={None if cache is None else tuple(cache.shape)}"
                 )
-            if cache is not None and cache.is_cuda:
+            if (
+                cache is not None
+                and cache.is_cuda
+                and self._laser_graphs_possible
+            ):
                 # CUDA graphs capture raw tensor addresses. Older graph entries
                 # may still replay kernels that read/write this scratch tensor
                 # after a larger request has grown the live cache.
@@ -4100,7 +4344,7 @@ class LaserRoutingMixin:
 
         if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
             return torch.empty(shape, dtype=dtype, device=device)
-        if cache is not None and cache.is_cuda:
+        if cache is not None and cache.is_cuda and self._laser_graphs_possible:
             self._laser_retained_scratch_caches.append(cache)
         cache = torch.empty(shape, dtype=dtype, device=device)
         setattr(self, cache_name, cache)
@@ -4129,7 +4373,7 @@ class LaserRoutingMixin:
                 f"{buffer.device}, target device={device}, shape="
                 f"{tuple(buffer.shape)}"
             )
-        if buffer.is_cuda:
+        if buffer.is_cuda and self._laser_graphs_possible:
             self._laser_retained_scratch_caches.append(buffer)
         buffer = buffer.to(device=device).contiguous()
         setattr(self, buffer_name, buffer)
@@ -4167,7 +4411,16 @@ class LaserRoutingMixin:
             attn_metadata = get_forward_context().attn_metadata
         except AssertionError:
             return num_rows
-        return self._laser_active_rows_from_metadata(attn_metadata, num_rows)
+        # One recursive metadata walk per step, not one per layer: all layers
+        # of a step see the same attn_metadata object, so memoize on its
+        # identity at class level (the next step's metadata replaces it).
+        cls = type(self)
+        memo_meta, memo_in, memo_out = cls._laser_active_rows_memo
+        if memo_meta is attn_metadata and memo_in == num_rows:
+            return memo_out
+        rows = self._laser_active_rows_from_metadata(attn_metadata, num_rows)
+        cls._laser_active_rows_memo = (attn_metadata, num_rows, rows)
+        return rows
 
     def _laser_phase_token_counts(self, num_rows: int) -> tuple[int, int]:
         """Return (decode, prefill) rows represented by this router call."""
@@ -4261,17 +4514,21 @@ class LaserRoutingMixin:
             self.laser_candidate_pool_size_sum = None
             self.laser_candidate_pool_kind = None
 
-        c_param = max(topk, min(self._laser_max_candidates, E))
-        m_param = max(topk, min(self._laser_m_choices, c_param))
-        pb_c_param = max(topk, min(self._laser_post_balance_max_candidates, E))
-        pb_m_param = max(
-            topk, min(self._laser_post_balance_m_choices, pb_c_param)
-        )
-
-        use_all_laser_candidates = comm_cost_only and m_param >= c_param
-        post_balance_needs_subsample = (
-            self._laser_post_balance and pb_m_param < pb_c_param
-        )
+        if self._laser_call_plan_key != (topk, E):
+            self._laser_refresh_call_plan(topk, E)
+        (
+            c_param,
+            m_param,
+            pb_c_param,
+            pb_m_param,
+            use_all_laser_candidates,
+            post_balance_needs_subsample,
+            penalty_scale_static,
+            minimize_fanout,
+            fanout_source_rank,
+            fanout_num_ranks,
+            resolved_freeze_slots,
+        ) = self._laser_call_plan
         if comm_cost_only:
             routing_chunk_size = M if M > 0 else 1
         else:
@@ -4291,25 +4548,26 @@ class LaserRoutingMixin:
         if self._laser_out_pair_sig == pair_sig:
             topk_weights, topk_ids = self._laser_out_pair
         else:
-            topk_weights = self._get_laser_exact_scratch(
+            # Growable scratch + narrow instead of exact-shape reallocation:
+            # a narrow along dim 0 of a contiguous buffer stays contiguous,
+            # so the op's checks hold, allocation happens only on growth (and
+            # is clamped to the max capture size on CUDA), and superseded
+            # buffers no longer accumulate per batch-shape change.
+            out_rows = self._laser_scratch_rows(M, device)
+            topk_weights = self._get_laser_scratch(
                 "_laser_topk_weights_cache",
-                (M, topk),
+                (out_rows, topk),
                 dtype=torch.float32,
                 device=device,
-            )
-            topk_ids = self._get_laser_exact_scratch(
+            ).narrow(0, 0, M)
+            topk_ids = self._get_laser_scratch(
                 "_laser_topk_ids_cache",
-                (M, topk),
+                (out_rows, topk),
                 dtype=self._laser_topk_ids_dtype_cache,
                 device=device,
-            )
-            if (
-                topk_weights is self._laser_topk_weights_cache
-                and topk_ids is self._laser_topk_ids_cache
-            ):
-                # Pin only persistent caches, never capture-time temporaries.
-                self._laser_out_pair = (topk_weights, topk_ids)
-                self._laser_out_pair_sig = pair_sig
+            ).narrow(0, 0, M)
+            self._laser_out_pair = (topk_weights, topk_ids)
+            self._laser_out_pair_sig = pair_sig
 
         # Registered-buffer reads go through nn.Module.__getattr__, which is
         # slow; cache plain references. A tensor's device/contiguity never
@@ -4369,77 +4627,56 @@ class LaserRoutingMixin:
                 device=device,
             )
 
+        # M-dependent; also consumed by the chunked path's load
+        # normalization. The penalty-scale branches (see the call-plan
+        # method's docstring) collapse to a memoized static value except for
+        # the legacy dynamic-load mode.
         expected_load_per_expert = (M * topk) / self.global_num_experts
-        if self._laser_comm_cost_continuous:
-            # Continuous integrated system cost: the per-expert cost
-            # values are quantized buckets round(raw / cost_quantum) of
-            # the batch-preserving blend (comm + load-EMA), so with the
-            # fixed separation scale distinct buckets differ by >= the
-            # full [0, 1] score range and cost is exactly lexicographic:
-            # score never trades against system cost, it only breaks
-            # ties within a bucket.
-            locality_penalty_scale = LASER_COMM_TIER_SEPARATION
-        elif self._laser_comm_tiers is not None:
-            # Hierarchical tiers: a small fixed separation keeps the
-            # additive sort key exactly lexicographic (tier gap >= 1 vs
-            # score range <= 1) while preserving full fp32 resolution of
-            # the gating score for within-tier tie-breaking. The legacy
-            # huge scale (bias * 1e6 / load) quantizes scores to ~0.06
-            # steps inside the key, defeating score tie-breaking.
-            locality_penalty_scale = LASER_COMM_TIER_SEPARATION
-        elif self._laser_dynamic_load_scale == 0.0:
-            # Binary local/remote comm cost with no load term in the key:
-            # lexicographic separation at full fp32 score resolution, same
-            # as the tiers branch. The load-unit numerator below reaches
-            # ~5e6 at decode batch sizes, which quantizes fp32 scores to
-            # ~0.5 steps inside the key and defeats within-tier
-            # tie-breaking entirely.
-            locality_penalty_scale = LASER_COMM_TIER_SEPARATION
-        else:
-            locality_penalty_scale = (
-                self._laser_penalty_numerator
-                / max(expected_load_per_expert, 1.0)
-            )
+        locality_penalty_scale = (
+            penalty_scale_static
+            if penalty_scale_static is not None
+            else self._laser_penalty_numerator
+            / max(expected_load_per_expert, 1.0)
+        )
         token_locality_possible = self._laser_token_locality_possible
-        minimize_fanout = self._laser_minimize_fanout and topk > 1
-        fanout_source_rank = self._laser_current_expert_locality_rank()
-        if self._laser_comm_virtual_ranks > 1:
-            # Unused under token locality (the op reads each token's owner),
-            # but the physical rank id may sit outside the virtual domain the
-            # op range-checks against.
-            fanout_source_rank = 0
-        if self._laser_comm_virtual_ranks > 1:
-            # The op only range-checks this, but it must describe the same
-            # rank domain the locality map now uses.
-            fanout_num_ranks = self._laser_comm_virtual_ranks
-        elif self.dp_size > 1 and self.ep_size % self.dp_size == 0:
-            fanout_num_ranks = int(self.dp_size)
-        else:
-            fanout_num_ranks = int(self.ep_size)
         pb_rank_load_workspace = None
         pb_pool_ids_workspace = None
         pb_pool_prob_workspace = None
         if self._laser_post_balance and self._laser_cuda_op is not None:
             pb_scratch_rows = self._laser_scratch_rows(M, device)
-            pb_rank_load_workspace = self._get_laser_scratch(
-                "_laser_post_balance_rank_load_cache",
-                (self._laser_post_balance_num_ranks + 1,),
-                dtype=torch.int32,
-                device=device,
-            )
-            pb_pool_elements = pb_scratch_rows * pb_m_param
-            pb_pool_ids_workspace = self._get_laser_scratch(
-                "_laser_post_balance_pool_ids_cache",
-                (pb_pool_elements,),
-                dtype=torch.int32,
-                device=device,
-            )
-            pb_pool_prob_workspace = self._get_laser_scratch(
-                "_laser_post_balance_pool_prob_cache",
-                (pb_pool_elements,),
-                dtype=torch.float32,
-                device=device,
-            )
+            pb_sig = (pb_scratch_rows, pb_m_param, device)
+            if self._laser_pb_ws_sig == pb_sig:
+                (
+                    pb_rank_load_workspace,
+                    pb_pool_ids_workspace,
+                    pb_pool_prob_workspace,
+                ) = self._laser_pb_ws
+            else:
+                pb_rank_load_workspace = self._get_laser_scratch(
+                    "_laser_post_balance_rank_load_cache",
+                    (self._laser_post_balance_num_ranks + 1,),
+                    dtype=torch.int32,
+                    device=device,
+                )
+                pb_pool_elements = pb_scratch_rows * pb_m_param
+                pb_pool_ids_workspace = self._get_laser_scratch(
+                    "_laser_post_balance_pool_ids_cache",
+                    (pb_pool_elements,),
+                    dtype=torch.int32,
+                    device=device,
+                )
+                pb_pool_prob_workspace = self._get_laser_scratch(
+                    "_laser_post_balance_pool_prob_cache",
+                    (pb_pool_elements,),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                self._laser_pb_ws = (
+                    pb_rank_load_workspace,
+                    pb_pool_ids_workspace,
+                    pb_pool_prob_workspace,
+                )
+                self._laser_pb_ws_sig = pb_sig
         use_comm_only_cuda_fast_path = (
             self._laser_fast_path_static_ok
             and self._laser_cuda_op is not None
@@ -4513,31 +4750,9 @@ class LaserRoutingMixin:
                         self._laser_seed_counter_ref = subsample_noise_c
 
                 # Post-balancing reads owner EP ranks as int32 [num_experts];
-                # None disables the stage inside the op.
-                pb_expert_ranks = None
-                if self._laser_post_balance:
-                    pb_expert_ranks = self._laser_expert_ep_ranks_i32_ref
-                    if (
-                        pb_expert_ranks is None
-                        or pb_expert_ranks.device != device
-                    ):
-                        pb_expert_ranks = self._laser_runtime_buffer(
-                            "laser_expert_ep_ranks_i32",
-                            device,
-                        )
-                        self._laser_expert_ep_ranks_i32_ref = pb_expert_ranks
-
-                # Device capacity scalar, handed over only while the tuner
-                # drives it; None leaves the op on the static factor arg.
-                pb_capacity = None
-                if self._laser_post_balance_tuned:
-                    pb_capacity = self._laser_post_balance_capacity_ref
-                    if pb_capacity is None or pb_capacity.device != device:
-                        pb_capacity = self._laser_runtime_buffer(
-                            "laser_post_balance_capacity",
-                            device,
-                        )
-                        self._laser_post_balance_capacity_ref = pb_capacity
+                # None disables the stage inside the op. The capacity scalar
+                # is handed over only while the tuner drives it.
+                pb_expert_ranks, pb_capacity = self._laser_pb_op_refs(device)
 
                 # An empty select_noise tells the op to generate the random
                 # select noise per (row, expert) from the seed stream; the
@@ -4595,18 +4810,15 @@ class LaserRoutingMixin:
                     pb_rank_load_workspace,
                     pb_pool_ids_workspace,
                     pb_pool_prob_workspace,
-                    self._laser_resolved_freeze_slots(topk),
+                    resolved_freeze_slots,
                     self._laser_stratified_pool,
+                    # Renormalization is fused into the op (one epilogue
+                    # kernel after post-balancing) instead of the two eager
+                    # sum/div launches this path used to issue per layer.
+                    renormalize,
+                    self._laser_deterministic_pool_cut,
+                    self._laser_pb_accuracy_first,
                 )
-                if renormalize:
-                    row_sums = self._get_laser_exact_scratch(
-                        "_laser_renorm_sums_cache",
-                        (M, 1),
-                        dtype=torch.float32,
-                        device=device,
-                    )
-                    torch.sum(topk_weights, dim=-1, keepdim=True, out=row_sums)
-                    topk_weights.div_(row_sums)
                 if self._laser_ema_enabled:
                     self._laser_update_load_ema(topk_ids, M, topk, device)
                 if self._laser_log_routing_stats:
@@ -4614,8 +4826,16 @@ class LaserRoutingMixin:
                 return topk_weights, topk_ids
             except Exception as e:
                 if (
-                    os.environ.get("VLLM_LASER_DISABLE_FALLBACK") == "1"
+                    envs.VLLM_LASER_DISABLE_FALLBACK
                     or self._laser_post_balance
+                    # The fallback paths implement neither freeze_top_slots
+                    # nor the stratified pool; continuing would silently
+                    # measure a different algorithm (the documented
+                    # 0.485-vs-0.333 remote-fraction failure), so pool-rule
+                    # configs are fatal here regardless of the env toggle.
+                    or self._laser_freeze_top_slots
+                    or self._laser_freeze_auto
+                    or self._laser_stratified_pool
                 ):
                     raise
                 logger.warning(
@@ -4739,28 +4959,7 @@ class LaserRoutingMixin:
 
         if self._laser_cuda_op is not None:
             try:
-                pb_expert_ranks = None
-                if self._laser_post_balance:
-                    pb_expert_ranks = self._laser_expert_ep_ranks_i32_ref
-                    if (
-                        pb_expert_ranks is None
-                        or pb_expert_ranks.device != device
-                    ):
-                        pb_expert_ranks = self._laser_runtime_buffer(
-                            "laser_expert_ep_ranks_i32",
-                            device,
-                        )
-                        self._laser_expert_ep_ranks_i32_ref = pb_expert_ranks
-
-                pb_capacity = None
-                if self._laser_post_balance_tuned:
-                    pb_capacity = self._laser_post_balance_capacity_ref
-                    if pb_capacity is None or pb_capacity.device != device:
-                        pb_capacity = self._laser_runtime_buffer(
-                            "laser_post_balance_capacity",
-                            device,
-                        )
-                        self._laser_post_balance_capacity_ref = pb_capacity
+                pb_expert_ranks, pb_capacity = self._laser_pb_op_refs(device)
 
                 if not comm_cost_only:
                     # Single-chunk calls never write working_loads, so it
@@ -4887,6 +5086,15 @@ class LaserRoutingMixin:
                         pb_rank_load_workspace,
                         pb_pool_ids_workspace,
                         pb_pool_prob_workspace,
+                        # Pool rules never reach the chunked path (the plan
+                        # guard forbids them off the fast path); renorm stays
+                        # in Python here because it must run once over the
+                        # whole batch, after the chunk loop.
+                        0,
+                        False,
+                        False,
+                        self._laser_deterministic_pool_cut,
+                        self._laser_pb_accuracy_first,
                     )
                     if can_sync_laser_debug:
                         torch.cuda.synchronize(gating_output.device)
@@ -4931,8 +5139,16 @@ class LaserRoutingMixin:
 
             except Exception as e:
                 if (
-                    os.environ.get("VLLM_LASER_DISABLE_FALLBACK") == "1"
+                    envs.VLLM_LASER_DISABLE_FALLBACK
                     or self._laser_post_balance
+                    # The fallback paths implement neither freeze_top_slots
+                    # nor the stratified pool; continuing would silently
+                    # measure a different algorithm (the documented
+                    # 0.485-vs-0.333 remote-fraction failure), so pool-rule
+                    # configs are fatal here regardless of the env toggle.
+                    or self._laser_freeze_top_slots
+                    or self._laser_freeze_auto
+                    or self._laser_stratified_pool
                 ):
                     raise
                 logger.warning(
@@ -4955,6 +5171,16 @@ class LaserRoutingMixin:
             and not minimize_fanout
             and not use_all_laser_candidates
             and topk_ids.dtype == torch.int32
+            # The Triton kernel implements neither hierarchical per-token
+            # tiers (its token-locality cost is binary owner/remote) nor the
+            # deterministic pool cut; running it for those configs would
+            # silently change the routing rule, so fall through to the torch
+            # path, which shares the cost vector with the CUDA op.
+            and not (
+                use_token_locality
+                and self._laser_token_rank_node_ids is not None
+            )
+            and not self._laser_deterministic_pool_cut
         ):
             try:
                 if not comm_cost_only:
@@ -4978,7 +5204,6 @@ class LaserRoutingMixin:
                         if use_token_locality
                         else token_owner_ranks
                     )
-                    # s_sort_noise = noise_sort[start_idx:end_idx]
 
                     s_out_weights = topk_weights[start_idx:end_idx]
                     s_out_ids = topk_ids[start_idx:end_idx]
@@ -5000,7 +5225,6 @@ class LaserRoutingMixin:
                         token_owner_ranks_ptr=s_token_owner_ranks,
                         select_noise_ptr=s_sel_noise,
                         subsample_noise_ptr=s_sub_noise,
-                        # sort_noise_ptr=s_sort_noise,
                         out_weights_ptr=s_out_weights,
                         out_indices_ptr=s_out_ids,
                         counts_ptr=chunk_counts,
@@ -5008,7 +5232,6 @@ class LaserRoutingMixin:
                         stride_logits_m=s_logits.stride(0), stride_logits_e=s_logits.stride(1),
                         stride_sel_noise_m=s_sel_noise.stride(0), stride_sel_noise_e=s_sel_noise.stride(1),
                         stride_sub_noise_m=s_sub_noise.stride(0), stride_sub_noise_e=s_sub_noise.stride(1),
-                        # stride_sort_noise_m=s_sort_noise.stride(0), stride_sort_noise_e=s_sort_noise.stride(1),
                         stride_out_m=s_out_weights.stride(0), stride_out_k=s_out_weights.stride(1),
                         # Constants
                         n_experts=E,
@@ -5042,8 +5265,16 @@ class LaserRoutingMixin:
                 
             except Exception as e:
                 if (
-                    os.environ.get("VLLM_LASER_DISABLE_FALLBACK") == "1"
+                    envs.VLLM_LASER_DISABLE_FALLBACK
                     or self._laser_post_balance
+                    # The fallback paths implement neither freeze_top_slots
+                    # nor the stratified pool; continuing would silently
+                    # measure a different algorithm (the documented
+                    # 0.485-vs-0.333 remote-fraction failure), so pool-rule
+                    # configs are fatal here regardless of the env toggle.
+                    or self._laser_freeze_top_slots
+                    or self._laser_freeze_auto
+                    or self._laser_stratified_pool
                 ):
                     raise
                 logger.warning(f"[{self.__class__.__name__}] Triton kernel failed, using Python fallback. Error: {e}")
@@ -5334,14 +5565,16 @@ class LaserRoutingMixin:
         # 4. Common Final
         # =========================================================
 
-        # Renormalize
+        # Renormalize (the CUDA fast path fuses this into the op; this covers
+        # the chunked and fallback paths). Growable scratch + narrow avoids
+        # the per-batch-shape reallocation of the exact-shape cache.
         if renormalize:
-            row_sums = self._get_laser_exact_scratch(
+            row_sums = self._get_laser_scratch(
                 "_laser_renorm_sums_cache",
-                (M, 1),
+                (self._laser_scratch_rows(M, topk_weights.device), 1),
                 dtype=torch.float32,
                 device=topk_weights.device,
-            )
+            ).narrow(0, 0, M)
             torch.sum(topk_weights, dim=-1, keepdim=True, out=row_sums)
             topk_weights.div_(row_sums)
 
@@ -5430,7 +5663,7 @@ class LaserRoutingMixin:
         if log_metrics:
             with torch.no_grad():
                 legacy_padded_logging = (
-                    os.environ.get("VLLM_LASER_LEGACY_PADDED_LOGGING") == "1"
+                    envs.VLLM_LASER_LEGACY_PADDED_LOGGING
                 )
                 if legacy_padded_logging:
                     logged_rows = M

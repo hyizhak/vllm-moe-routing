@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from vllm import _custom_ops as ops
 from vllm.model_executor.layers.fused_moe.config import LaserConfig, LaserMode
 from vllm.model_executor.layers.fused_moe.layer import LaserRoutingMixin
 
@@ -1275,6 +1276,10 @@ def test_comm_tail_only_expands_to_the_full_variant() -> None:
     router.laser_config.t_fix = 0.05
     router.ep_size = 4
     router.ep_rank = 0
+    # The plan guard now fails loudly when pool rules are configured without
+    # a loaded CUDA op (the fallback would silently drop them). This test
+    # exercises config expansion only, so satisfy the guard with the real op.
+    router.cuda_kernel = ops.laser_routing
     router._laser_rebuild_routing_plan()
 
     assert router._laser_comm_cost_only is True
@@ -1370,6 +1375,9 @@ def test_comm_tail_only_is_node_aware_by_default() -> None:
     router.ep_size = 4
     router.ep_rank = 0
     router._laser_rank_node_ids_cache = [0, 0, 1, 1]
+    # See test_comm_tail_only_expands_to_the_full_variant: the plan guard
+    # requires a loaded CUDA op whenever pool rules are on.
+    router.cuda_kernel = ops.laser_routing
     router._laser_rebuild_routing_plan()
     router._refresh_laser_locality_state()
 
