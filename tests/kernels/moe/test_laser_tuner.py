@@ -112,7 +112,13 @@ def test_converges_to_faster_arm() -> None:
 
     _run_steps(tuner, layer, clock, 12 * 8, 64, step_time)
     assert layer.laser_ema_weight.item() == 1.0
-    assert layer.applied[-5:] == [1.0] * 5
+    # Re-picking the incumbent no longer rewrites the device buffers (the
+    # redundant per-epoch setter calls are skipped), so convergence shows as
+    # the LAST applied value with no later flip away from it, not as one
+    # applied entry per epoch.
+    assert layer.applied[-1] == 1.0
+    assert tuner._applied_arm is not None
+    assert tuner._arms[tuner._applied_arm].ema_lambda == 1.0
 
 
 def test_converges_to_baseline_when_lambda_hurts() -> None:
@@ -266,7 +272,14 @@ def test_decayed_context_does_not_pin_arm() -> None:
 
     _run_steps(tuner, layer, clock, 30 * 8, 64, decode_time)  # decode-only
     assert layer.laser_ema_weight.item() == 1.0
-    assert layer.applied[-5:] == [1.0] * 5
+    # applied logs only CHANGES now (unchanged incumbents skip the buffer
+    # rewrite), so a pinned/thrashing arm shows as a long alternating tail
+    # while healthy convergence is: last change lands on the decode-optimal
+    # arm, and the stale prefill context has decayed below the floor.
+    assert layer.applied[-1] == 1.0
+    assert tuner._arms[tuner._applied_arm].ema_lambda == 1.0
+    total_ctx_weight = sum(tuner._ctx_weight.values())
+    assert tuner._ctx_weight[1] < 0.05 * total_ctx_weight  # prefill dropped
 
 
 def test_outlier_filter_recovers_after_regime_shift() -> None:

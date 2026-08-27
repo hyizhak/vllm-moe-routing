@@ -2689,6 +2689,13 @@ class GPUModelRunner(
             laser_tuner.on_step(
                 num_scheduled_tokens,
                 num_reqs=len(scheduler_output.num_scheduled_tokens),
+                # The padded batch size the forward will actually run at:
+                # under CUDA graphs every batch in a capture bucket costs the
+                # same GPU time, so the tuner normalizes its reward by this
+                # instead of the raw token count.
+                padded_tokens=self._get_num_input_tokens(
+                    num_scheduled_tokens
+                ),
             )
         # LASER stats logger: snapshots the cumulative routing-stat device
         # counters (filled inside the captured step) and emits timestamped

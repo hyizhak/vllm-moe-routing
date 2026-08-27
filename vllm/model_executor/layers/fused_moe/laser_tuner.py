@@ -271,6 +271,15 @@ class LaserTunerConfig:
                 raise ValueError(
                     f"laser_tuner.strategy_arms must be unique, got {parsed}"
                 )
+            if any(decay is not None for (_, _, _, decay) in parsed) and all(
+                lam <= 0.0 for (lam, _, _, _) in parsed
+            ):
+                raise ValueError(
+                    "laser_tuner.strategy_arms sets load_decay but no arm "
+                    "sets a positive ema_lambda: the EMA term is never read, "
+                    "so the decay dimension is statically dead and would "
+                    "only split the bandit's statistics"
+                )
             kwargs["strategy_arms"] = tuple(parsed)
         config = cls(**kwargs)
         if config.interval_steps < 1:
@@ -311,11 +320,12 @@ class _ArmPosterior:
     measured arm must NOT flip back to the optimistic "unseen" state, or
     the policy degenerates into perpetual forced exploration."""
 
-    __slots__ = ("count", "wsum", "mean", "m2", "seen")
+    __slots__ = ("count", "wsum", "w2sum", "mean", "m2", "seen")
 
     def __init__(self) -> None:
         self.count = 0.0
         self.wsum = 0.0
+        self.w2sum = 0.0
         self.mean = 0.0
         self.m2 = 0.0
         self.seen = False
@@ -326,6 +336,7 @@ class _ArmPosterior:
         self.seen = True
         self.count += 1.0
         self.wsum += weight
+        self.w2sum += weight * weight
         delta = value - self.mean
         self.mean += (weight / self.wsum) * delta
         self.m2 += weight * delta * (value - self.mean)
@@ -333,13 +344,24 @@ class _ArmPosterior:
     def discount(self, gamma: float) -> None:
         self.count *= gamma
         self.wsum *= gamma
+        self.w2sum *= gamma * gamma
         self.m2 *= gamma
 
     def std_err(self) -> float:
         if self.count <= 0.0 or self.wsum <= 0.0:
             return 0.0
         variance = self.m2 / self.wsum
-        return math.sqrt(variance / self.count) if variance > 0.0 else 0.0
+        if variance <= 0.0:
+            return 0.0
+        # Token weights are skewed, so the raw step count overstates the
+        # information the samples carry; the Kish effective sample size
+        # (wsum^2 / w2sum) caps it. The discounted step count still drives
+        # re-exploration (it decays; the Kish ratio does not), so take the
+        # smaller of the two.
+        n_eff = self.count
+        if self.w2sum > 0.0:
+            n_eff = min(n_eff, (self.wsum * self.wsum) / self.w2sum)
+        return math.sqrt(variance / n_eff) if n_eff > 0.0 else 0.0
 
     def sample(self, rng: random.Random) -> float:
         # Only a never-observed arm is optimistically "unseen". A measured
@@ -411,11 +433,40 @@ class LaserTuner:
         self._round_robin = list(range(self._num_arms)) * int(
             config.round_robin_rounds
         )
+        # Runtime arm canonicalization (first epoch boundary, once layer
+        # capabilities are known): behaviorally identical arms are merged so
+        # forced exploration and the posteriors do not split their samples.
+        self._arm_alias = list(range(self._num_arms))
+        self._canonical_arm_ids = list(range(self._num_arms))
+        self._arms_canonicalized = False
+        # Per-context stateless-arm application: when every arm shares its
+        # stateful dimensions (ema_lambda, load_decay shape cross-step EMA
+        # state), the stateless ones (post-balance capacity, locality scale)
+        # can follow a per-context incumbent, re-applied on context flips.
+        # The per-(context, arm) posteriors already exist; this uses them
+        # instead of collapsing both contexts into one compromise arm.
+        # Disabled under TP-replicated routing: the flip decision is
+        # rank-local and only the global epoch decision is TP-broadcast.
+        stateful_dims = {(a.ema_lambda, a.load_decay) for a in self._arms}
+        self._per_ctx_capable = (
+            len(stateful_dims) == 1 and self._num_arms > 1
+        )
+        self._tp_replicated = False
+        self._ctx_incumbent: dict[int, int] = {}
+        # Arm whose STATELESS dims are live on the layers right now; equals
+        # _applied_arm except between per-context flips. Rewards attribute
+        # to the arm live during the measured step.
+        self._live_arm: int | None = None
         self._step = 0
         self._epoch = 0
         self._last_time: float | None = None
         self._prev_tokens = 0
         self._prev_reqs = 0
+        # Padded batch size of the upcoming step (0 = unknown): CUDA-graph
+        # padding means two batches in the same power-of-two bucket cost the
+        # same GPU time, so normalizing by the padded size removes that
+        # artificial within-bucket spread from the reward.
+        self._prev_padded = 0
         # Post-switch reward samples to discard (burn-in); set by _apply
         # whenever the applied arm actually changes.
         self._burn_in_remaining = 0
@@ -506,6 +557,8 @@ class LaserTuner:
                 "tuning would corrupt the combine"
             )
             return
+        if tp_size > 1:
+            self._tp_replicated = True
         if tp_size > 1 and not self.config.sync_tp:
             self._deactivate(
                 f"sync_tp is disabled but tp_size={tp_size}: TP-replicated "
@@ -575,6 +628,7 @@ class LaserTuner:
         self,
         num_scheduled_tokens: int,
         num_reqs: int | None = None,
+        padded_tokens: int | None = None,
     ) -> None:
         if not self._active:
             return
@@ -591,20 +645,51 @@ class LaserTuner:
         self._last_time = now
         self._prev_tokens = int(num_scheduled_tokens)
         self._prev_reqs = int(num_reqs) if num_reqs else 0
+        self._prev_padded = int(padded_tokens) if padded_tokens else 0
         self._step += 1
         warmup = self.config.warmup_steps
         if self._step >= warmup and (
             (self._step - warmup) % self.config.interval_steps == 0
         ):
             self._epoch_boundary()
+        # Per-context stateless dims: the upcoming step's context is known
+        # here (this call precedes the forward), so re-target the device
+        # buffers to the context's incumbent when it differs from what is
+        # live. Stateless dims carry no cross-step state, so flips need no
+        # burn-in; each fill_ is one tiny device write per layer, issued
+        # only when the incumbent actually changes.
+        if (
+            self._per_ctx_capable
+            and not self._tp_replicated
+            and self._applied_arm is not None
+            and not self._round_robin
+            and self._ctx_incumbent
+        ):
+            ctx = self._classify_context(
+                int(num_scheduled_tokens), self._prev_reqs
+            )
+            incumbent = self._ctx_incumbent.get(ctx)
+            if incumbent is not None and incumbent != self._live_arm:
+                self._apply_stateless(incumbent)
 
     def _record_reward(self, now: float) -> None:
         if self._last_time is None or self._prev_tokens <= 0:
             return
         tokens = self._prev_tokens
-        per_token = (now - self._last_time) / tokens
-        ctx = self._classify_context(tokens, self._prev_reqs)
-        key = (ctx, tokens.bit_length())
+        # CUDA-graph padding makes every batch in a capture bucket cost the
+        # same GPU time; dividing by the padded size (when the runner passed
+        # it) removes that artificial within-bucket spread, and the exact
+        # padded size doubles as the regime key. The posterior weight stays
+        # the REAL token count so the mean remains throughput-correct.
+        # Without a padded size, the legacy power-of-two bucketing applies.
+        if self._prev_padded > 0:
+            per_token = (now - self._last_time) / self._prev_padded
+            ctx = self._classify_context(tokens, self._prev_reqs)
+            key = (ctx, "pad", self._prev_padded)
+        else:
+            per_token = (now - self._last_time) / tokens
+            ctx = self._classify_context(tokens, self._prev_reqs)
+            key = (ctx, tokens.bit_length())
         window = self._baseline_windows.get(key)
         if window is None:
             window = deque(maxlen=_BASELINE_WINDOW)
@@ -639,11 +724,23 @@ class LaserTuner:
         # baseline (-1.0 = par), so samples taken at different batch sizes
         # are comparable and load drift cannot masquerade as arm quality.
         # Weight by token count so the posterior mean is the
-        # throughput-correct aggregate (see _ArmPosterior).
-        self._posterior(ctx, self._applied_arm).update(
+        # throughput-correct aggregate (see _ArmPosterior). Attribution goes
+        # to the arm whose stateless dims were LIVE during the measured step
+        # (== _applied_arm except between per-context flips).
+        reward_arm = (
+            self._live_arm if self._live_arm is not None else self._applied_arm
+        )
+        self._posterior(ctx, reward_arm).update(
             -per_token / baseline, float(tokens)
         )
-        self._ctx_weight[ctx] += 1.0
+        # Context share is weighted by the measured interval seconds — the
+        # context's actual share of wall time. Step-counting under-weighted
+        # prefill (few steps, far more work per step) toward the floor;
+        # token-counting over-weighted it (a single prefill burst's tokens
+        # out-mass hours of decode trickle and keep a stale context steering
+        # long after it stopped occurring). Time is the objective being
+        # optimized, so time is the share.
+        self._ctx_weight[ctx] += max(now - self._last_time, 0.0)
 
     def _classify_context(self, tokens: int, reqs: int) -> int:
         # Prefer tokens-per-request (robust to concurrency and speculative
@@ -671,6 +768,8 @@ class LaserTuner:
         if self._applied_arm is None and not self._layers:
             self._deactivate("no continuous-mode LASER layers registered")
             return
+        if not self._arms_canonicalized:
+            self._canonicalize_arms()
         gamma = self.config.discount
         for posterior in self._posteriors.values():
             posterior.discount(gamma)
@@ -680,8 +779,96 @@ class LaserTuner:
         arm_idx = self._choose()
         arm_idx = self._sync_decision(arm_idx)
         self._apply(arm_idx)
+        # Refresh the per-context incumbents once forced exploration is
+        # done: an independent Thompson draw per context from the same
+        # posteriors the global choice uses. Contexts with no samples keep
+        # no incumbent and follow the global arm.
+        if (
+            self._per_ctx_capable
+            and not self._tp_replicated
+            and not self._round_robin
+        ):
+            self._ctx_incumbent = {
+                ctx: self._choose_for_ctx(ctx)
+                for ctx, weight in self._ctx_weight.items()
+                if weight > 0.0
+            }
         self._epoch += 1
         self._log_epoch()
+
+    def _canonicalize_arms(self) -> None:
+        """Merge behaviorally identical arms once layer capabilities are
+        known. Three config shapes create distinct-looking arms that run
+        identically: a load_decay on a zero-lambda arm (the EMA is never
+        read), positive locality scales when no registered layer is
+        continuous (ordinal tiers treat any positive scale as 1.0), and any
+        lambda when no layer is continuous. Duplicates split the bandit's
+        samples and double forced exploration, so alias them."""
+        self._arms_canonicalized = True
+        layers = [ref() for ref in self._layers]
+        layers = [layer for layer in layers if layer is not None]
+        if not layers:
+            return
+        any_continuous = any(
+            bool(getattr(layer, "_laser_comm_cost_continuous", False))
+            for layer in layers
+        )
+        effective = []
+        for arm in self._arms:
+            lam = arm.ema_lambda if any_continuous else 0.0
+            decay = arm.load_decay if (any_continuous and lam > 0.0) else None
+            scale = arm.locality_scale
+            if not any_continuous and scale > 0.0:
+                scale = 1.0
+            effective.append(
+                (lam, arm.post_balance_capacity, scale, decay)
+            )
+        canonical: dict[tuple, int] = {}
+        alias = []
+        merged = []
+        for idx, key in enumerate(effective):
+            if key in canonical:
+                alias.append(canonical[key])
+                merged.append((idx, canonical[key]))
+            else:
+                canonical[key] = idx
+                alias.append(idx)
+        self._arm_alias = alias
+        self._canonical_arm_ids = sorted(canonical.values())
+        if merged:
+            self._round_robin = [
+                idx for idx in self._round_robin if alias[idx] == idx
+            ]
+            logger.warning(
+                "LASER tuner: %d arm(s) are behaviorally identical to an "
+                "earlier arm under the registered layers' capabilities and "
+                "were merged: %s",
+                len(merged),
+                ", ".join(
+                    f"{self._arm_label(dup)} -> {self._arm_label(keep)}"
+                    for dup, keep in merged
+                ),
+            )
+
+    def _choose_for_ctx(self, ctx: int) -> int:
+        optimistic = max(
+            (
+                p.mean
+                for (c, _), p in self._posteriors.items()
+                if c == ctx and p.seen
+            ),
+            default=0.0,
+        )
+        best_idx = self._applied_arm if self._applied_arm is not None else 0
+        best_score = -float("inf")
+        for arm_idx in self._canonical_arm_ids:
+            draw = self._posterior(ctx, arm_idx).sample(self._rng)
+            if math.isinf(draw):
+                draw = optimistic
+            if draw > best_score:
+                best_score = draw
+                best_idx = arm_idx
+        return best_idx
 
     def _choose(self) -> int:
         if self._round_robin:
@@ -723,9 +910,9 @@ class LaserTuner:
             )
             for ctx in active
         }
-        best_idx = 0
+        best_idx = self._canonical_arm_ids[0] if self._canonical_arm_ids else 0
         best_score = -float("inf")
-        for arm_idx in range(self._num_arms):
+        for arm_idx in self._canonical_arm_ids:
             score = 0.0
             for ctx, weight in active.items():
                 draw = self._posterior(ctx, arm_idx).sample(self._rng)
@@ -777,30 +964,42 @@ class LaserTuner:
 
     def _apply(self, arm_idx: int) -> None:
         arm = self._arms[arm_idx]
+        # At convergence Thompson mostly re-picks the incumbent; skip the
+        # per-layer buffer writes then (they are 1-4 setter calls times
+        # every registered layer, right before the forward). A per-context
+        # flip may have retargeted the stateless dims since the last epoch,
+        # so "unchanged" also requires the live arm to match. The weakref
+        # liveness sweep and the all-released deactivation below still run.
+        unchanged = (
+            arm_idx == self._applied_arm and arm_idx == self._live_arm
+        )
         alive = []
         for ref in self._layers:
             layer = ref()
             if layer is None:
                 continue
-            layer._laser_set_ema_weight(arm.ema_lambda)
-            if arm.post_balance_capacity is not None:
-                layer._laser_set_post_balance_capacity(
-                    arm.post_balance_capacity
-                )
-            if self._tunes_locality_scale and getattr(
-                layer, "_laser_locality_scale_tuned", False
-            ):
-                layer._laser_set_locality_scale(arm.locality_scale)
-            if self._tunes_ema_decay and getattr(
-                layer, "_laser_ema_decay_tuned", False
-            ):
-                # Arms without an explicit decay run the config decay, so
-                # a decay override never leaks across arms.
-                layer._laser_set_ema_decay(
-                    arm.load_decay
-                    if arm.load_decay is not None
-                    else float(getattr(layer, "_laser_config_ema_decay", 0.9))
-                )
+            if not unchanged:
+                layer._laser_set_ema_weight(arm.ema_lambda)
+                if arm.post_balance_capacity is not None:
+                    layer._laser_set_post_balance_capacity(
+                        arm.post_balance_capacity
+                    )
+                if self._tunes_locality_scale and getattr(
+                    layer, "_laser_locality_scale_tuned", False
+                ):
+                    layer._laser_set_locality_scale(arm.locality_scale)
+                if self._tunes_ema_decay and getattr(
+                    layer, "_laser_ema_decay_tuned", False
+                ):
+                    # Arms without an explicit decay run the config decay,
+                    # so a decay override never leaks across arms.
+                    layer._laser_set_ema_decay(
+                        arm.load_decay
+                        if arm.load_decay is not None
+                        else float(
+                            getattr(layer, "_laser_config_ema_decay", 0.9)
+                        )
+                    )
             alive.append(ref)
         self._layers = alive
         if not alive:
@@ -815,6 +1014,27 @@ class LaserTuner:
                 max(self.config.interval_steps - 1, 0),
             )
         self._applied_arm = arm_idx
+        self._live_arm = arm_idx
+
+    def _apply_stateless(self, arm_idx: int) -> None:
+        """Re-target only the stateless arm dimensions (post-balance
+        capacity, locality scale) for a per-context flip. The stateful dims
+        are identical across arms whenever this runs (see
+        _per_ctx_capable), so lambda/decay buffers are left untouched."""
+        arm = self._arms[arm_idx]
+        for ref in self._layers:
+            layer = ref()
+            if layer is None:
+                continue
+            if arm.post_balance_capacity is not None:
+                layer._laser_set_post_balance_capacity(
+                    arm.post_balance_capacity
+                )
+            if self._tunes_locality_scale and getattr(
+                layer, "_laser_locality_scale_tuned", False
+            ):
+                layer._laser_set_locality_scale(arm.locality_scale)
+        self._live_arm = arm_idx
 
     # ------------------------------------------------------------------
     # Logging
@@ -863,6 +1083,10 @@ class LaserTuner:
             "ctx_weight": {
                 _CTX_NAMES[ctx]: weight
                 for ctx, weight in self._ctx_weight.items()
+            },
+            "ctx_incumbent": {
+                _CTX_NAMES[ctx]: self._arm_label(arm)
+                for ctx, arm in sorted(self._ctx_incumbent.items())
             },
             "posteriors": {
                 f"{_CTX_NAMES[ctx]}/{self._arm_label(arm)}": {
