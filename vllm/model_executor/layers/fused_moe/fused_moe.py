@@ -69,7 +69,6 @@ def _laser_routing_kernel(
     token_owner_ranks_ptr,  # [M]
     select_noise_ptr,    # [M, E] (Selection Noise for Random Mode)
     subsample_noise_ptr, # [M, E] (Noise for M Choises)
-    # sort_noise_ptr,      # [M, E] (Noise for Sorting)
     out_weights_ptr,     # [M, K]
     out_indices_ptr,     # [M, K]
     counts_ptr,          # [E]
@@ -78,7 +77,6 @@ def _laser_routing_kernel(
     stride_logits_m, stride_logits_e,
     stride_sel_noise_m, stride_sel_noise_e,
     stride_sub_noise_m, stride_sub_noise_e,
-    # stride_sort_noise_m, stride_sort_noise_e,
     stride_out_m, stride_out_k,
     
     # Constants / Configs
@@ -221,11 +219,6 @@ def _laser_routing_kernel(
         else:
             locality_costs = tl.load(locality_costs_ptr + off_e, mask=mask_e, other=0.0)
 
-        # sort_noise_row = sort_noise_ptr + pid * stride_sort_noise_m
-        # sort_noise = tl.load(sort_noise_row + off_e * stride_sort_noise_e, mask=mask_e, other=0.0)
-        
-        # Score = Prob - (Load * Factor) - Noise
-        # neg_sort_key = probs - (loads * load_scale_factor) - sort_noise
         neg_sort_key = probs - (locality_costs * locality_penalty_scale)
         if not comm_cost_only:
             loads = tl.load(loads_ptr_base + off_e, mask=mask_e, other=0.0)

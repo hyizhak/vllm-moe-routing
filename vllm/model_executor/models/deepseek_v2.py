@@ -50,6 +50,8 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import SharedFusedMoE, SharedLaserMoE, LaserConfig
+from vllm.model_executor.layers.fused_moe.laser_model_config import (
+    laser_config_for_layer, parse_laser_configs)
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -1248,33 +1250,8 @@ class DeepseekV2Model(nn.Module):
         self.vocab_size = config.vocab_size
 
         # parse LASER config groups if any
-        if "laser_configs" in vllm_config.additional_config:
-            raw = vllm_config.additional_config["laser_configs"]
-
-            if not isinstance(raw, dict):
-                raise ValueError("laser_configs must be a dict of name → config_dict")
-
-            specific_configs = {}
-            shared_params = {}
-
-            for key, value in raw.items():
-                if isinstance(value, dict):
-                    specific_configs[key] = value
-                else:
-                    shared_params[key] = value
-
-            laser_configs = {}
-            for name, cfg_dict in specific_configs.items():
-                merged_kwargs = shared_params.copy()
-                merged_kwargs.update(cfg_dict)
-
-                try:
-                    laser_configs[name] = LaserConfig(**merged_kwargs)
-                except TypeError as e:
-                    raise TypeError(f"Error initializing LaserConfig for '{name}': {e}")
-
-            assert len(laser_configs) == 3, "Expected 3 LASER configs for early, middle, and final layers."
-
+        laser_configs = parse_laser_configs(vllm_config.additional_config)
+        if laser_configs is not None:
             self.laser_configs = laser_configs
 
         self.is_v32 = hasattr(config, "index_topk")
@@ -1300,20 +1277,11 @@ class DeepseekV2Model(nn.Module):
             self.embed_tokens = PPMissingLayer()
 
         def get_layer_config(prefix: str) -> LaserConfig | None:
-            if not hasattr(self, "laser_configs"):
-                return None
-            
-            try:
-                layer_idx = int(prefix.split(".")[-1])
-            except ValueError:
-                return None
-            
-            if layer_idx < config.num_hidden_layers // 6:
-                return self.laser_configs["early"]
-            elif layer_idx < 3 * config.num_hidden_layers // 5:
-                return self.laser_configs["middle"]
-            else:
-                return self.laser_configs["final"]
+            return laser_config_for_layer(
+                getattr(self, "laser_configs", None),
+                prefix,
+                config.num_hidden_layers,
+            )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,

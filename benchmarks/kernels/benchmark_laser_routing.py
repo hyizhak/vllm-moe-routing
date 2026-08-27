@@ -14,86 +14,25 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Callable
 
 import torch
-import torch.nn.functional as F
 from torch.profiler import ProfilerActivity, profile
 
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.fused_moe.fused_moe import _laser_routing_kernel
 from vllm.platforms import current_platform
 
-
-def laser_routing_reference(
-    gating_output: torch.Tensor,
-    loads: torch.Tensor,
-    locality_costs: torch.Tensor,
-    select_noise: torch.Tensor,
-    subsample_noise: torch.Tensor,
-    top_k: int,
-    max_candidates: int,
-    m_choices: int,
-    epsilon_high: float,
-    t_fix: float,
-    load_scale_factor: float,
-    locality_penalty_scale: float,
-    is_random_mode: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    probs = F.softmax(gating_output.float(), dim=-1)
-
-    base_weights, base_indices = torch.topk(probs, top_k, dim=-1)
-    topk_mass = base_weights.sum(dim=-1)
-    needs_laser = topk_mass < epsilon_high
-
-    threshold = base_weights[:, top_k - 1 : top_k] * t_fix
-    mask_t = probs >= threshold
-    mask_t.scatter_(1, base_indices, True)
-
-    candidate_scores = select_noise.float() if is_random_mode else probs
-    candidate_scores = candidate_scores.masked_fill(~mask_t, -float("inf"))
-    candidate_values, candidate_indices = torch.topk(
-        candidate_scores, k=max_candidates, dim=-1
-    )
-
-    subsample_scores = torch.gather(
-        subsample_noise.float(), 1, candidate_indices
-    )
-    subsample_scores = subsample_scores.masked_fill(
-        candidate_values == -float("inf"), -float("inf")
-    )
-    _, subset_local_indices = torch.topk(
-        subsample_scores, k=m_choices, dim=-1
-    )
-    subset_indices = torch.gather(candidate_indices, 1, subset_local_indices)
-
-    subset_mask = torch.zeros_like(mask_t)
-    subset_mask.scatter_(1, subset_indices, True)
-    subset_mask &= mask_t
-
-    sort_keys = (
-        loads.float().unsqueeze(0) * load_scale_factor
-        + locality_costs.float().unsqueeze(0) * locality_penalty_scale
-        - probs
-    )
-    sort_keys = sort_keys.masked_fill(~subset_mask, float("inf"))
-    _, laser_ids = torch.topk(sort_keys, top_k, dim=-1, largest=False)
-    laser_weights = torch.gather(probs, 1, laser_ids)
-
-    final_ids = torch.where(needs_laser.unsqueeze(1), laser_ids, base_indices)
-    final_weights = torch.where(
-        needs_laser.unsqueeze(1), laser_weights, base_weights
-    )
-
-    counts = torch.zeros(
-        gating_output.size(1), device=gating_output.device, dtype=torch.float32
-    )
-    flat_indices = final_ids.reshape(-1).to(torch.int64)
-    ones = torch.ones_like(flat_indices, dtype=torch.float32)
-    counts.scatter_add_(0, flat_indices, ones)
-
-    return final_weights.to(torch.float32), final_ids.to(torch.int32), counts
+# The canonical torch reference lives with the kernel tests so the benchmark
+# and the test suite can never drift apart. Note the shared version anchors
+# the t_fix threshold on s(1) by default (t_fix_use_topk_ref=False), matching
+# the kernel's default; the old local copy hardcoded the s(k) anchor.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from tests.kernels.moe.laser_reference import laser_routing_reference  # noqa: E402
 
 
 def benchmark(
@@ -157,6 +96,19 @@ def main() -> None:
     parser.add_argument("--load-scale-factor", type=float, default=1.0)
     parser.add_argument("--locality-penalty-scale", type=float, default=0.0)
     parser.add_argument("--locality-remote-fraction", type=float, default=0.0)
+    parser.add_argument(
+        "--freeze-top-slots",
+        type=int,
+        default=0,
+        help="Pin the leading top-k slots to native routing (CUDA backend "
+        "only; comm-tail pool rule).",
+    )
+    parser.add_argument(
+        "--locality-stratified-pool",
+        action="store_true",
+        help="Locality-stratified C-to-M pool cut (CUDA backend only; "
+        "comm-tail pool rule).",
+    )
     parser.add_argument("--dtype", choices=["float32", "float16", "bfloat16"],
                         default="bfloat16")
     parser.add_argument("--random-mode", action="store_true")
@@ -171,6 +123,17 @@ def main() -> None:
 
     if not current_platform.is_cuda() or not torch.cuda.is_available():
         raise RuntimeError("A CUDA device is required to benchmark LASER routing.")
+
+    pool_rules_active = args.freeze_top_slots > 0 or args.locality_stratified_pool
+    requested_backends = [
+        name.strip() for name in args.backends.split(",") if name.strip()
+    ]
+    if pool_rules_active and requested_backends != ["cuda"]:
+        raise ValueError(
+            "--freeze-top-slots/--locality-stratified-pool are implemented "
+            "only by the CUDA op; the triton and torch reference backends "
+            "would silently drop them. Pass --backends cuda."
+        )
 
     dtype = {
         "float32": torch.float32,
@@ -240,6 +203,8 @@ def main() -> None:
             load_scale_factor=args.load_scale_factor,
             locality_penalty_scale=args.locality_penalty_scale,
             is_random_mode=args.random_mode,
+            freeze_top_slots=args.freeze_top_slots,
+            locality_stratified_pool=args.locality_stratified_pool,
         )
 
     block_size = max(1 << (num_experts - 1).bit_length(), 128)
@@ -305,7 +270,6 @@ def main() -> None:
         "torch": run_torch,
     }
 
-    requested_backends = [name.strip() for name in args.backends.split(",") if name.strip()]
     for backend in requested_backends:
         if backend not in runners:
             raise ValueError(f"Unknown backend '{backend}'")
@@ -317,11 +281,16 @@ def main() -> None:
         torch.cuda.synchronize()
 
         weight_atol = 5e-4 if dtype == torch.float32 else 3e-3
-        ids_match = torch.equal(topk_ids, ref_ids)
-        counts_match = torch.equal(counts, ref_counts)
-        weights_match = torch.allclose(
-            topk_weights, ref_weights, atol=weight_atol, rtol=0
-        )
+        if pool_rules_active:
+            # The torch reference does not model the pool rules, so a
+            # mismatch is expected rather than a defect.
+            ids_match = counts_match = weights_match = None
+        else:
+            ids_match = torch.equal(topk_ids, ref_ids)
+            counts_match = torch.equal(counts, ref_counts)
+            weights_match = torch.allclose(
+                topk_weights, ref_weights, atol=weight_atol, rtol=0
+            )
 
         maybe_profile(backend, fn, args.profile_backend, args.profile_dir)
 
@@ -347,6 +316,8 @@ def main() -> None:
             "random_mode": args.random_mode,
             "locality_penalty_scale": args.locality_penalty_scale,
             "locality_remote_fraction": remote_fraction,
+            "freeze_top_slots": args.freeze_top_slots,
+            "locality_stratified_pool": args.locality_stratified_pool,
             "cuda_device": torch.cuda.get_device_name(0),
             "profile_dir": os.path.abspath(args.profile_dir) if args.profile_dir else None,
         },

@@ -46,8 +46,8 @@ Logs are written to `experiments/balancing_log/`, and plots to `experiments/plot
 
 **3) Candidate-pool diagnostics**
 
-When `enable_laser_logging` is on and the Python router runs, logs include
-per‑expert candidate inclusion counts and pair co‑occurrence counts. Plot them with:
+When the Python router runs, logs include per‑expert candidate inclusion
+counts and pair co‑occurrence counts. Plot them with:
 
 ```bash
 cd experiments
@@ -302,17 +302,6 @@ llm = LLM(
         }
     },
 )
-```
-
-**Optional logging**
-
-Add these keys alongside `laser_configs` inside `additional_config`.
-
-```json
-{
-  "enable_laser_logging": true,
-  "laser_log_file": "experiments/balancing_log/mixtral-gsm8k-laser-6-3_moe_chunked_log.jsonl"
-}
 ```
 
 ### Monitored tuner runs (timestamped routing stats + timeline figure)

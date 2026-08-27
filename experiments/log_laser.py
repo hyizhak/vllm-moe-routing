@@ -19,7 +19,6 @@ from utils.laser_common import (
     MODEL_ROUTING_CONFIGS as MODEL_CONFIGS,
     build_generation_laser_config as build_laser_config,
     select_model_config,
-    threshold_tag,
 )
 
 # ================= Global Configuration =================
@@ -402,48 +401,9 @@ def run_single_experiment(model_name: str,
         for stage in ("early", "middle", "final"):
             laser_config[stage]["t_fix"] = t_fix
     additional_config = dict(model_cfg.get("additional_config_base", {}))
-    t_fix_suffix = (
-        f"-tfix-{threshold_tag(t_fix)}"
-        if t_fix is not None and not pure_topk
-        else ""
-    )
-
-    if pure_topk:
-        log_filename = f"{model_name}-{dataset_key}-topk_moe_chunked_log.jsonl"
-    elif ema_load:
-        log_filename = (
-            f"{model_name}-{dataset_key}-laser-ema-load-"
-            f"{laser_config['max_candidates']}-{m_choices}{t_fix_suffix}"
-            "_moe_chunked_log.jsonl"
-        )
-    elif comm_cost_only:
-        log_filename = (
-            f"{model_name}-{dataset_key}-laser-comm-only-"
-            f"{laser_config['max_candidates']}-{m_choices}{t_fix_suffix}"
-            "_moe_chunked_log.jsonl"
-        )
-    elif enable_comm:
-        log_filename = (
-            f"{model_name}-{dataset_key}-laser-comm-"
-            f"{laser_config['max_candidates']}-{m_choices}{t_fix_suffix}"
-            "_moe_chunked_log.jsonl"
-        )
-    else:
-        log_filename = (
-            f"{model_name}-{dataset_key}-laser-"
-            f"{laser_config['max_candidates']}-{m_choices}{t_fix_suffix}"
-            "_moe_chunked_log.jsonl"
-        )
-
     additional_config.update({
         "laser_configs": laser_config,
-        "enable_laser_logging": True,
-        "laser_log_file": os.path.join(log_dir, log_filename),
     })
-
-    log_file = additional_config["laser_log_file"]
-    if os.path.exists(log_file):
-        os.remove(log_file)
 
     if nsys_profile:
         # These are inherited by spawned engine/DP processes. Nsight capture
