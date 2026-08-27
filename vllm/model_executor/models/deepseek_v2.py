@@ -235,6 +235,43 @@ class DeepseekSharedFusedMoE(SharedFusedMoE):
     disable_shared_experts_stream = True
 
 
+def _grouped_topk_override(num_experts: int) -> tuple[int, int] | None:
+    """Expert grouping imposed on checkpoints that ship without one.
+
+    VLLM_DEEPSEEK_GROUPED_TOPK="<n_group>,<topk_group>" routes the baseline
+    (non-LASER) arm through DeepSeek-V3-style node-limited grouped top-k:
+    experts split into ``n_group`` contiguous-id groups, each group scored by
+    the sum of its top-2 routing scores, and only the top ``topk_group``
+    groups keep their experts. Under EP's default contiguous ("linear")
+    placement, ``n_group == ep_size`` makes each group one EP rank, so
+    ``topk_group`` bounds every token's rank fan-out. A checkpoint without a
+    routing correction bias gets a zero one so this runs the fused noAuxTc
+    grouped-topk kernel, not the eager multi-launch chain.
+    """
+    raw = os.environ.get("VLLM_DEEPSEEK_GROUPED_TOPK")
+    if not raw:
+        return None
+    try:
+        n_group_str, topk_group_str = raw.split(",")
+        n_group, topk_group = int(n_group_str), int(topk_group_str)
+    except ValueError as exc:
+        raise ValueError(
+            "VLLM_DEEPSEEK_GROUPED_TOPK must be '<n_group>,<topk_group>' "
+            f"(e.g. '2,1'), got {raw!r}"
+        ) from exc
+    if not 1 <= topk_group <= n_group:
+        raise ValueError(
+            f"VLLM_DEEPSEEK_GROUPED_TOPK={raw!r}: need "
+            "1 <= topk_group <= n_group"
+        )
+    if num_experts % n_group != 0:
+        raise ValueError(
+            f"VLLM_DEEPSEEK_GROUPED_TOPK={raw!r}: n_group must divide the "
+            f"routed expert count ({num_experts})"
+        )
+    return n_group, topk_group
+
+
 class DeepseekV2MoE(nn.Module):
     def __init__(
         self,
@@ -314,6 +351,11 @@ class DeepseekV2MoE(nn.Module):
         self.laser_config = laser_config
 
         if self.laser_config:
+            if os.environ.get("VLLM_DEEPSEEK_GROUPED_TOPK"):
+                logger.warning_once(
+                    "VLLM_DEEPSEEK_GROUPED_TOPK is ignored on the LASER arm; "
+                    "grouped top-k applies only to the baseline FusedMoE path."
+                )
             self.experts = SharedLaserMoE(
                 shared_experts=self.shared_experts,
                 gate=self.gate,
@@ -342,6 +384,37 @@ class DeepseekV2MoE(nn.Module):
                 laser_config=self.laser_config,
             )
         else:
+            num_expert_group = getattr(config, "n_group", 1) or 1
+            topk_group = getattr(config, "topk_group", 1) or 1
+            e_score_correction_bias = self.gate.e_score_correction_bias
+            grouped_override = _grouped_topk_override(config.n_routed_experts)
+            if grouped_override is not None:
+                num_expert_group, topk_group = grouped_override
+                if num_expert_group > 1 and e_score_correction_bias is None:
+                    # grouped_topk only takes the fused noAuxTc kernel when a
+                    # correction bias exists; without one it drops to the
+                    # eager multi-launch chain, whose host cost would be
+                    # charged to the grouped arm. A zero bias leaves expert
+                    # selection unbiased and puts group scoring on the
+                    # kernel's top-2-sum (DeepSeek-V3 node-limited) form in
+                    # both the fused and eager implementations.
+                    # Model act dtype (not fp32): grouped_topk casts the
+                    # bias to the gating dtype every call, and a matching
+                    # dtype makes that a no-op instead of a per-layer
+                    # convert kernel.
+                    self.register_buffer(
+                        "imposed_grouped_topk_bias",
+                        torch.zeros(
+                            config.n_routed_experts,
+                            dtype=torch.get_default_dtype(),
+                        ),
+                        persistent=False,
+                    )
+                    e_score_correction_bias = self.imposed_grouped_topk_bias
+                logger.info_once(
+                    "Imposing grouped top-k via VLLM_DEEPSEEK_GROUPED_TOPK: "
+                    f"n_group={num_expert_group} topk_group={topk_group}"
+                )
             self.experts = DeepseekSharedFusedMoE(
                 shared_experts=self.shared_experts,
                 gate=self.gate,
@@ -357,11 +430,14 @@ class DeepseekV2MoE(nn.Module):
                 # kernel instead of the eager grouped chain (~6 launches per
                 # layer of host overhead in eager mode).
                 # VLLM_DEEPSEEK_FORCE_GROUPED_TOPK=1 restores the eager
-                # grouped path for A/B comparisons.
-                use_grouped_topk=(getattr(config, "n_group", 1) or 1) > 1
+                # grouped path for A/B comparisons, and
+                # VLLM_DEEPSEEK_GROUPED_TOPK="<n_group>,<topk_group>" imposes
+                # real groups on a group-less checkpoint
+                # (see _grouped_topk_override).
+                use_grouped_topk=num_expert_group > 1
                 or os.environ.get("VLLM_DEEPSEEK_FORCE_GROUPED_TOPK") == "1",
-                num_expert_group=getattr(config, "n_group", 1),
-                topk_group=getattr(config, "topk_group", 1),
+                num_expert_group=num_expert_group,
+                topk_group=topk_group,
                 prefix=f"{prefix}.experts",
                 scoring_func=getattr(config, "scoring_func", "softmax"),
                 # we do scaling outside, set factor to 1.0 to avoid double mul
@@ -369,7 +445,7 @@ class DeepseekV2MoE(nn.Module):
                 routed_scaling_factor=1.0
                 if not self.is_rocm_aiter_moe_enabled
                 else self.routed_scaling_factor,
-                e_score_correction_bias=self.gate.e_score_correction_bias,
+                e_score_correction_bias=e_score_correction_bias,
                 enable_eplb=self.enable_eplb,
                 num_redundant_experts=self.n_redundant_experts,
                 is_sequence_parallel=self.is_sequence_parallel,
