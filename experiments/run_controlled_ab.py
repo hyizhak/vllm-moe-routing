@@ -195,7 +195,7 @@ def parse_args() -> argparse.Namespace:
         "--laser-mode",
         "--router-variant",
         dest="laser_mode",
-        choices=("post-balance-only", "comm-only", "comm-tail"),
+        choices=("post-balance-only", "comm-only", "comm-tail", "grouped-topk"),
         default="comm-only",
         help=(
             "LASER load (post-balance-only, capacity factor 1.1), "
@@ -204,12 +204,34 @@ def parse_args() -> argparse.Namespace:
             "tail only: pins the strongest slots, widens the pool)."
         ),
     )
+    parser.add_argument(
+        "--grouped-topk-groups",
+        default=None,
+        help=(
+            "n_group,topk_group for --laser-mode grouped-topk "
+            "(default '<dp_size>,1': one group per EP rank)."
+        ),
+    )
     parser.add_argument("--t-fix", type=float, default=None)
     parser.add_argument(
         "--all2all-backend",
         default="deepep_low_latency",
         choices=("deepep_high_throughput", "deepep_low_latency"),
         help="DeepEP family; both reuse the same stats sidecar.",
+    )
+    parser.add_argument(
+        "--enable-eplb", action="store_true",
+        help="Enable vLLM EPLB (LPT placement + hottest-expert replication).",
+    )
+    parser.add_argument(
+        "--num-redundant-experts", type=int, default=0,
+        help="EPLB redundant physical experts. top-1/8: deepseek 8, qwen 16, "
+             "mixtral 2.",
+    )
+    parser.add_argument("--eplb-window-size", type=int, default=1000)
+    parser.add_argument(
+        "--eplb-step-interval", type=int, default=1_000_000_000,
+        help="Huge default = freeze placement (keeps replay step-identical).",
     )
     parser.add_argument(
         "--cudagraphs", choices=("auto", "on", "off"), default="auto",
@@ -318,6 +340,13 @@ def model_config(args: argparse.Namespace) -> dict:
     return cfg
 
 
+def grouped_topk_groups(args: argparse.Namespace) -> str:
+    """Group shape handed to the grouped-topk variant arm."""
+    if args.grouped_topk_groups:
+        return args.grouped_topk_groups
+    return f"{topology(args).dp_size},1"
+
+
 def laser_config_json(args: argparse.Namespace) -> str:
     cfg = model_config(args)
     common = cfg["laser_common_params"]
@@ -397,6 +426,11 @@ def write_manifest(args: argparse.Namespace) -> None:
         },
         "laser": {
             "mode": args.laser_mode,
+            "grouped_topk_groups": (
+                grouped_topk_groups(args)
+                if args.laser_mode == "grouped-topk"
+                else None
+            ),
             "max_candidates": (
                 args.laser_max_candidates
                 or model_config(args)["laser_common_params"]["max_candidates"]
@@ -730,12 +764,22 @@ def spawn_workers(
             "--all2all-backend",
             args.all2all_backend,
         ]
+        if getattr(args, "enable_eplb", False):
+            command += [
+                "--enable-eplb",
+                "--num-redundant-experts", str(args.num_redundant_experts),
+                "--eplb-window-size", str(args.eplb_window_size),
+                "--eplb-step-interval", str(args.eplb_step_interval),
+            ]
         if graphs_enabled(args):
             command.append("--cudagraphs")
         if stage in RECORD_STAGES:
             command += ["--recording-label", RECORD_STAGES[stage]]
         if laser:
-            command += ["--laser-config-json", laser_config_json(args)]
+            if args.laser_mode == "grouped-topk":
+                command += ["--grouped-topk", grouped_topk_groups(args)]
+            else:
+                command += ["--laser-config-json", laser_config_json(args)]
         if profile:
             command += [
                 "--profile",
@@ -822,6 +866,8 @@ def _node_driver_command(
         command += ["--laser-max-candidates", str(args.laser_max_candidates)]
     if args.laser_m_choices is not None:
         command += ["--laser-m-choices", str(args.laser_m_choices)]
+    if args.grouped_topk_groups is not None:
+        command += ["--grouped-topk-groups", args.grouped_topk_groups]
     if args.t_fix is not None:
         command += ["--t-fix", str(args.t_fix)]
     if args.post_balance_capacity_factor is not None:
@@ -833,6 +879,13 @@ def _node_driver_command(
         command.append("--no-nsys")
     if args.profile_attempt:
         command += ["--profile-attempt", args.profile_attempt]
+    if args.enable_eplb:
+        command += [
+            "--enable-eplb",
+            "--num-redundant-experts", str(args.num_redundant_experts),
+            "--eplb-window-size", str(args.eplb_window_size),
+            "--eplb-step-interval", str(args.eplb_step_interval),
+        ]
     return command
 
 

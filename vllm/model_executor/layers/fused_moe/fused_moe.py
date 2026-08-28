@@ -1450,42 +1450,59 @@ def eplb_map_to_physical_and_record(
     expert_load_view: torch.Tensor,
     logical_to_physical_map: torch.Tensor,
     logical_replica_count: torch.Tensor,
+    expert_map: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Map the logical expert ids to physical expert ids
     and record the expert load metrics.
 
-    This will select a pseudo-random replica for each logical expert.
-    Only used for EPLB.
+    When ``expert_map`` is provided the mapping is LOCALITY-AWARE: each
+    assignment is sent to the physical replica that lives on this rank when one
+    exists (``expert_map[physical_slot] != -1``), falling back to the
+    position-modulo replica otherwise. This is what makes a hot expert
+    replicated onto the token's rank actually serve it locally, so LASER's
+    locality routing and EPLB's replication compound instead of fighting. With
+    ``expert_map=None`` it keeps the legacy position-modulo (locality-blind)
+    replica pick.
 
     Args:
         topk_ids: The logical expert ids.
         expert_load_view: The expert load view.
         logical_to_physical_map: The logical to physical map.
         logical_replica_count: The logical replica count.
+        expert_map: Optional global->local physical map (-1 where not local);
+            enables local-copy dispatch.
 
     Returns:
         The physical expert ids.
     """
 
     # 1. Convert the logical expert ids to physical expert ids
-    # Directly select a random replica for each logical expert
-
     # In case `indices_type` is not `torch.long` or `torch.int`,
     # e.g. `torch.uint32` as required by dispatch/combine kernels
     topk_ids_long = topk_ids.long()
-    # Use (token position) modulo (replica count)
-    # to deterministically choose a replica
+    replica_rows = logical_to_physical_map[topk_ids_long]  # [..., max_replicas]
     replica_count = logical_replica_count[topk_ids_long]
-    # Flatten-position based index, reshaped back to `topk_ids` shape
+    # Position-modulo fallback replica index (locality-blind).
     pos_indices = torch.arange(
         topk_ids.numel(), device=topk_ids.device, dtype=torch.long
     ).reshape_as(topk_ids)
-    # Compute pseudo-random indices by modulo
-    replica_indices = (pos_indices % replica_count).unsqueeze(-1)
-    physical_ids = (
-        logical_to_physical_map[topk_ids_long].gather(-1, replica_indices).squeeze(-1)
-    )
+    replica_indices = pos_indices % replica_count
+
+    if expert_map is not None:
+        # Prefer the replica slot local to this rank (expert_map != -1). The
+        # padding entries in replica_rows are -1; clamp before the gather so the
+        # lookup is in-bounds, and mask them out of "is local".
+        valid = replica_rows >= 0
+        safe_slots = replica_rows.clamp(min=0)
+        slot_is_local = valid & (expert_map[safe_slots] != -1)
+        has_local = slot_is_local.any(dim=-1)
+        local_idx = torch.argmax(slot_is_local.to(torch.int8), dim=-1)
+        replica_indices = torch.where(has_local, local_idx, replica_indices)
+
+    physical_ids = replica_rows.gather(
+        -1, replica_indices.unsqueeze(-1)
+    ).squeeze(-1)
 
     topk_ids = physical_ids
 
