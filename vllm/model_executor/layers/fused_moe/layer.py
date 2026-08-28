@@ -4487,7 +4487,24 @@ class LaserRoutingMixin:
                 device=device,
             )
 
-        expected_load_per_expert = (M * topk) / self.global_num_experts
+        # EPLB: gating_output and topk are over the E LOGICAL experts, but the
+        # per-expert buffers above are sized to the PHYSICAL count
+        # (global_num_experts = logical + redundant). LASER routes logical; the
+        # logical->physical expansion happens afterwards in
+        # eplb_map_to_physical_and_record. Use the logical [:E] views so the
+        # kernel and the generic sort stay E-consistent with gating_output.
+        # No-op without EPLB, where E == global_num_experts.
+        if E < self.global_num_experts:
+            locality_costs = locality_costs[:E]
+            expert_locality_ranks = expert_locality_ranks[:E]
+            loads_for_kernel = loads_for_kernel[:E]
+            chunk_counts = chunk_counts[:E]
+            if working_loads is not None:
+                working_loads = working_loads[:E]
+            if not comm_cost_only:
+                normalized_loads = normalized_loads[:E]
+
+        expected_load_per_expert = (M * topk) / E
         if self._laser_comm_cost_continuous:
             # Continuous integrated system cost: the per-expert cost
             # values are quantized buckets round(raw / cost_quantum) of
