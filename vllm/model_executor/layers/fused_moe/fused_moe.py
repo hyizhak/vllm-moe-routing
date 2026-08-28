@@ -1451,6 +1451,7 @@ def eplb_map_to_physical_and_record(
     logical_to_physical_map: torch.Tensor,
     logical_replica_count: torch.Tensor,
     expert_map: torch.Tensor | None = None,
+    ep_rank: int | None = None,
 ) -> torch.Tensor:
     """
     Map the logical expert ids to physical expert ids
@@ -1483,7 +1484,8 @@ def eplb_map_to_physical_and_record(
     topk_ids_long = topk_ids.long()
     replica_rows = logical_to_physical_map[topk_ids_long]  # [..., max_replicas]
     replica_count = logical_replica_count[topk_ids_long]
-    # Position-modulo fallback replica index (locality-blind).
+    # Position-modulo fallback replica index (locality-blind); used only when
+    # expert_map is None (no local-copy dispatch).
     pos_indices = torch.arange(
         topk_ids.numel(), device=topk_ids.device, dtype=torch.long
     ).reshape_as(topk_ids)
@@ -1498,7 +1500,28 @@ def eplb_map_to_physical_and_record(
         slot_is_local = valid & (expert_map[safe_slots] != -1)
         has_local = slot_is_local.any(dim=-1)
         local_idx = torch.argmax(slot_is_local.to(torch.int8), dim=-1)
-        replica_indices = torch.where(has_local, local_idx, replica_indices)
+        # Non-local fallback: OWNER-RANK-based replica pick (ep_rank % count),
+        # not token position. It is deterministic per (rank, logical expert), so
+        # LASER post-balancing's per-expert rank-load attribution can match this
+        # dispatch EXACTLY at any EP size -- position-modulo varies per token and
+        # cannot be expressed in that per-expert owner map, which is what
+        # mis-attributes a replicated expert's non-local load at EP>2 (it lands on
+        # the lowest-index replica in pb's view but is sprayed across replicas
+        # here). Owner-based still spreads that load across replicas as the owner
+        # rank varies. ep_rank is passed as a compile-time constant on the
+        # modular/unquantized paths (no per-forward reduction); callers that don't
+        # thread it recover it from the contiguous local-slot block expert_map
+        # marks (slot g on rank g // num_local_physical) so every EPLB path stays
+        # dispatch/pb-consistent.
+        if ep_rank is None:
+            local_slots = expert_map != -1
+            ep_rank = torch.div(
+                torch.argmax(local_slots.to(torch.int8)),
+                local_slots.sum().clamp(min=1),
+                rounding_mode="floor",
+            )
+        owner_idx = ep_rank % replica_count.clamp(min=1)
+        replica_indices = torch.where(has_local, local_idx, owner_idx)
 
     physical_ids = replica_rows.gather(
         -1, replica_indices.unsqueeze(-1)

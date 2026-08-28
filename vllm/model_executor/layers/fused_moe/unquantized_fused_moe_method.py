@@ -373,6 +373,10 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
             expert_load_view=expert_load_view,
             logical_to_physical_map=logical_to_physical_map,
             logical_replica_count=logical_replica_count,
+            # Owner rank as a compile-time constant so LASER post-balancing's
+            # per-expert rank-load attribution matches the EPLB physical dispatch
+            # at any EP size (owner-based replica pick); no per-forward reduction.
+            ep_rank=layer.ep_rank,
             global_num_experts=global_num_experts,
             zero_expert_num=zero_expert_num,
             zero_expert_type=zero_expert_type,

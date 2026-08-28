@@ -94,6 +94,8 @@ else:
         expert_load_view: torch.Tensor,
         logical_to_physical_map: torch.Tensor,
         logical_replica_count: torch.Tensor,
+        expert_map: torch.Tensor | None = None,
+        ep_rank: int | None = None,
     ) -> torch.Tensor:
         # CPU fallback: no EPLB so just return as is
         return topk_ids
@@ -1629,6 +1631,7 @@ class FusedMoE(CustomOp):
         expert_load_view: torch.Tensor | None = None,
         logical_to_physical_map: torch.Tensor | None = None,
         logical_replica_count: torch.Tensor | None = None,
+        ep_rank: int | None = None,
         global_num_experts: int | None = None,
         zero_expert_num: int | None = None,
         zero_expert_type: str | None = None,
@@ -1728,6 +1731,9 @@ class FusedMoE(CustomOp):
                 # this rank when one exists, so LASER's locality routing and
                 # EPLB replication compound. expert_map marks local slots.
                 expert_map=expert_map,
+                # Constant owner rank -> owner-based non-local replica pick that
+                # LASER post-balancing can attribute exactly (see the dispatch).
+                ep_rank=ep_rank,
             )
 
         if (indices_type is not None) and topk_ids.dtype != indices_type:
@@ -2984,27 +2990,45 @@ class LaserRoutingMixin:
         pb_replica_mask = self._laser_expert_replica_rank_mask(
             ep_owner_ranks.device
         )
-        if pb_replica_mask is not None:
+        l2p = getattr(self, "logical_to_physical_map", None)
+        if pb_replica_mask is not None and l2p is not None:
             # EPLB: attribute each logical expert's load to the replica rank its
-            # tokens actually reach. In a DeepEP pb launch every token is owned
-            # by this rank; with locality-aware replica selection its dispatch
-            # goes to the LOCAL replica when one exists, else the closest (here
-            # lowest-index) replica. Feeding that resolved owner to the
-            # already-in-kernel rank-load count (laserPostBalanceCount) makes it
-            # multi-owner-correct with no kernel change -- each assignment
-            # resolves to exactly one physical replica. Pair with locality-aware
-            # eplb_map_to_physical_and_record so the estimate matches dispatch.
-            n = pb_replica_mask.shape[0]
+            # tokens actually reach. Every token in a pb launch is owned by this
+            # rank; its dispatch goes to the LOCAL replica when one exists, else
+            # to the OWNER-RANK-based replica (ep_rank % count) that
+            # eplb_map_to_physical_and_record picks. Indexing logical_to_physical_map
+            # the SAME way makes this per-expert owner map match dispatch EXACTLY
+            # at any EP size. The old lowest-index (argmax) fallback mis-attributed
+            # a replicated expert's non-local load at EP>2 -- dispatch sprays it
+            # across replicas, so pb saw a phantom imbalance and shed against
+            # reality (validated: it made actual rank imbalance WORSE at EP>=4).
+            # Feeding the matched owner to the in-kernel rank-load count
+            # (laserPostBalanceCount) keeps pb correct with no kernel change.
+            device = ep_owner_ranks.device
+            ep_size = max(int(getattr(self, "ep_size", 1)), 1)
+            num_local = max(int(self.global_num_experts) // ep_size, 1)
             my_rank = int(getattr(self, "ep_rank", 0))
-            first_replica = torch.argmax(
-                pb_replica_mask.to(torch.int8), dim=1
-            ).to(dtype=ep_owner_ranks.dtype)
+            l2p_dev = l2p.to(device=device, dtype=torch.long)
+            n = l2p_dev.shape[0]
+            # Valid replica slots are packed at the front of each row (phyrank
+            # order), so ep_rank % count indexes a valid slot -- the same slot
+            # dispatch's replica_indices selects for the non-local case.
+            count = (l2p_dev >= 0).sum(dim=1).clamp(min=1)
+            owner_idx = torch.remainder(
+                torch.full_like(count, my_rank), count
+            )
+            chosen_slot = l2p_dev.gather(
+                1, owner_idx.unsqueeze(1)
+            ).squeeze(1).clamp(min=0)
+            chosen_rank = torch.div(
+                chosen_slot, num_local, rounding_mode="floor"
+            ).clamp(max=ep_size - 1)
             has_local = pb_replica_mask[:, my_rank]
             resolved = torch.where(
                 has_local,
-                torch.full_like(first_replica, my_rank),
-                first_replica,
-            )
+                torch.full_like(chosen_rank, my_rank),
+                chosen_rank,
+            ).to(dtype=ep_owner_ranks.dtype)
             ep_owner_ranks = ep_owner_ranks.clone()
             ep_owner_ranks[:n] = resolved
         # VLLM_LASER_PB_VIRTUAL_RANKS: pretend the experts are spread over N
