@@ -123,7 +123,18 @@ CASES = [
     (ni.LOC_COMPUTE, "fused_moe_kernel", ni.EXPERT, "expert_gemm"),
     (ni.LOC_COMPUTE, "void vllm::act_and_mul_kernel<c10::BFloat16, silu>", ni.EXPERT, "expert_activation"),
     (ni.LOC_COMPUTE, "void vllm::moe::moe_align_block_size_small_batch_expert_kernel<long>", ni.OTHER_MOE, "moe_glue_compute"),
-    (ni.LOC_COMPUTE, "void at::native::reduce_kernel<sum...>", ni.OTHER_MOE, "moe_glue_compute"),
+    # BatchedTritonExperts (DeepEP low-latency decode path). Named rules --
+    # not the catch-all -- must claim these; they are the dominant kernel of
+    # every LL trace.
+    (ni.LOC_COMPUTE, "batched_triton_kernel", ni.EXPERT, "expert_gemm"),
+    (ni.LOC_COMPUTE, "expert_triton_kernel", ni.EXPERT, "expert_gemm"),
+    # Default-to-compute: an unrecognised kernel inside the compute phase is
+    # expert work, and lands in its own group so the audit map still shows
+    # that only the catch-all matched it.
+    (ni.LOC_COMPUTE, "void at::native::reduce_kernel<sum...>", ni.EXPERT, "expert_other"),
+    # ... but non-kernel ops are still glue, never compute.
+    (ni.LOC_COMPUTE, "memcpy", ni.OTHER_MOE, "moe_glue_compute"),
+    (ni.LOC_COMPUTE, "memset", ni.OTHER_MOE, "moe_glue_compute"),
     (ni.LOC_STEP, "void at::native::sbtopk::gatherTopK<c10::BFloat16, ...>", ni.OTHER_MOE, "moe_routing"),
     # Mixtral's gating softmax lives in the vllm::moe namespace and must be
     # MoE-classified (glue) so it never leaks into the attention signature.
@@ -152,6 +163,33 @@ def test_classification(location, name, coarse, group):
     classifier = ni.KernelClassifier()
     got_coarse, got_group, _ = classifier.classify(location, name)
     assert (got_coarse, got_group) == (coarse, group)
+
+
+def test_named_rules_claim_the_expert_kernels():
+    """The expert kernel of each path must be matched by name, not defaulted.
+
+    ``batched_triton_kernel`` reached 4.9e6 ms of corpus GPU time while the
+    catch-all was silently absorbing it, so guard both expert paths here:
+    DeepEP HT runs TritonExperts (``fused_moe_kernel``) and DeepEP LL runs
+    BatchedTritonExperts (``batched_triton_kernel``).
+    """
+    classifier = ni.KernelClassifier()
+    for name in ("fused_moe_kernel", "batched_triton_kernel"):
+        coarse, group, _ = classifier.classify(ni.LOC_COMPUTE, name)
+        assert (coarse, group) == (ni.EXPERT, "expert_gemm")
+        classifier.record(ni.LOC_COMPUTE, name, 1_000)
+    assert classifier.defaulted == {}
+
+
+def test_defaulted_tracks_catch_all_hits():
+    classifier = ni.KernelClassifier()
+    classifier.record(ni.LOC_COMPUTE, "fused_moe_kernel", 100)
+    classifier.record(ni.LOC_COMPUTE, "some_unknown_kernel", 250)
+    classifier.record(ni.LOC_COMPUTE, "some_unknown_kernel", 250)
+    # Every location has a catch-all, so nothing is ever "unclassified";
+    # `defaulted` is the diagnostic that actually fires.
+    assert classifier.unmatched == {}
+    assert classifier.defaulted == {(ni.LOC_COMPUTE, "some_unknown_kernel"): [2, 500]}
 
 
 def test_deep_ep_interstice_is_comm_not_dummy():
@@ -186,8 +224,9 @@ def test_mapping_report_records_observations():
 # ---------------------------------------------------------------------------
 
 
-def _op(start, end, stream, tid, api_start, name, kind="kernel", extra=0, node=None):
-    return (start, end, stream, tid, api_start, name, kind, extra, node)
+def _op(start, end, stream, tid, api_start, name, kind="kernel", extra=0, node=None,
+        device=0):
+    return (start, end, stream, tid, api_start, name, kind, extra, node, device)
 
 
 def _synthetic_trace():
@@ -434,3 +473,156 @@ def test_align_sidecar():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def _two_device_trace():
+    """One pid, one thread, driving two GPUs with temporally coincident work.
+
+    DeepEP comm runs on device 0 over [1000, 1600); an expert GEMM runs on
+    device 1 over [1300, 1500). They never share a GPU, so neither rank may
+    report comm/compute overlap -- unioning the two devices into one rank
+    would invent 200 ns of it.
+    """
+    trace = ni.RawTrace(sqlite_path="synthetic-2dev")
+    tid, pid = 7, 42
+    trace.steps = {(pid, tid): [(1000, 2000, 32)]}
+    trace.phases = {
+        (pid, tid): [
+            (1100, 1200, "dispatch", "L0"),
+            (1250, 1350, "compute", "L0"),
+        ]
+    }
+    ops = [
+        _op(1000, 1600, 1, tid, 1150, "void deep_ep::intranode::dispatch<x>",
+            device=0),
+        _op(1300, 1500, 2, tid, 1300, "fused_moe_kernel", device=1),
+    ]
+    trace.ops_by_pid = {pid: sorted(ops, key=lambda o: o[0])}
+    return trace
+
+
+def test_devices_are_not_unioned_into_one_rank():
+    tables, _ = ni.build_step_tables(_two_device_trace())
+    assert sorted(tables) == ["pid42.tid7.dev0", "pid42.tid7.dev1"]
+    assert {t.device_id for t in tables.values()} == {0, 1}
+
+    dev0 = tables["pid42.tid7.dev0"].records[0].derived()
+    dev1 = tables["pid42.tid7.dev1"].records[0].derived()
+    # Device 0 holds only the comm kernel, device 1 only the expert kernel.
+    assert (dev0["comm_active"], dev0["compute_active"]) == (600, 0)
+    assert (dev1["comm_active"], dev1["compute_active"]) == (0, 200)
+    # Neither may claim overlap: the kernels ran on different GPUs.
+    assert dev0["comm_compute_overlap"] == 0
+    assert dev1["comm_compute_overlap"] == 0
+    for table in tables.values():
+        assert table.assertion_errors == []
+
+
+def test_single_device_keeps_the_plain_tag():
+    """The common case must not churn rank tags in stored analyses."""
+    tables, _ = ni.build_step_tables(_synthetic_trace())
+    assert list(tables) == ["pid42.tid7"]
+    assert tables["pid42.tid7"].device_id == 0
+
+
+# ---------------------------------------------------------------------------
+# Graph-node label persistence and coverage reporting.
+# ---------------------------------------------------------------------------
+
+
+def _minimal_graph_sqlite(path, node_id=555, with_graph_table=False,
+                          kernel_name="batched_triton_kernel"):
+    """Smallest sqlite load_raw_trace will ingest: one graph kernel in a step."""
+    import sqlite3 as _sq
+
+    con = _sq.connect(str(path))
+    con.executescript(
+        """
+        CREATE TABLE StringIds (id INTEGER, value TEXT);
+        CREATE TABLE NVTX_EVENTS (start INT, end INT, eventType INT, text TEXT,
+                                  globalTid INT, textId INT);
+        CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (start INT, end INT,
+                                  globalTid INT, correlationId INT, nameId INT);
+        CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (start INT, end INT, streamId INT,
+                                  globalPid INT, correlationId INT, graphNodeId INT,
+                                  deviceId INT, demangledName INT,
+                                  gridX INT, gridY INT, gridZ INT);
+        """
+    )
+    gtid = (42 << 24) | 7  # _pid_of/_serialized_tid split on the 24-bit boundary
+    con.execute("INSERT INTO StringIds VALUES (1, 'cudaGraphLaunch')")
+    con.execute("INSERT INTO StringIds VALUES (2, ?)", (kernel_name,))
+    con.execute(
+        "INSERT INTO NVTX_EVENTS VALUES (1000, 2000, 0,"
+        " 'vllm_moe_step|tokens=32', ?, NULL)",
+        (gtid,),
+    )
+    con.execute(
+        "INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (1100, 1110, ?, 9, 1)",
+        (gtid,),
+    )
+    con.execute(
+        "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL"
+        " VALUES (1200, 1400, 7, ?, 9, ?, 0, 2, 1, 1, 1)",
+        (gtid, node_id),
+    )
+    con.commit()
+    con.close()
+
+
+def test_graph_label_coverage_counts_labelled_nodes(tmp_path):
+    db = tmp_path / "trace.2.sqlite"
+    _minimal_graph_sqlite(db, node_id=555)
+    pid = ni._pid_of((42 << 24) | 7)
+
+    unlabelled = ni.load_raw_trace(db)
+    assert unlabelled.graph_ops == 1
+    assert unlabelled.graph_ops_labelled == 0
+
+    labelled = ni.load_raw_trace(db, {(pid, 555): ("compute", "L0")})
+    assert labelled.graph_ops == 1
+    assert labelled.graph_ops_labelled == 1
+
+    # The metric that gates the DEGRADED warning is the MoE-only one.
+    assert (unlabelled.graph_moe_ops, unlabelled.graph_moe_ops_unlabelled) == (1, 1)
+    assert (labelled.graph_moe_ops, labelled.graph_moe_ops_unlabelled) == (1, 0)
+
+
+def test_unlabelled_non_moe_graph_op_is_not_stranded(tmp_path):
+    """Attention/norm graph nodes sit in no MoE phase and never carry a label.
+
+    Gating on overall label coverage called a perfectly good trace degraded --
+    at bs32 the non-MoE graph nodes outnumbered the MoE ones roughly 6:1, so
+    coverage read 39% on a run whose every deep_ep and expert kernel was
+    correctly placed. Only stranded MoE ops count.
+    """
+    db = tmp_path / "trace.2.sqlite"
+    _minimal_graph_sqlite(
+        db, node_id=777, kernel_name="void flash::flash_fwd_splitkv_kernel<x>"
+    )
+    trace = ni.load_raw_trace(db)
+    assert trace.graph_ops == 1
+    assert trace.graph_ops_labelled == 0     # unlabelled...
+    assert trace.graph_moe_ops == 0          # ...but not MoE, so not stranded
+    assert trace.graph_moe_ops_unlabelled == 0
+
+
+def test_unlabelled_graph_op_degrades_to_step_location(tmp_path):
+    """The failure the coverage warning exists to catch."""
+    db = tmp_path / "trace.2.sqlite"
+    _minimal_graph_sqlite(db, node_id=555)
+    pid = ni._pid_of((42 << 24) | 7)
+
+    _, without = ni.build_step_tables(ni.load_raw_trace(db))
+    assert [
+        (o[0], o[3]) for o in
+        [(loc, nm, co, gp) for (loc, nm, co, gp) in without.observed]
+    ] == [("step", "moe_glue_step")]
+
+    _, with_labels = ni.build_step_tables(
+        ni.load_raw_trace(db, {(pid, 555): ("compute", "L0")})
+    )
+    assert [
+        (o[0], o[3]) for o in
+        [(loc, nm, co, gp) for (loc, nm, co, gp) in with_labels.observed]
+    ] == [("compute", "expert_gemm")]

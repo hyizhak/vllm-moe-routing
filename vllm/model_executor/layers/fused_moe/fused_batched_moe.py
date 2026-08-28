@@ -931,6 +931,10 @@ class BatchedTritonExperts(mk.FusedMoEPermuteExpertsUnpermute):
             config_dtype,
             max_num_tokens,
             block_shape=self.block_shape,
+            # This kernel's optimum differs from the contiguous fused_experts
+            # kernel at the same (E, N); prefer batched-tuned configs, falling
+            # back to the contiguous file when none exist.
+            batched=True,
         )
 
         if hidden_states.dtype == torch.bfloat16:

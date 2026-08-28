@@ -130,3 +130,22 @@ def router_mode_slug(laser_mode: str) -> str:
             f"unsupported controlled profiling mode {laser_mode!r}; "
             f"choose from {sorted(names)}"
         ) from exc
+
+
+# Backends whose MoE dispatch/combine move a fixed quantum of tokens per launch
+# rather than the whole batch. This MUST mirror
+# ``vllm.config.parallel.ParallelConfig.BATCHED_DP_MOE_BACKENDS``; it is
+# duplicated rather than imported because the worker has to decide before vllm
+# is imported (VLLM_MOE_DP_CHUNK_SIZE is read at class-definition time). The
+# mirror is enforced by
+# tests/test_controlled_profile.py::test_batched_dp_backends_mirror_vllm.
+BATCHED_DP_MOE_BACKENDS: tuple[str, ...] = ("deepep_low_latency",)
+
+
+def uses_batched_dp_moe(all2all_backend: str, dp_size: int) -> bool:
+    """``ParallelConfig.use_batched_dp_moe`` for the controlled-profile worker.
+
+    The worker always enables expert parallelism, so only the backend and the
+    DP size are left to check.
+    """
+    return all2all_backend in BATCHED_DP_MOE_BACKENDS and dp_size > 1
