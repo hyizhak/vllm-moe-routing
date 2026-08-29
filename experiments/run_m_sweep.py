@@ -71,6 +71,8 @@ MODE_CHOICES = (
     "load",
     "comm",
     "comm-only",
+    "comm-tail",
+    "comm-tail-pb",
     "ema-load",
     "post-balance",
     "post-balance-only",
@@ -80,7 +82,9 @@ MODE_CHOICES = (
 
 # Modes that require the comm-only single-launch CUDA fast path (and real EP)
 # for post-balancing to take effect.
-POST_BALANCE_MODES = frozenset({"post-balance", "post-balance-only", "tuner"})
+POST_BALANCE_MODES = frozenset(
+    {"post-balance", "post-balance-only", "tuner", "comm-tail-pb"}
+)
 
 # Total expert counts (not the LASER-shortlisted max_candidates) for models
 # covered by the all-expert local-routing oracle, i.e.
@@ -286,6 +290,10 @@ def base_assignment_mode(mode: str) -> str:
     top-k assignment and ignores this)."""
     if mode in ("post-balance", "post-balance-only", "tuner"):
         return "comm-only"
+    if mode == "comm-tail-pb":
+        # pb layered on the comm-tail assignment; comm-tail is itself a
+        # comm_cost_only fast-path mode, so the pb stage composes.
+        return "comm-tail"
     return mode
 
 
@@ -1942,11 +1950,12 @@ def main() -> None:
                 locality_bias=args.locality_bias,
                 chunk_size=args.laser_chunk_size,
                 load_decay=args.load_decay,
-                post_balance=(args.mode == "post-balance"),
+                post_balance=(args.mode in ("post-balance", "comm-tail-pb")),
                 post_balance_only=(args.mode == "post-balance-only"),
                 post_balance_capacity_factor=(
                     args.post_balance_capacity_factor
-                    if args.mode in ("post-balance", "post-balance-only")
+                    if args.mode
+                    in ("post-balance", "post-balance-only", "comm-tail-pb")
                     else None
                 ),
                 comm_cost_tiers=comm_cost_tiers,

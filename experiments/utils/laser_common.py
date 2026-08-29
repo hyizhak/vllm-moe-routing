@@ -271,6 +271,13 @@ LASER_MODE_CONFIG = {
         "label_prefix": "TopK+CommTail",
         "filename_tag": "_comm_tail",
     },
+    # comm-tail assignment plus the hard EP-rank post-balancing stage — the
+    # combined arm (experiment_plan.md E6): bytes via comm-tail, skew via pb.
+    "comm-tail-pb": {
+        "folder_prefix": "laser-comm-tail-pb",
+        "label_prefix": "CommTail+PB",
+        "filename_tag": "_comm_tail_pb",
+    },
     # Comm-only base with the online tuner (additional_config["laser_tuner"])
     # picking post-balance on/off per decode/prefill context.
     "tuner": {
