@@ -63,6 +63,21 @@ def cell(d, which):
 def pct(a, b):
     return (b - a) / a * 100
 
+def cell_dir(v):
+    """The cell directory for variant `v`, whatever campaign tree this is.
+
+    Cell names carry their provenance -- deepseek-gsm8k-bs256-m22-comm-tail --
+    so globbing for the variant suffix lets one report serve the gsm8k and
+    HumanEval trees, and lets the CSV say which dataset each row was measured
+    on instead of leaving that to a write-up's prose.
+    """
+    # Require the paired analysis: a campaign tree also holds side runs named
+    # after the same variant (certify-comm-only and friends) that never went
+    # through the A/B stages.
+    matches = sorted(p for p in root.glob(f"*-{v}")
+                     if (p / "analysis" / "summary.json").exists())
+    return matches[0] if matches else None
+
 hdr = (f"{'variant':11}{'dir':5}{'n':5}{'prefill A/B ms':18}"
        f"{'MoE med A->B ms':20}{'dMoE':8}{'dStep':8}{'dComm':8}")
 print("\n" + hdr)
@@ -70,10 +85,11 @@ print("-" * len(hdr))
 summary = {}
 csv_rows = []
 for v in variants:
-    d = root / f"deepseek-gsm8k-bs256-m22-{v}"
-    if not d.exists():
+    d = cell_dir(v)
+    if d is None:
         print(f"{v:11} (missing)")
         continue
+    model, dataset = d.name.split("-")[:2]
     for which, lbl in (("analysis", "fwd"), ("analysis_reversed", "rev")):
         c = cell(d, which)
         dm = pct(c["A_moe_med"], c["B_moe_med"])
@@ -81,6 +97,7 @@ for v in variants:
         dc = pct(c["A_comm_med"], c["B_comm_med"])
         summary.setdefault(v, []).append((dm, ds, dc))
         csv_rows.append({
+            "model": model, "dataset": dataset,
             "variant": v, "direction": lbl, "decode_steps": c["A_n"],
             "moe_med_base_ms": round(c["A_moe_med"], 3),
             "moe_med_laser_ms": round(c["B_moe_med"], 3),
