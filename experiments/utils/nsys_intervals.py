@@ -231,7 +231,13 @@ class Rule:
 DEFAULT_RULES: tuple[Rule, ...] = (
     # DeepEP kernels (unambiguous names, any location; interstice occurrences
     # are dummy-forward work and get remapped to DUMMY_MOE below).
-    Rule(_ALL_LOCS, r"deep_ep::layout::", OTHER_MOE, "moe_layout"),
+    # Tolerate namespace segments between ``deep_ep::`` and ``layout::``
+    # the way the combine rule below already does. DeepEP moved these
+    # kernels under a ``legacy::`` segment, so the anchored form stopped
+    # matching ``deep_ep::legacy::layout::get_dispatch_layout`` and the
+    # purely local layout kernel fell through to the comm catch-all --
+    # ~3.6% of every reported comm figure was local compute.
+    Rule(_ALL_LOCS, r"deep_ep::.*layout::", OTHER_MOE, "moe_layout"),
     Rule(_ALL_LOCS, r"deep_ep::.*combine", COMM, "comm_combine"),
     Rule(_ALL_LOCS, r"deep_ep::", COMM, "comm_dispatch"),
     # Expert computation inside the compute phase.

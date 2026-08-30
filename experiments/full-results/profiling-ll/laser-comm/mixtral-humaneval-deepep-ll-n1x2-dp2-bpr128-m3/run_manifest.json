@@ -1,0 +1,64 @@
+{
+  "schema_version": 3,
+  "updated_at": "2026-08-21T14:27:34",
+  "model": "mixtral",
+  "dataset": "humaneval",
+  "all2all_backend": "deepep_low_latency",
+  "workload": {
+    "prompts_per_rank": 128,
+    "warmup_per_rank": 4,
+    "max_tokens": 256,
+    "max_num_seqs": 128
+  },
+  "laser": {
+    "mode": "comm-only",
+    "max_candidates": 6,
+    "m_choices": 3,
+    "post_balance_capacity_factor": null
+  },
+  "topology": {
+    "label": "n1x2-dp2",
+    "node_count": 1,
+    "ranks_per_node": 2,
+    "dp_size": 2,
+    "master_address": "127.0.0.1",
+    "node_clock_scope": "node-local",
+    "cross_node_timebase_shared": true,
+    "rank_placement": [
+      {
+        "global_rank": 0,
+        "node_index": 0,
+        "local_rank": 0
+      },
+      {
+        "global_rank": 1,
+        "node_index": 0,
+        "local_rank": 1
+      }
+    ]
+  },
+  "trim_head": 4,
+  "trim_tail": 3,
+  "artifact_conventions": {
+    "prompts": "prompts.rankNNN.json",
+    "recordings": "tokens.{baseline|laser}.rankNNN.json",
+    "worker": "worker.rankNNN.nodeNN.localNN.{log|meta.json}",
+    "trace": "trace.nodeNN-ranksNNN-NNN.{stage.timestamp.pid}.{nsys-rep|sqlite}",
+    "sidecar": "ht_sidecar/nodeNN-ranksNNN-NNN/{stage.timestamp.pid}/rank{DP}-pid{PID}.jsonl",
+    "capture_barriers": ".profile_barriers/{stage.timestamp.pid}/{warmup-ready|capture-started|main-done|capture-stopped}.*.json"
+  },
+  "sidecar": {
+    "implementation": "shared DeepEPStatsLogger (HT and LL)",
+    "directory": "ht_sidecar/nodeNN-ranksNNN-NNN/{stage.timestamp.pid}",
+    "environment": [
+      "VLLM_DEEPEP_STATS_DIR",
+      "VLLM_DEEPEP_HT_STATS_DIR"
+    ]
+  },
+  "capture_coordination": {
+    "capture_ranges_per_node": 1,
+    "leaders": "local rank 0 on each node",
+    "barrier_scope": "all global DP ranks via the shared filesystem",
+    "timeout_seconds": 7200.0
+  }
+}

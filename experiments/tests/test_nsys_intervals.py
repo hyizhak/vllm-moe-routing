@@ -114,6 +114,17 @@ CASES = [
     (ni.LOC_DISPATCH, "void deep_ep::intranode::dispatch<(int)2>", ni.COMM, "comm_dispatch"),
     (ni.LOC_DISPATCH, "void deep_ep::intranode::notify_dispatch<(int)2>", ni.COMM, "comm_dispatch"),
     (ni.LOC_DISPATCH, "void deep_ep::layout::get_dispatch_layout<...>", ni.OTHER_MOE, "moe_layout"),
+    # Same kernels under the ``legacy::`` namespace segment DeepEP moved them
+    # to. get_dispatch_layout is the one that regressed: with the rule pattern
+    # anchored at ``deep_ep::layout::`` it fell through to comm_dispatch and
+    # counted local layout compute as communication.
+    (ni.LOC_DISPATCH, "void deep_ep::legacy::layout::get_dispatch_layout<...>", ni.OTHER_MOE, "moe_layout"),
+    (ni.LOC_DISPATCH, "void deep_ep::legacy::intranode::dispatch<(int)2>", ni.COMM, "comm_dispatch"),
+    (ni.LOC_DISPATCH, "void deep_ep::legacy::intranode::notify_dispatch<(int)2>", ni.COMM, "comm_dispatch"),
+    (ni.LOC_DISPATCH, "void deep_ep::legacy::internode_ll::dispatch<(bool)0, (bool)0, (int)2048>", ni.COMM, "comm_dispatch"),
+    (ni.LOC_COMBINE, "void deep_ep::legacy::intranode::combine<bf16>", ni.COMM, "comm_combine"),
+    (ni.LOC_COMBINE, "void deep_ep::legacy::intranode::cached_notify_combine<(int)2>", ni.COMM, "comm_combine"),
+    (ni.LOC_COMBINE, "void deep_ep::legacy::internode_ll::combine<(bool)0, (int)2048, (int)11, (int)4>", ni.COMM, "comm_combine"),
     (ni.LOC_DISPATCH, "void at::native::vectorized_elementwise_kernel<...>", ni.OTHER_MOE, "moe_glue_dispatch"),
     (ni.LOC_COMBINE, "void deep_ep::intranode::combine<bf16>", ni.COMM, "comm_combine"),
     (ni.LOC_COMBINE, "void deep_ep::intranode::cached_notify_combine<(int)2>", ni.COMM, "comm_combine"),
