@@ -1,0 +1,159 @@
+######## A ########
+
+-- interval engine (A) --
+  GPU op time attributed to steps: 18576.3 / 20215.4 ms (unattributed fraction 8.1079%: warmup/pre-capture, 0 ops without launch API, 0 ops from other threads)
+  rule-fallback (unclassified name) GPU time: 0.0 ms across 0 ops
+  rule-default (catch-all only) GPU time: 566.8 ms across 104258 ops
+  step-window overlaps: {'pid3233623.tid3233623': 0, 'pid3233633.tid3233633': 0}; graph ops: 1212017 (291800 MoE, 1346 stranded)
+    default[compute]     138.9 ms x32994    void at::native::vectorized_elementwise_kernel<(int)8, at::n
+    default[interstice]      81.3 ms x3258     void vllm::act_and_mul_kernel<c10::BFloat16, &vllm::silu_ker
+    default[interstice]      69.2 ms x8777     nvjet_tst_64x8_64x16_4x1_v_bz_TNT
+    default[interstice]      21.6 ms x203      nvjet_tst_512x8_64x3_4x1_v_bz_TNT
+    default[interstice]      20.3 ms x184      nvjet_tst_512x40_64x3_4x1_v_bz_TNT
+
+-- interval decomposition (A/pid3233623.tid3233623, decode, 578 steps) --
+  step wall                   :     8475.9 ms total,   14.664 ms/step
+  MoE wall (layer envelopes)  :     6897.9 ms total,   11.934 ms/step
+  comm active                 :      658.1 ms total,    1.139 ms/step
+  comm only (not hidden)      :      657.6 ms total,    1.138 ms/step
+  comm-compute overlap        :        0.5 ms total,    0.001 ms/step
+  expert compute active       :     6195.2 ms total,   10.718 ms/step
+  other-MoE active            :      217.1 ms total,    0.376 ms/step
+  MoE bubble                  :       45.1 ms total,    0.078 ms/step
+  non-MoE active              :     1149.9 ms total,    1.989 ms/step
+  GPU idle in step            :      256.2 ms total,    0.443 ms/step
+  interstice (sampler/gaps)   :      686.1 ms total,    1.187 ms/step
+  dummy-forward MoE           :      459.7 ms total,    0.795 ms/step
+  non-MoE sum breakdown      : attention=581.8, sampler=13.2, norm_elementwise=147.1, dense_gemm=360.1, collective=249.3, memcpy_other=91.7, interstice_other=316.8
+
+-- interval decomposition (A/pid3233633.tid3233633, decode, 644 steps) --
+  step wall                   :     9158.7 ms total,   14.222 ms/step
+  MoE wall (layer envelopes)  :     7394.2 ms total,   11.482 ms/step
+  comm active                 :      859.3 ms total,    1.334 ms/step
+  comm only (not hidden)      :      858.7 ms total,    1.333 ms/step
+  comm-compute overlap        :        0.6 ms total,    0.001 ms/step
+  expert compute active       :     6488.5 ms total,   10.075 ms/step
+  other-MoE active            :      241.5 ms total,    0.375 ms/step
+  MoE bubble                  :       47.0 ms total,    0.073 ms/step
+  non-MoE active              :     1285.1 ms total,    1.996 ms/step
+  GPU idle in step            :      284.9 ms total,    0.442 ms/step
+  interstice (sampler/gaps)   :      235.5 ms total,    0.366 ms/step
+  dummy-forward MoE           :       80.8 ms total,    0.126 ms/step
+  non-MoE sum breakdown      : attention=656.4, sampler=14.4, norm_elementwise=162.9, dense_gemm=399.4, collective=29.3, memcpy_other=92.4, interstice_other=157.5
+  [skew] pid3233623.tid3233623->pid3233633.tid3233633: per-step mean |dispatch-start skew| mean 0.019 ms, p95 0.035 ms (n=578)
+  wrote /home/yizhan/vllm-moe-routing/experiments/full-results/profiling-ll/laser-comm/deepseek-humaneval-deepep-ll-n1x2-dp2-bpr64-m22/analysis/node00-ranks000-001/A.steps.csv and A.kernel_map.json
+
+######## B ########
+
+-- interval engine (B) --
+  GPU op time attributed to steps: 19715.2 / 20718.3 ms (unattributed fraction 4.8416%: warmup/pre-capture, 0 ops without launch API, 0 ops from other threads)
+  rule-fallback (unclassified name) GPU time: 0.0 ms across 0 ops
+  rule-default (catch-all only) GPU time: 569.2 ms across 104786 ops
+  step-window overlaps: {'pid3262761.tid3262761': 0, 'pid3262771.tid3262771': 0}; graph ops: 1012616 (292082 MoE, 1346 stranded)
+    default[compute]     138.9 ms x32994    void at::native::vectorized_elementwise_kernel<(int)8, at::n
+    default[interstice]      81.9 ms x3294     void vllm::act_and_mul_kernel<c10::BFloat16, &vllm::silu_ker
+    default[interstice]      69.8 ms x8881     nvjet_tst_64x8_64x16_4x1_v_bz_TNT
+    default[interstice]      21.5 ms x203      nvjet_tst_512x8_64x3_4x1_v_bz_TNT
+    default[interstice]      20.3 ms x184      nvjet_tst_512x40_64x3_4x1_v_bz_TNT
+
+-- interval decomposition (B/pid3262761.tid3262761, decode, 644 steps) --
+  step wall                   :     9717.8 ms total,   15.090 ms/step
+  MoE wall (layer envelopes)  :     7450.2 ms total,   11.569 ms/step
+  comm active                 :     1013.2 ms total,    1.573 ms/step
+  comm only (not hidden)      :     1012.6 ms total,    1.572 ms/step
+  comm-compute overlap        :        0.6 ms total,    0.001 ms/step
+  expert compute active       :     6390.3 ms total,    9.923 ms/step
+  other-MoE active            :      770.1 ms total,    1.196 ms/step
+  MoE bubble                  :       47.3 ms total,    0.073 ms/step
+  non-MoE active              :     1282.9 ms total,    1.992 ms/step
+  GPU idle in step            :      262.0 ms total,    0.407 ms/step
+  interstice (sampler/gaps)   :      227.7 ms total,    0.354 ms/step
+  dummy-forward MoE           :       79.3 ms total,    0.123 ms/step
+  non-MoE sum breakdown      : attention=653.9, sampler=14.4, norm_elementwise=162.7, dense_gemm=400.0, collective=16.0, memcpy_other=92.3, interstice_other=159.1
+
+-- interval decomposition (B/pid3262771.tid3262771, decode, 578 steps) --
+  step wall                   :     8934.1 ms total,   15.457 ms/step
+  MoE wall (layer envelopes)  :     6810.2 ms total,   11.782 ms/step
+  comm active                 :      571.5 ms total,    0.989 ms/step
+  comm only (not hidden)      :      571.0 ms total,    0.988 ms/step
+  comm-compute overlap        :        0.5 ms total,    0.001 ms/step
+  expert compute active       :     6194.0 ms total,   10.716 ms/step
+  other-MoE active            :      784.4 ms total,    1.357 ms/step
+  MoE bubble                  :       45.3 ms total,    0.078 ms/step
+  non-MoE active              :     1147.2 ms total,    1.985 ms/step
+  GPU idle in step            :      237.6 ms total,    0.411 ms/step
+  interstice (sampler/gaps)   :      702.7 ms total,    1.216 ms/step
+  dummy-forward MoE           :      532.8 ms total,    0.922 ms/step
+  non-MoE sum breakdown      : attention=578.4, sampler=13.0, norm_elementwise=147.4, dense_gemm=360.3, collective=270.7, memcpy_other=91.9, interstice_other=318.1
+  [skew] pid3262761.tid3262761->pid3262771.tid3262771: per-step mean |dispatch-start skew| mean 0.025 ms, p95 0.054 ms (n=578)
+  wrote /home/yizhan/vllm-moe-routing/experiments/full-results/profiling-ll/laser-comm/deepseek-humaneval-deepep-ll-n1x2-dp2-bpr64-m22/analysis/node00-ranks000-001/B.steps.csv and B.kernel_map.json
+
+======== paired comparison (B - A) ========
+A = A: /home/yizhan/vllm-moe-routing/experiments/full-results/profiling-ll/laser-comm/deepseek-humaneval-deepep-ll-n1x2-dp2-bpr64-m10/replay_base/trace.node00-ranks000-001.replay-base.20260821T073924.652380Z.pid3232906.sqlite
+B = B: /home/yizhan/vllm-moe-routing/experiments/full-results/profiling-ll/laser-comm/deepseek-humaneval-deepep-ll-n1x2-dp2-bpr64-m22/replay_laser/trace.node00-ranks000-001.replay-laser.20260821T075201.875916Z.pid3262054.sqlite
+
+-- validity gates --
+  [PASS] rank_count: 2 ranks in both runs
+  [PASS] zero_preemption: A: preemptions=0; B: preemptions=0
+  [PASS] step_counts_equal: tolerance 1 step (deltas are computed on the aligned prefix); pid3233623.tid3233623=571 vs pid3262771.tid3262771=571; pid3233633.tid3233633=637 vs pid3262761.tid3262761=637
+  [PASS] per_step_tokens_identical: rankpair0: 0 mismatches; rankpair1: 0 mismatches
+  [PASS] non_moe_kernel_signature_identical: rankpair0: 0 mismatches; rankpair1: 0 mismatches
+  [PASS] non_moe_delta_within_noise: max |mean d(attention+gemm+sampler+memcpy)| = 0.0057 ms (threshold 0.2 ms); full d_non_moe = 0.0046 ms (informational: generic elementwise may carry router glue)
+  [INFO] dummy_forwards: dummy-forward MoE GPU time (informational): A=88.2 ms, B=87.6 ms
+
+-- rankpair0: pid3233623.tid3233623 vs pid3262771.tid3262771 (571 decode steps of 571) --
+  metric                    mean d       p50       p90       p99   frac<0
+  wall                       0.792     0.829     1.094     1.376    4.55%
+  cycle                      0.815     0.813     1.189     1.832    2.63%
+  moe_wall                  -0.153    -0.106     0.099     0.470   77.58%
+  comm_active               -0.153    -0.191     0.096     0.539   81.79%
+  comm_only                 -0.152    -0.191     0.096     0.540   81.79%
+  comm_compute_overlap      -0.000     0.000     0.000     0.001   35.03%
+  compute_active            -0.001     0.061     0.373     0.565   41.68%
+  other_moe_active           0.983     1.001     1.135     1.182    0.00%
+  moe_bubble                 0.000     0.001     0.002     0.005   27.67%
+  non_moe                   -0.005    -0.005     0.002     0.008   79.68%
+  gpu_idle                  -0.032    -0.023    -0.008     0.005   97.20%
+  accounting (decode means, ms):
+    exact: d_wall = d_comm_only + d_compute_active + d_other_moe_excl + d_non_moe_excl + d_gpu_idle + residual
+           0.792 = -0.152 + -0.001 + 0.983 + -0.005 + -0.032 + 0.000
+    task:  d_wall = d_comm_only + d_overlap + d_other_moe + d_bubble + d_non_moe + residual
+           0.792 = -0.152 + -0.000 + 0.983 + 0.000 + -0.005 + -0.033
+
+-- rankpair1: pid3233633.tid3233633 vs pid3262761.tid3262761 (637 decode steps of 637) --
+  metric                    mean d       p50       p90       p99   frac<0
+  wall                       0.872     0.875     1.252     1.691    2.04%
+  cycle                      0.849     0.843     1.292     2.241    2.98%
+  moe_wall                   0.086     0.066     0.531     1.075   41.76%
+  comm_active                0.239     0.216     0.955     1.829   28.73%
+  comm_only                  0.239     0.215     0.955     1.829   28.73%
+  comm_compute_overlap      -0.000     0.000     0.000     0.001   35.16%
+  compute_active            -0.154    -0.117     0.359     0.804   68.60%
+  other_moe_active           0.826     0.844     0.993     1.097    0.47%
+  moe_bubble                 0.001     0.001     0.002     0.004   20.25%
+  non_moe                   -0.004    -0.004     0.004     0.011   73.31%
+  gpu_idle                  -0.036    -0.021    -0.009     0.051   96.55%
+  accounting (decode means, ms):
+    exact: d_wall = d_comm_only + d_compute_active + d_other_moe_excl + d_non_moe_excl + d_gpu_idle + residual
+           0.872 = 0.239 + -0.154 + 0.826 + -0.004 + -0.036 + 0.000
+    task:  d_wall = d_comm_only + d_overlap + d_other_moe + d_bubble + d_non_moe + residual
+           0.872 = 0.239 + -0.000 + 0.826 + 0.001 + -0.004 + -0.190
+
+-- critical rank --
+  A: critical fraction {'pid3233623.tid3233623': 0.3467600700525394, 'pid3233633.tid3233633': 0.6532399299474606}; mean critical wall 14.778 ms; mean critical MoE wall 12.047 ms
+  B: critical fraction {'pid3262761.tid3262761': 0.7005253940455342, 'pid3262771.tid3262771': 0.29947460595446584}; mean critical wall 15.606 ms; mean critical MoE wall 11.967 ms
+  d critical wall: mean 0.828 ms, p50 0.858, p90 1.167, frac<0 2.80%
+
+Amdahl ceiling (comm-only (interval, unhidden), mean over workers, comm share c = 8.5%): max speedup = 1 / (1 - c*z) for traffic reduction z
+  z =  10%: max step speedup  1.009x
+  z =  20%: max step speedup  1.017x
+  z =  30%: max step speedup  1.026x
+  z =  40%: max step speedup  1.035x
+  z =  50%: max step speedup  1.044x
+  z =  60%: max step speedup  1.054x
+  z =  70%: max step speedup  1.063x
+  z =  80%: max step speedup  1.073x
+  z =  90%: max step speedup  1.083x
+  z = 100%: max step speedup  1.093x
+
+Note: PROFILER_OVERHEAD is Nsight's recorded tracer work. Measure an otherwise identical unprofiled run for exact end-to-end slowdown.
