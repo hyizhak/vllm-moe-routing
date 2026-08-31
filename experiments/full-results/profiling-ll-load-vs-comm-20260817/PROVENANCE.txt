@@ -1,0 +1,164 @@
+profiling-ll-load-vs-comm-20260817
+================================================================================
+Derived analyses from the DeepEP-LL controlled A/B profiling campaign. Only the
+analysis/ + analysis_reversed/ trees, manifests, stage logs and telemetry are
+here; the raw Nsight .sqlite/.nsys-rep (88 GB of a 96 GB tree) stay on
+netscratch under
+  /n/netscratch/yu_lab/Lab/hyizhan/profiling/deepep-ll-n2x4-dp8-<job>/
+
+TWO SUBTREES, TWO DIFFERENT EXPERIMENTS -- not repeats of each other:
+
+  39501108-eager-cf1.1-bpr64-512/    24 cells (12 laser-load + 12 laser-comm)
+                                     EAGER, capacity factor 1.1, bpr 64 and 512
+                                     gsm8k AND humaneval, 3 models
+  40652983-graphs-cf1.0-bpr64-256/   12 cells, CUDA GRAPHS, cf 1.0 -- THE
+                                     SERVING CONFIGURATION -- bpr 64 and 256
+                                     deepseek gsm8k+humaneval, mixtral gsm8k.
+                                     NO QWEN: the -12.2% headline model has
+                                     never been profiled under graph capture.
+
+Three further jobs (38874838, 40228591, 40535707) produced ZERO analysis --
+they never reached the analyze stage -- and were dropped from this tree on
+2026-08-31. They remain in full on netscratch. Absent, not null.
+
+Layout per cell:
+  <job>/<laser-load|laser-comm>/<model>-<dataset>-deepep-ll-n2x4-dp8-bpr<B>-m<M>/
+      analysis/{summary.json,summary.txt,paired.json,A.steps.csv,B.steps.csv,
+                *.kernel_map.json,node00-ranks000-003/,node01-ranks004-007/}
+      analysis_reversed/   (the A/B-swapped replay, same file set)
+      run_manifest.json, stage.*.log
+Sign convention: A = replay_base (vanilla), B = replay_laser, and
+d_step_wall = B - A, so POSITIVE MEANS LASER SLOWER.
+
+================================================================================
+39501108 -- eager, cf 1.1.  RE-ANALYZED 2026-08-31.  Backs load_vs_comm_report.md.
+================================================================================
+VERIFIED as the raw analysis behind writeup/load_vs_comm/load_vs_comm_report.md.
+Table 1's headline cell reproduces to three decimals BOTH before and after the
+re-analysis: qwen/gsm8k laser-load bpr512 d_step_wall -27.580, d_comm_only
+-37.090 (report: -27.58 ms / -12.22%, d_comm -37.09, dispatch -1.74, combine
+-35.35).
+
+RE-ANALYZED (array job 43189264, 6 shards x 8 analyses, ~5 min/shard;
+~/reanalyze_campaign.py + ~/reanalyze_39501108.sbatch).  All 24 cells, forward
+and reversed = 48 analyses, 48/48 succeeded.  CPU only, no GPU, no
+re-recording.
+
+WHY THIS WAS POSSIBLE -- the earlier note in this file was WRONG, and the
+correction matters for anyone reading the campaign history.  It claimed the
+comm cells' replay_base was a real directory whose sqlite the reclaim had
+deleted, so "half the report can never be regenerated".  The filesystem says
+the opposite:
+    laser-load/*/replay_base  = drwxr-sr-x   real directories
+    laser-comm/*/replay_base  = lrwxrwxrwx   SYMLINKS to the paired load cell
+and run_profiling.py:243-245 drop_sqlite() early-returns on a symlink
+("shared dir: owner cell handles it").  The comm baselines were therefore
+never reclaimed -- they ARE the load cells' files.  Twelve distinct baseline
+records, each shared by the load/comm pair of one workload.  All 24 cells hold
+2 sqlite in each of replay_base / replay_laser / replay_base_r /
+replay_laser_r: 168 sqlite, 51 GB, still on netscratch.
+
+WHAT CHANGED, AND THE INVARIANCE THAT PROVES IT IS ONLY THE CATEGORISATION.
+Re-run under 746137ee5 with the trim held at (4,3) -- all 24 cells already
+passed their gates, so unlike 40652983 the trim had nothing to fix, and moving
+it would have stopped the published numbers reproducing.  Exactly one thing
+therefore changes:
+  batched_triton_kernel   OTHER_MOE/moe_glue_compute -> EXPERT_COMPUTE/expert_gemm
+                          242,257.9 ms in the qwen/gsm8k/bpr512 load cell alone
+  its interstice copies   NON_MOE/interstice_other   -> DUMMY_MOE/dummy_moe
+  16 of 24 cells affected (deepseek + qwen).  The 8 mixtral cells are FP8 and
+  run the CUTLASS path, so batched_triton_kernel never appears there at all.
+Measured across all 24 cells, old vs new:
+  MAX |change in d_step_wall|  = 0.0000 ms
+  MAX |change in d_comm_only|  = 0.0000 ms
+  valid=True before: 24/24.  valid=True after: 24/24.
+d_other_moe DID move (e.g. +2.240 -> +2.067, +1.613 -> +1.812) -- it is the
+arm DELTA, so it shifts far less than the per-arm absolutes do.
+
+CONSEQUENCE FOR THE REPORT.  d_wall, d_comm, the dispatch/combine split and the
+volume-vs-skew attribution were never in doubt and are unchanged.  The claims
+that WERE invalidated -- "post-balance costs 3-4x more routing overhead"
+(+8.2..8.6 vs +2.1..2.4 ms/step) and the comm_compute_overlap discussion --
+now rest on corrected other_moe / compute_active and can be RE-DERIVED rather
+than retracted.  Re-run collect_mechanism_deltas.py against this subtree to
+refresh mechanism_deltas.csv before quoting either.
+
+Minor, unchanged: the report's header says the analyses were "regenerated
+2026-08-19"; the pre-re-analysis mtimes were 2026-08-17 17:08-17:30.  It is
+the date line that was wrong.
+
+================================================================================
+40652983 -- CUDA graphs, cf 1.0.  RE-ANALYZED 2026-08-31.  USE THIS ONE.
+================================================================================
+This is the only profiling campaign run in the serving configuration, which is
+why it was worth repairing. 18 analyses (9 cells x forward+reversed) were
+re-derived on 2026-08-31 with jobs 43140464 + 43158965
+(~/reanalyze_40652983.py, ~/reanalyze_40652983.sbatch; CPU-only, no GPU work,
+no re-recording -- run_controlled_ab.py never reclaims traces, only
+run_profiling.py did, so the sqlite were still on netscratch).
+
+TWO THINGS WERE CORRECTED AT ONCE:
+1. THE ANALYZER. Re-run under 746137ee5. Confirmed in the shipped
+   A.kernel_map.json: batched_triton_kernel moved
+     OTHER_MOE/moe_glue_compute  ->  EXPERT_COMPUTE/expert_gemm
+   (36,466.9 ms, one cell one node), and its interstice instances moved
+   NON_MOE -> DUMMY_MOE. Mixtral cells are unaffected either way: that model
+   is FP8 and runs the CUTLASS path, so batched_triton_kernel never appears
+   at location=compute there.
+2. THE TRIM, (4,3) -> (11,3). The replay's real step shape, read off
+   A.steps.csv: steps 1-9 are 4-token warmup, step 10 is small (131-184), step
+   11 is the ONE huge prefill (4510 deepseek-bpr64 / 16384 deepseek-bpr256 /
+   4784 mixtral), steady decode from step 12. trim_head=4 left the warmup tail
+   AND that prefill inside the compared window, which is what tripped
+   per_step_tokens_identical and non_moe_kernel_signature_identical.
+
+RESULT: all six bpr64 cells went valid=False -> ALL GATES PASS. The three
+bpr256 cells that were re-analyzed still fail the same two gates. d_step_wall
+moved by <=0.4 ms everywhere -- exactly what 746137ee5 predicts, since the fix
+re-buckets the MoE breakdown without touching step_wall or comm.
+
+PER-CELL STATE (d_* are decode-mean ms, laser minus vanilla; vanilla step wall
+from A.steps.csv: deepseek gsm8k 63.26 @bpr256 / 26.16 @bpr64, deepseek
+humaneval 62.59 / 27.21, mixtral gsm8k 27.51 / 15.47):
+
+  arm  cell                    state        valid  d_wall  (was)  d_comm
+  load deepseek-gsm8k-bpr256   RE-ANALYZED  False   -1.79 (-1.72)  -5.03
+  load deepseek-gsm8k-bpr64    RE-ANALYZED  TRUE    +6.79 (+6.65)  +4.65
+  load deepseek-hev-bpr256     pre-fix      True    +0.25    --    -3.18
+  load deepseek-hev-bpr64      RE-ANALYZED  TRUE    +1.68 (+1.77)  -0.82
+  load mixtral-gsm8k-bpr256    NO ANALYSIS   --       --     --      --
+  load mixtral-gsm8k-bpr64     RE-ANALYZED  TRUE    +0.86 (+0.81)  -0.15
+  comm deepseek-gsm8k-bpr256   RE-ANALYZED  False   -0.60 (-0.58)  -1.26
+  comm deepseek-gsm8k-bpr64    RE-ANALYZED  TRUE    +9.98 (+9.75)  +9.29
+  comm deepseek-hev-bpr256     pre-fix      True    -1.19    --    -2.15
+  comm deepseek-hev-bpr64      RE-ANALYZED  TRUE    +0.49 (+0.71)  -0.32
+  comm mixtral-gsm8k-bpr256    RE-ANALYZED  False   -0.32 (-0.30)  -0.93
+  comm mixtral-gsm8k-bpr64     RE-ANALYZED  TRUE   +16.13 (+15.72) +15.62
+
+THREE CELLS COULD NOT BE REPAIRED, and the reason is worth knowing: drop_sqlite
+reclaimed the traces of exactly those cells whose gates had PASSED. So the two
+cells that were already valid=True (deepseek-humaneval-bpr256, both arms) are
+the two whose traces are gone -- their d_wall/d_comm are fine but their MoE
+breakdown is still pre-fix. laser-load/mixtral-gsm8k-bpr256 retains only 3 of
+its 4 replay traces and was never analyzed at all.
+
+WHAT IT SAYS. Under CUDA graphs at cf 1.0, LASER is a large net COST at bpr64
+-- deepseek load +26%, deepseek comm +38%, mixtral comm +104% of the step --
+and roughly neutral at bpr256 (-2.8% to +0.4%). d_comm tracks d_wall almost
+one-for-one at bpr64, so the loss shows up as comm time getting worse, not as
+routing overhead sitting outside comm. Graphs shrink the base step 2-3x
+(deepseek 63 -> 26 ms, mixtral 27.5 -> 15.5), so a fixed routing tax lands ~3x
+harder in relative terms. Nothing here reproduces the eager campaign's +12%
+headline -- which is the profiling-side counterpart of the flat serving result.
+
+TO RE-DERIVE: /n/home09/hyizhan/vllm-moe-routing/.venv/bin/python
+  ~/reanalyze_40652983.py --workers 3 --since <epoch>
+--since skips stages whose top-level summary.json is already newer, and
+deliberately does NOT count a stage that has per-node summaries but no
+top-level one -- that half-written state is what a walltime kill leaves behind.
+Budget ~3 h per bpr256 analysis; the first attempt died at a 3 h walltime.
+
+CAVEAT ON summary.txt "valid": the paired analysis reports valid=False at the
+top level whenever ANY node fails, and Nsight timestamps are comparable only
+WITHIN a node (no cross-node skew correction), so a whole-topology "valid" is
+not expected at n2x4. Read the per-node lines.

@@ -1,0 +1,32 @@
+serving-fasrc-closedloop
+================================================================================
+CLOSED-LOOP control for the rate-driven main set (serving-fasrc-bsz512).
+Same models, arms, label and topology; the CLIENT is what differs.
+
+WHAT "CLOSED LOOP" MEANS HERE
+  arrival_rate 0 -> the harness emits unlimited arrival capped only by
+  --max-concurrency, and --num-prompts is the stop condition. Filenames carry
+  ar0.0 and the recorded request_rate is `inf`. In-flight population is fixed
+  by construction rather than by a queue growing into the cap, so rungs are
+  comparable at a known concurrency instead of at a drifting queue depth.
+
+CONFIGURATION   Label n2x4-dp8-deepep-ll-around-knee, n2x4 DP8 TP1,
+  deepep_low_latency, io0x256, t_fix 0.3, C/m 32/22 deepseek, 6/5 mixtral,
+  32/22 qwen. Gathered 2026-08-21.
+
+CONCURRENCY LADDER (mc/np, np = 4x mc)
+  deepseek, mixtral   512/2048  1024/4096  2048/8192
+  qwen                512/2048  1024/4096  2048/8192  4096/16384
+
+ARMS   vanilla, laser-pb-only, laser-comm-only -- three dirs per model,
+  FLAT (no repeat-* level): n=1 per rung.
+
+CONTENT   30 bench_*.json, 42 figures under <model>-gsm8k/figures/
+
+STATUS -- read this before quoting it
+  This is the EARLY closed-loop probe, not the resolved one. The deepseek
+  closed-loop question was reopened and answered properly by job 42867680
+  (2026-08-30, 8-point trio ladder 8..1024, REPEATS=3, EPLB on the laser arm),
+  which lives on netscratch and is not curated here. That later job is what
+  showed the open-loop bimodality was queue depth, so treat this set as the
+  first look, superseded for deepseek.

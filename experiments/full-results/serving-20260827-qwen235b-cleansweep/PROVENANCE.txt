@@ -1,0 +1,63 @@
+serving-20260827-qwen235b-cleansweep
+================================================================================
+Qwen3-235B-A22B, LASER post-balance and comm-only vs vanilla. Gathered 2026-08-27.
+
+WHY THIS SET
+  Scanning all 394 comparable A/B rungs in the campaign for rungs that win on
+  EVERY metric at once -- throughput not worse AND mean TPOT, mean ITL, p99 ITL,
+  median TTFT, mean e2el and p99 TPOT all better -- returns 66 hits, and the only
+  COHERENT LADDERS among them (every rung of a config sweeping, not isolated
+  points) are qwen235b post-balance: 4 of 5 rungs on gsm8k and 5 of 5 on
+  humaneval. The gain is also monotone in arrival rate on both datasets.
+
+CONFIGURATION (identical in both source jobs -- read from the launcher logs)
+  2 nodes x 4x H200, TENSOR PARALLEL 4 x DATA PARALLEL 2  (NOT the DP8 topology
+    the rest of the campaign uses)
+  all2all backend deepep_low_latency, CUDA graphs ON
+  --gpu-memory-utilization 0.8 --max-model-len 8192  (0.9/262144 OOMed in 41181945:
+    the DeepEP LL dispatch workspace is claimed during graph capture and is not
+    part of vLLM's profiled memory budget)
+  THE TRIO = 512: VLLM_MOE_DP_CHUNK_SIZE = --max-num-batched-tokens = --max-num-seqs
+  Client cap mc2048 np1024, io0x256, --no-enable-prefix-caching
+  Routing: t_fix=0.3 (SHIPPED, unchanged), max_candidates=32, m=22 -- inherited
+    from qwen (same 128-expert top-8 router geometry), NOT measured for this model
+  Parallelism label: n2x4-tp4dp2-deepep-ll-overload
+  Sources: qwen235b-gsm8k <- 41772583 ; qwen235b-humaneval <- 42061110
+  Metrics: the benchmark's DEFAULT whole-duration ones. No steady-state gating.
+  Vanilla was measured ONCE per job and shared by both arms; the duplicate copy
+    is removed here so the plotter does not read it as a replicate.
+
+RESULTS (whole-duration, laser vs vanilla)
+  post-balance / gsm8k    ar  9/13/19/27 -> tput +3.02/+3.68/+4.16/+4.38%
+                                            TPOT -3.55/-3.95/-4.28/-4.39%
+                                            e2el -6.85/-6.79/-4.81/-4.45%
+                          ar 6 misses the sweep on median TTFT only (+0.23%)
+  post-balance / humaneval ar 6/9/13/19/27 -> tput +0.26/+4.37/+4.84/+5.16/+5.25%
+                                            TPOT -6.00/-4.80/-4.98/-5.13/-5.16%
+                                            e2el -6.08/-8.81/-7.15/-5.61/-5.32%
+  comm-only / gsm8k       ar 13/19/27 sweep but small: tput +0.63/+0.75/+0.65%,
+                                            TPOT -0.69/-0.74/-0.71%, p99 ITL -2.4..-3.4%
+  comm-only / humaneval   0 of 5 sweep: throughput -0.20..-0.49%, TPOT +0.18..+1.04%.
+                                            p99 ITL is negative (-3.6..-8.4%) but alone.
+
+CAVEATS
+  * n=1 per rung. No repeats in either job. 42246231 adds --repeats 2 but only
+    for deepseek; a 235B repeat run does not exist yet.
+  * 41772583 exited rc=1. The completed cells are intact but the job did not
+    finish cleanly -- check its log before quoting it as a finished campaign.
+  * TP4xDP2 means the expert-parallel width is NOT 8. Every per-rank quantity in
+    the rest of the campaign (experts/rank, decode-batch ceiling, knee estimates)
+    is derived for DP8 and does not transfer to this set.
+  * C=32/m=22 was inherited from qwen3-30B on the strength of a matching router
+    geometry; it has never been tuned for this model.
+  * The batched Triton MoE kernel is untuned for this shape (EP8 would be
+    E=16,N=1536; configs/ has nothing at N=1536). Both arms are equally untuned,
+    so the A/B is fair, but absolute throughput is not representative.
+
+FIGURES (regenerate; --mode post-balance-only writes files stemmed "pb_only")
+  python plot_throughput.py --model qwen235b --p n2x4-tp4dp2-deepep-ll-overload \
+    --dataset <gsm8k|humaneval> --mode <post-balance-only|comm-only> \
+    --max-candidates 32 --m-values 22 --baseline-kind vanilla \
+    --results-root full-results/serving-20260827-qwen235b-cleansweep/qwen235b-<ds> \
+    --outdir  full-results/serving-20260827-qwen235b-cleansweep/qwen235b-<ds>/figures \
+    --error-stat none --metrics systems
