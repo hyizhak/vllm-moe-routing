@@ -43,10 +43,55 @@ from vllm.distributed.utils import StatelessProcessGroup
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 
-from .rebalance_algo import rebalance_experts
+from .rebalance_algo import predicted_rank_loads, rebalance_experts
 from .rebalance_execute import rearrange_expert_weights_inplace
 
 logger = init_logger(__name__)
+
+
+def _refresh_laser_locality_after_rearrange(model: "MixtureOfExperts") -> None:
+    """Rebuild LASER's placement-derived routing state after a rearrangement.
+
+    LASER caches per-expert locality costs -- which EP rank holds a physical
+    replica of each logical expert -- in device buffers its routing kernel
+    reads by pointer. EPLB updates `logical_to_physical_map` in place, so
+    those buffers go stale on every rearrange.
+
+    The layer has its own O(1) staleness check, but it runs at the top of
+    `laser_routing`, which is captured in the decode CUDA graphs and so never
+    re-executes at replay. With graphs on (no `--enforce-eager`, and a
+    `max_num_batched_tokens` inside the capture sizes, i.e. every forward is a
+    replay) that check fires exactly once, at capture, and LASER then routes
+    against the INITIAL placement for the rest of the run. Driving it from
+    here -- outside the graph, at the one point where the map actually
+    changes -- is what makes EPLB replication and LASER locality compound.
+
+    Kept as a duck-typed walk so eplb_state takes no dependency on the LASER
+    layer; the per-layer version check makes a spurious call a no-op.
+    """
+    if not isinstance(model, torch.nn.Module):
+        return
+    for module in model.modules():
+        refresh = getattr(module, "_laser_maybe_refresh_for_eplb", None)
+        if refresh is not None:
+            refresh()
+
+
+def _model_requests_laser_comm(model: "MixtureOfExperts") -> bool:
+    """True when any MoE layer runs LASER comm-aware routing (comm-only,
+    comm-tail, or explicit enable_locality). Duck-typed like
+    `_refresh_laser_locality_after_rearrange` so eplb_state takes no
+    dependency on the LASER layer; identical on every rank because the model
+    config is, which keeps the placement-policy resolution collective-safe."""
+    if not isinstance(model, torch.nn.Module):
+        return False
+    for module in model.modules():
+        requested = getattr(module, "_laser_locality_requested", None)
+        if requested is None or getattr(module, "laser_config", None) is None:
+            continue
+        if requested():
+            return True
+    return False
 
 
 @dataclass
@@ -526,6 +571,37 @@ class EplbState:
             time_start = time.perf_counter()
             logger.info("Rearranging experts %s...", "(profile)" if is_profile else "")
 
+        eplb_config = self.parallel_config.eplb_config
+        placement_policy = eplb_config.placement_policy
+        if placement_policy == "auto":
+            # LASER comm-aware routing defaults to rank-pinned placement:
+            # replication pointed at each rank's own remote demand is the
+            # lever that localizes the frozen head routing cannot move.
+            # Everything else keeps the balanced policy.
+            laser_comm = any(
+                _model_requests_laser_comm(model_state.model)
+                for model_state in self.model_states.values()
+            )
+            placement_policy = "rank_pinned" if laser_comm else "balanced"
+            logger.info_once(
+                "EPLB placement_policy=auto resolved to %s (LASER "
+                "comm-aware routing %s).",
+                placement_policy,
+                "active" if laser_comm else "not active",
+            )
+        use_rank_pinned = placement_policy == "rank_pinned"
+        if use_rank_pinned and (
+            global_expert_loads is not None or rank_mapping is not None
+        ):
+            logger.warning_once(
+                "EPLB rank_pinned placement needs the per-rank demand "
+                "windows, which are unavailable when rearranging from "
+                "externally supplied loads (elastic EP); falling back to "
+                "the balanced policy for this rearrangement."
+            )
+            use_rank_pinned = False
+        rank_demand_windows: list[torch.Tensor] = []
+
         if global_expert_loads is None:
             # Map the physical expert load to global logical experts
             global_expert_load_windows = []
@@ -568,6 +644,13 @@ class EplbState:
                     )
 
                 global_expert_load_window = logical_expert_load_window.sum(dim=0)
+                if use_rank_pinned:
+                    # This rank's own logical window sum is its send-side
+                    # demand row: the load window is recorded per rank and
+                    # never synced (only the copy below is all-reduced).
+                    # Clone BEFORE _allreduce_list, which reduces a
+                    # single-model list in place.
+                    rank_demand_windows.append(global_expert_load_window.clone())
                 global_expert_load_windows.append(global_expert_load_window)
             # Perform all-reduce to get the expert load across all ranks for each model
             global_expert_load_windows = self._allreduce_list(
@@ -587,6 +670,26 @@ class EplbState:
         else:
             assert execute_shuffle
             global_expert_load_windows = global_expert_loads
+
+        demand_windows: list[torch.Tensor | None] = [None] * len(self.model_states)
+        if use_rank_pinned:
+            # One all-gather per model, same order on every rank. Gathered
+            # as [ep_size, layers, E], handed to the policy as
+            # [layers, ep_size, E].
+            for i, rank_demand in enumerate(rank_demand_windows):
+                gathered = torch.empty(
+                    (ep_group.size() * rank_demand.shape[0], rank_demand.shape[1]),
+                    dtype=rank_demand.dtype,
+                    device=rank_demand.device,
+                )
+                torch.distributed.all_gather_into_tensor(
+                    gathered, rank_demand.contiguous(), group=ep_group
+                )
+                demand_windows[i] = (
+                    gathered.view(ep_group.size(), *rank_demand.shape)
+                    .transpose(0, 1)
+                    .contiguous()
+                )
 
         # TODO(bowen): Treat differently for prefill and decode nodes
         eplb_model_state = next(iter(self.model_states.values()))
@@ -615,9 +718,36 @@ class EplbState:
                 f"{num_gpus=}, {num_nodes=}"
             )
 
-        for eplb_model_state, global_expert_load_window in zip(
-            self.model_states.values(), global_expert_load_windows
+        for eplb_model_state, global_expert_load_window, demand_window in zip(
+            self.model_states.values(), global_expert_load_windows, demand_windows
         ):
+            pins_per_rank = 0
+            if demand_window is not None:
+                budget = (
+                    eplb_model_state.model.num_physical_experts
+                    - eplb_model_state.model.num_logical_experts
+                ) // num_gpus
+                if eplb_config.pins_per_rank < 0:
+                    # Default: pin ALL redundancy; rank pinning fully
+                    # replaces the greedy replication.
+                    pins_per_rank = budget
+                else:
+                    pins_per_rank = min(eplb_config.pins_per_rank, budget)
+                    if 0 < eplb_config.pins_per_rank != pins_per_rank:
+                        logger.warning_once(
+                            "EPLB pins_per_rank clamped from %d to %d by "
+                            "the available redundancy.",
+                            eplb_config.pins_per_rank,
+                            pins_per_rank,
+                        )
+                if pins_per_rank <= 0:
+                    logger.warning_once(
+                        "EPLB rank_pinned placement needs "
+                        "num_redundant_experts >= EP size (%d); falling "
+                        "back to the balanced policy.",
+                        num_gpus,
+                    )
+                    pins_per_rank = 0
             # Get new expert mappings for the model
             (
                 new_physical_to_logical_map,
@@ -629,7 +759,35 @@ class EplbState:
                 num_groups,
                 num_nodes,
                 num_gpus,
+                demand=demand_window if pins_per_rank > 0 else None,
+                pins_per_rank=pins_per_rank,
             )
+            if pins_per_rank > 0 and is_main_rank and not is_profile:
+                # Dispatch is deterministic given a placement, so the load
+                # this placement implies is exactly computable from the
+                # demand matrix -- log it rather than model it.
+                loads = torch.zeros(
+                    num_gpus,
+                    dtype=torch.float32,
+                    device=new_logical_to_physical_map.device,
+                )
+                for layer_idx in range(new_logical_to_physical_map.shape[0]):
+                    loads += predicted_rank_loads(
+                        new_logical_to_physical_map[layer_idx],
+                        new_logical_replica_count[layer_idx],
+                        demand_window[layer_idx],
+                        num_gpus,
+                        num_replicas,
+                    )
+                mean_load = float(loads.mean())
+                if mean_load > 0:
+                    logger.info(
+                        "EPLB rank_pinned: %d pin(s)/rank for model %s; "
+                        "predicted per-rank load max/mean = %.3f",
+                        pins_per_rank,
+                        eplb_model_state.model_name,
+                        float(loads.max()) / mean_load,
+                    )
 
             # Update expert weights
             rearrange_expert_weights_inplace(
@@ -673,6 +831,10 @@ class EplbState:
                     new_logical_to_physical_map
                 )
                 eplb_model_state.logical_replica_count.copy_(new_logical_replica_count)
+                # The placement just moved; rebuild any LASER locality state
+                # derived from it. Must happen here rather than inside the
+                # routing call, which is CUDA-graph captured.
+                _refresh_laser_locality_after_rearrange(eplb_model_state.model)
 
         if is_main_rank:
             assert time_start is not None
