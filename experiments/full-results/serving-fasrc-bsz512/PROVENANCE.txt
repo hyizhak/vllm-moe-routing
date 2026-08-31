@@ -1,0 +1,46 @@
+serving-fasrc-bsz512
+================================================================================
+The PRIMARY curated serving set: DeepEP-LL, 2 nodes x 4 H200, DP8/TP1 (EP8),
+gsm8k, three models, CUDA graphs ON. This is the set the campaign extends;
+everything else here is a control against it.
+
+CONFIGURATION
+  Label            n2x4-dp8-deepep-ll-around-knee
+  Topology         n2x4 DP8 TP1, all2all backend deepep_low_latency
+  THE TRIO = 512   VLLM_MOE_DP_CHUNK_SIZE = --max-num-batched-tokens
+                   = --max-num-seqs, so exactly ONE LL dispatch/combine round
+                   per layer (cdiv(step_tokens, 512) == 1).
+  Client           io0x256, mc8192 np1024, --no-enable-prefix-caching,
+                   rate-driven (--request-rate <ar>), duration 60 s
+                   (qwen 150 s)
+  Routing          t_fix = 0.3 (SHIPPED, never swept)
+                   max_candidates/m = 32/22 deepseek, 6/5 mixtral, 32/22 qwen
+
+ARMS (three per model, one dir each)
+  <model>-n2x4-...-results                       vanilla
+  <model>-laser-pb-only-<c>-<m>-n2x4-...-results post-balance only
+  <model>-laser-comm-only-<c>-<m>-n2x4-...-res.  comm-only
+
+SOURCES -- a merge of four jobs, one repeat-<jobid> dir per arm. The rate
+ladders are disjoint between jobs, so the union is one extended ladder, NOT
+replicates: n=1 at every rung. Do not read repeat-* as repeats.
+  40911898   9 arm-dirs      41018265   9 arm-dirs
+  41603792   5 arm-dirs      41772582   5 arm-dirs
+
+CONTENT   78 bench_*.json, 42 figures under <model>-gsm8k/figures/
+RATE LADDERS (read off the vanilla arm -- literally the rungs the figures draw)
+  deepseek  12 24 36 48 63 72 85 98
+  mixtral   15 30 44 58 75 89
+  qwen       6 12 18 24 33 40 44 54 63
+
+METRICS   Report the benchmark's DEFAULT whole-duration fields
+  (output_throughput, mean_tpot_ms, p99_itl_ms, mean_itl_ms, mean_e2el_ms),
+  NOT their steady_* counterparts, and do not gate on steady_state_valid:
+  both arms are driven by the same client at the same rate, so they drift
+  together and drift does not bias the A/B.
+
+CAVEATS
+  * n=1 per rung. Repeat-level noise is not measurable from this set; the
+    later closed-loop bsz job (42867680, netscratch) is what resolves it.
+  * mc8192 is never the binding cap here -- the per-rank decode batch
+    ceiling is what binds. Realized ceiling is 367/rank, not 512.

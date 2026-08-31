@@ -1,0 +1,29 @@
+serving-fasrc-eager
+================================================================================
+EAGER control for the main set (serving-fasrc-bsz512): identical client and
+routing, CUDA graphs OFF. Isolates how much of the A/B is graph-capture
+behaviour rather than routing.
+
+CONFIGURATION   Label n2x4-dp8-deepep-ll-eager, n2x4 DP8 TP1,
+  deepep_low_latency, io0x256, mc8192 np1024, rate-driven, duration 150 s,
+  t_fix 0.3, C/m 32/22 deepseek, 6/5 mixtral, 32/22 qwen.
+  Everything except the graph mode matches serving-fasrc-bsz512.
+
+SOURCES   A merge of two jobs with DISJOINT rate ladders, so the union is one
+  extended ladder and NOT replicates -- n=1 at every rung:
+    41603794   the original eager grid          (repeat-41603794)
+    41774935   the high-arrival-rate extension  (repeat-41774935)
+
+CONTENT   105 bench_*.json, 42 figures under <model>-gsm8k/figures/
+RATE LADDERS
+  deepseek  12 24 36 48 63 72 85 98 115 135 160 190
+  mixtral   15 30 44 58 75 89 110 150 190 240 300 360
+  qwen       6 12 18 24 33 44 54 63 72 82 92
+
+WHY IT GOES SO MUCH HIGHER THAN THE GRAPH SET
+  Eager reaches saturation at far higher offered rates, so this set spans well
+  past the throughput peak. That matters: the LASER gains live PAST the peak,
+  not at it, so the high-ar rungs here are the informative ones.
+
+ARMS   vanilla, laser-pb-only, laser-comm-only -- three dirs per model.
+METRICS   Whole-duration fields, no steady-state gating (see the bsz512 note).
