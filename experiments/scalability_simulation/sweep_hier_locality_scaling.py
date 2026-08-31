@@ -59,6 +59,12 @@ def parse_args() -> argparse.Namespace:
         "basis; the first-8 subset is biased by up to 2.4pp).",
     )
     parser.add_argument("--max-rows", type=int, default=1024)
+    parser.add_argument("--phase", choices=("prefill", "decode", "all"),
+                        default="prefill",
+                        help="prefill = each layer's widest launch (the "
+                             "published selection); decode = strided decode "
+                             "steps (rows <= 1024), the serving population.")
+    parser.add_argument("--decode-per-layer", type=int, default=10)
     parser.add_argument("--t-fix", type=float, default=0.3)
     parser.add_argument("--seed", type=int, default=20260710)
     parser.add_argument(
@@ -70,19 +76,30 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def prefill_launches(trace: ScoreTrace, layers: int) -> list[int]:
-    """The widest launch of each MoE layer (the first `layers` when > 0)."""
+def prefill_launches(trace: ScoreTrace, layers: int,
+                     phase: str = "prefill",
+                     decode_per_layer: int = 10) -> list[int]:
+    """Launch set per MoE layer: the widest (prefill), or strided decode steps."""
     by_layer: dict[str, list[int]] = defaultdict(list)
     for index, record in enumerate(trace.records):
         by_layer[str(record["layer_name"])].append(index)
     names = list(by_layer)
     if layers:
         names = names[:layers]
-    chosen = []
+    chosen: list[int] = []
     for name in names:
         indices = by_layer[name]
         rows = [int(trace.records[i]["rows"]) for i in indices]
-        chosen.append(indices[int(np.argmax(rows))])
+        widest = indices[int(np.argmax(rows))]
+        if phase == "prefill":
+            chosen.append(widest)
+        elif phase == "all":
+            chosen.extend(indices)
+        else:
+            decode = [i for i in indices
+                      if i != widest and int(trace.records[i]["rows"]) <= 1024]
+            step = max(len(decode) // decode_per_layer, 1)
+            chosen.extend(decode[::step][:decode_per_layer])
     return sorted(chosen)
 
 
@@ -110,7 +127,8 @@ def main() -> None:
     for model in args.models:
         base = MODEL_SPECS[model]
         trace = ScoreTrace(args.trace_dir / model)
-        launches = prefill_launches(trace, args.layers)
+        launches = prefill_launches(trace, args.layers, args.phase,
+                                     args.decode_per_layer)
 
         # (m_choices, nodes, gpus_per_node) -> accumulated counts
         totals: dict[tuple, dict[str, float]] = defaultdict(

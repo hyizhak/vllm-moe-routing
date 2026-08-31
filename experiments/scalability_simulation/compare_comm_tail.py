@@ -58,10 +58,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rows", type=int, default=1024)
     parser.add_argument(
         "--phase",
-        choices=("prefill", "decode", "both"),
+        choices=("prefill", "decode", "both", "all"),
         default="prefill",
         help="Which launches to replay. prefill (default) is each layer's "
-        "widest launch, as published; decode adds decode-classified steps.",
+        "widest launch, as published; decode adds decode-classified steps; "
+        "all replays every captured launch un-subsampled -- the served "
+        "stream, row-weighted (pair with --rows 16384).",
     )
     parser.add_argument(
         "--decode-per-layer",
@@ -97,6 +99,10 @@ def select_launches(
     structure-based classifier shared with simulate_topology_matrix.
     """
     phases = classify_phases(trace)
+    if phase == "all":
+        # One bucket: the whole served stream, row-weighted by each launch's
+        # true width (pair with --rows 16384 so nothing is subsampled).
+        return [(i, "all") for i in range(len(trace.records))]
     by_layer: dict[str, list[int]] = {}
     for index, record in enumerate(trace.records):
         by_layer.setdefault(str(record["layer_name"]), []).append(index)
