@@ -26,7 +26,16 @@ unzstd rank0-pidXXXX.f32.zst
 cat rank0-pidXXXX.f32.zst.part* | unzstd -o rank0-pidXXXX.f32
 ```
 
-Captures: `humaneval/` (164 prompts, 64 max tokens, seed 20260710) and
-`humaneval-32prompt/` (32-prompt smoke variant), each for qwen
-(Qwen3-30B-A3B, 128 experts, top-8) and deepseek (deepseek-moe-16b,
-64 experts, top-6).
+Captures, each for qwen (Qwen3-30B-A3B, 128 experts, top-8) and deepseek
+(deepseek-moe-16b, 64 experts, top-6):
+
+- `humaneval/` — 164 prompts, 64 max tokens, seed 20260710.
+- `humaneval-32prompt/` — 32-prompt smoke variant.
+- `humaneval-bs256/` — the profiling-ll-pb-ep8sim serving workload replayed
+  exactly: the 512-prompt multiset of both DP ranks' shards
+  (`ep8sim_prompts.json`, reconstructed from the deterministic builder in
+  run_controlled_ab.py and sha256-verified against the recorded
+  `worker_meta.rank*.json` hashes), greedy, `ignore_eos`, 256 new tokens,
+  prefix caching off, seed 0. Every layer carries ~251 synchronized 512-row
+  decode launches — the input for the serving-matched Iagg sweep
+  (`sweep_applicability.py --launch-set decode-steps --physical-sources 2`).

@@ -25,7 +25,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", choices=MODEL_PATHS, required=True)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--num-prompts", type=int, default=32)
+    parser.add_argument("--prompts-json", type=Path, default=None,
+                        help="JSON file with {'main': [raw prompt strings]}. "
+                             "Bypasses the humaneval instruct formatting so a "
+                             "profiling run's exact prompt multiset (e.g. the "
+                             "sha-verified ep8sim shards) can be replayed.")
     parser.add_argument("--max-tokens", type=int, default=64)
+    parser.add_argument("--ignore-eos", action="store_true",
+                        help="Decode every sequence to --max-tokens, as the "
+                             "profiling runs do; keeps the decode launch "
+                             "width constant.")
+    parser.add_argument("--max-num-seqs", type=int, default=None)
+    parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--seed", type=int, default=20260710)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--overwrite", action="store_true")
@@ -58,23 +69,32 @@ def main() -> None:
     from experiments.utils.dataset_utils import format_humaneval_prompt
     from vllm import LLM, SamplingParams
 
-    dataset = load_dataset("openai/openai_humaneval", split="test")
-    prompts = [
-        format_humaneval_prompt(str(row["prompt"]))
-        for row in dataset.select(range(min(args.num_prompts, len(dataset))))
-    ]
+    if args.prompts_json is not None:
+        prompts = json.loads(args.prompts_json.read_text(encoding="utf-8"))["main"]
+    else:
+        dataset = load_dataset("openai/openai_humaneval", split="test")
+        prompts = [
+            format_humaneval_prompt(str(row["prompt"]))
+            for row in dataset.select(range(min(args.num_prompts, len(dataset))))
+        ]
 
     # Construct the engine before creating the trigger so profiling/dummy
     # forwards are excluded from the trace.
-    llm = LLM(
+    engine_kwargs = dict(
         model=model_path,
         tensor_parallel_size=1,
         trust_remote_code=True,
         enforce_eager=True,
-        max_model_len=4096,
+        # Off, matching the profiling engines: with a cycled prompt multiset,
+        # caching would drop the duplicate prefills from the captured stream.
+        enable_prefix_caching=False,
+        max_model_len=args.max_model_len,
         gpu_memory_utilization=args.gpu_memory_utilization,
         seed=args.seed,
     )
+    if args.max_num_seqs is not None:
+        engine_kwargs["max_num_seqs"] = args.max_num_seqs
+    llm = LLM(**engine_kwargs)
     trigger.touch()
     try:
         outputs = llm.generate(
@@ -82,6 +102,7 @@ def main() -> None:
             SamplingParams(
                 temperature=0.0,
                 max_tokens=args.max_tokens,
+                ignore_eos=args.ignore_eos,
                 seed=args.seed,
             ),
             use_tqdm=True,
@@ -93,9 +114,13 @@ def main() -> None:
     manifest = {
         "model": args.model,
         "model_path": model_path,
-        "dataset": "openai/openai_humaneval:test",
+        "dataset": (str(args.prompts_json) if args.prompts_json is not None
+                    else "openai/openai_humaneval:test"),
         "num_prompts": len(prompts),
         "max_tokens": args.max_tokens,
+        "ignore_eos": args.ignore_eos,
+        "max_num_seqs": args.max_num_seqs,
+        "max_model_len": args.max_model_len,
         "seed": args.seed,
         "prompt_characters": sum(map(len, prompts)),
         "generated_characters": sum(map(len, generated)),

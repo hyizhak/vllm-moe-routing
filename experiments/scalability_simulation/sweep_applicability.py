@@ -185,6 +185,23 @@ def parse_args() -> argparse.Namespace:
                              "hands each rank a block of consecutive tokens, "
                              "keeping the within-rank correlation rank-local "
                              "post-balancing feeds on.")
+    parser.add_argument("--launch-set",
+                        choices=("widest", "decode", "decode-steps"),
+                        default="widest",
+                        help="Which captured launches feed each layer's row "
+                             "pool. widest = the layer's widest (prefill) "
+                             "launch, what every published number uses. "
+                             "decode = every launch at or under "
+                             "DECODE_MAX_ROWS rows, pooled: the continuous-"
+                             "batching decode steps, the row population the "
+                             "serving Iagg figures measure. decode-steps = "
+                             "the same launches routed one step at a time.")
+    parser.add_argument("--physical-sources", type=int, default=None,
+                        help="Token owners drawn from this many ranks instead "
+                             "of the full rank count -- the serving shape "
+                             "where a fixed DP degree launches the op while "
+                             "capacity is charged against more virtual ranks "
+                             "(VLLM_LASER_PB_VIRTUAL_RANKS).")
     parser.add_argument("--seed", type=int, default=20260710)
     parser.add_argument("--verify-anchors", action="store_true",
                         help="Check reproducible cells against published numbers.")
@@ -203,15 +220,43 @@ def default_ranks(axis: str) -> list[int]:
     return [8, 32]
 
 
-def widest_launches(trace: ScoreTrace, layers: int) -> list[int]:
-    """The widest prefill launch of each of the first `layers` MoE layers."""
+DECODE_MAX_ROWS = 1024
+
+
+def launch_groups(
+    trace: ScoreTrace, layers: int, launch_set: str
+) -> list[list[int]]:
+    """Per-layer launch-index groups, each pooled into one row population.
+
+    ``widest`` is the layer's single widest launch -- the (chunked-)prefill
+    pass every published number replays. ``decode`` is every launch of
+    DECODE_MAX_ROWS rows or fewer, pooled per layer -- the continuous-batching
+    decode steps, the row population the serving Iagg figures are measured on.
+    ``decode-steps`` keeps each of those launches as its own group, so every
+    decode step is routed against its own synchronized token population --
+    the serving computation itself, aggregated by mean instead of p50.
+    The cutoff only has to separate decode widths (bounded by the serving
+    batch, a few hundred) from prefill chunks (thousands of rows).
+    """
     by_layer: dict[str, list[int]] = {}
     for index, record in enumerate(trace.records):
         by_layer.setdefault(str(record["layer_name"]), []).append(index)
-    return [
-        max(indices, key=lambda i: int(trace.records[i]["rows"]))
-        for indices in list(by_layer.values())[:layers]
-    ]
+    groups: list[list[int]] = []
+    for indices in list(by_layer.values())[:layers]:
+        if launch_set == "widest":
+            groups.append(
+                [max(indices, key=lambda i: int(trace.records[i]["rows"]))]
+            )
+        else:
+            decode = [
+                i for i in indices
+                if int(trace.records[i]["rows"]) <= DECODE_MAX_ROWS
+            ]
+            if launch_set == "decode-steps":
+                groups.extend([i] for i in decode)
+            elif decode:
+                groups.append(decode)
+    return groups
 
 
 def null_imbalance(
@@ -337,14 +382,26 @@ def main() -> None:
     for model in args.models:
         base = MODEL_SPECS[model]
         trace = ScoreTrace(args.trace_dir / model)
-        wanted = set(widest_launches(trace, args.layers))
-        loaded: list[tuple[int, dict, np.ndarray, np.ndarray, str]] = []
+        groups = launch_groups(trace, args.layers, args.launch_set)
+        group_of = {i: g for g, members in enumerate(groups) for i in members}
+        parts: dict[int, list[tuple[dict, np.ndarray]]] = {}
         for index, (record, logits) in enumerate(trace.launches()):
-            if index not in wanted:
-                continue
+            group = group_of.get(index)
+            if group is not None:
+                parts.setdefault(group, []).append((record, logits))
+        loaded: list[tuple[int, dict, np.ndarray, np.ndarray, str]] = []
+        for group in sorted(parts):
+            record = parts[group][0][0]
+            arrays = [
+                np.ascontiguousarray(logits, dtype=np.float32)
+                for _, logits in parts[group]
+            ]
+            values = arrays[0] if len(arrays) == 1 else np.concatenate(arrays)
+            # Seeded like the single-launch path: by the group's first launch
+            # index, which for widest IS the old per-launch index.
+            index = min(groups[group])
             scoring = trace_scoring_func(record)
-            values = np.ascontiguousarray(logits, dtype=np.float32)
-            # Expert popularity over the WHOLE launch, so the structural
+            # Expert popularity over the WHOLE row pool, so the structural
             # imbalance below is the width-independent asymptote rather than a
             # restatement of whatever the subsample happened to draw.
             full_probs = core.probabilities(values, scoring)
@@ -386,6 +443,15 @@ def main() -> None:
                 acc: dict[tuple[str, float | None, str], dict[str, float]] = {
                     job: {} for job in jobs
                 }
+                # decode-steps only: per-step rank imbalance, layer-averaged
+                # the way the serving sidecar loader does it, so the p50 the
+                # serving figures plot can be reproduced exactly (the mean
+                # keeps feeding the main columns).
+                step_iagg: dict[tuple[str, float | None, str],
+                                dict[int, list[float]]] = {
+                    job: {} for job in jobs
+                }
+                layer_steps: dict[str, int] = {}
                 weight = 0.0
                 null_acc: dict[str, float] = dict.fromkeys(args.placements, 0.0)
                 structural_acc: dict[str, float] = dict.fromkeys(
@@ -396,6 +462,8 @@ def main() -> None:
 
                 for index, record, values, popularity, scoring in loaded:
                     if width > values.shape[0]:
+                        if args.launch_set == "decode-steps":
+                            continue  # prefill-ramp straggler, others count
                         skipped = True
                         break
                     experts = int(record["experts"])
@@ -406,8 +474,11 @@ def main() -> None:
                     rng = np.random.default_rng(args.seed + index)
                     noise = rng.random((width, experts), dtype=np.float32)
                     sources = core.virtual_source_ranks(
-                        width, num_ranks, args.seed + index, args.sources
+                        width, args.physical_sources or num_ranks,
+                        args.seed + index, args.sources,
                     )
+                    ordinal = layer_steps.get(str(record["layer_name"]), 0)
+                    layer_steps[str(record["layer_name"])] = ordinal + 1
                     ordered = np.sort(popularity)
                     n = ordered.size
                     gini_acc += float(
@@ -472,6 +543,10 @@ def main() -> None:
                                 acc[arm, factor, placement].get(key, 0.0)
                                 + value * width
                             )
+                        if args.launch_set == "decode-steps":
+                            step_iagg[arm, factor, placement].setdefault(
+                                ordinal, []
+                            ).append(metrics["rank_imbalance"])
                     weight += width
 
                 if skipped or weight <= 0:
@@ -493,8 +568,12 @@ def main() -> None:
                         "tokens_per_rank": tokens_per_rank,
                         # The cap post-balance enforces inside ONE source
                         # rank's launch. At 1 a rank has nothing to shed.
+                        # Launch width is per PHYSICAL source, which only
+                        # differs from tokens_per_rank under --physical-sources.
                         "local_cap": core.post_balance_capacity(
-                            int(round(tokens_per_rank)) * top_k,
+                            int(round(
+                                width / (args.physical_sources or num_ranks)
+                            )) * top_k,
                             num_ranks,
                             factor if factor is not None else 1.0,
                         ),
@@ -509,6 +588,14 @@ def main() -> None:
                             k: v / weight
                             for k, v in acc[arm, factor, placement].items()
                         },
+                        **({
+                            "rank_imbalance_p50": float(np.median([
+                                float(np.mean(vals))
+                                for vals in step_iagg[
+                                    arm, factor, placement
+                                ].values()
+                            ])),
+                        } if step_iagg[arm, factor, placement] else {}),
                     })
                 print(f"  {model} ranks={num_ranks:>3} width={width:>6} "
                       f"({tokens_per_rank:.0f} tok/rank) done", flush=True)
@@ -527,6 +614,7 @@ def main() -> None:
         json.dumps({
             "kind": f"applicability_{args.axis}",
             "axis": args.axis,
+            "launch_set": args.launch_set,
             "arms": list(arms),
             "models": args.models,
             "ranks": rank_counts,
