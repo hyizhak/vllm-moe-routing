@@ -34,6 +34,21 @@ should center on them:
   `comm_cost_tiers` explicitly (e.g. `intra_node == inter_node`) to force flat
   costs across nodes. Gain source: less cross-GPU all-to-all traffic → lower
   dispatch/combine time.
+  **EPLB integration (implemented 2026-08-31; evaluation pending):** **on by
+  default** whenever EPLB runs with a comm-aware LASER arm —
+  `placement_policy` defaults to `auto`, which resolves to `rank_pinned` when
+  any MoE layer requests locality (comm-only / comm-tail / explicit
+  `enable_locality`) and to `balanced` otherwise; set
+  `--eplb-config '{"placement_policy": "balanced"}'` to opt out. Still needs
+  `num_redundant_experts >= EP size` (`pins_per_rank` defaults to 1) —
+  each EP rank holds a replica of the hottest expert *non-local to that rank*
+  (per-rank send-side demand from the existing unsynced load window, pinned
+  against the phase-1 home placement so pins don't oscillate; remaining
+  redundant slots keep the greedy balance policy; inter-node demand weighted
+  higher on multi-node). Localizes the frozen head that comm/comm-tail
+  routing can never move, at zero accuracy cost; dispatch already prefers the
+  local replica and LASER costs refresh on rearrange. Design + status:
+  `experiments/writeup/eplb_pinning/eplb_pinning_design.md`.
 - **LASER comm-tail = comm-aware routing of the top-k TAIL only**
   (`comm_tail_only`; sweep mode `comm-tail`; result folder `laser-comm-tail`;
   label `TopK+CommTail`). Implies `comm_cost_only` + `enable_locality` +

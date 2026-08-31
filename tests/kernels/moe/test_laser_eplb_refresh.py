@@ -148,3 +148,48 @@ def test_eplb_rearrange_hook_reaches_nested_laser_layers():
     _refresh_laser_locality_after_rearrange(model)
 
     assert _local_logical_experts(router) == {0, 5}
+
+
+def test_locality_ranks_follow_eplb_dispatch_owner():
+    """laser_expert_locality_ranks must hold the dispatch-matched owner under
+    EPLB -- the local replica's rank when one exists, else the rank of the
+    ep_rank % count replica -- not the static owner formula. The static fill
+    was the documented EPLB-blind gap (live for AgRs / minimize_fanout), and
+    rank-pinned placement would widen it: a pinned expert must read as local
+    to the pinning rank here, exactly as it does in the cost vector."""
+    router = _build_router(ep_rank=0)
+    # Initial linear map: dispatch owner coincides with the static formula.
+    assert torch.equal(
+        router.laser_expert_locality_ranks,
+        torch.tensor([0, 0, 1, 1, 2, 2, 3, 3], dtype=torch.int32),
+    )
+
+    router.logical_to_physical_map.copy_(
+        torch.tensor(_REARRANGED_L2P, dtype=torch.int32)
+    )
+    router._laser_maybe_refresh_for_eplb()
+    # rank 0 after the rearrange: logical 5 has a LOCAL replica (slot 1) so
+    # it must read rank 0 (static formula says 2); logical 1 moved to slot 2
+    # (rank 1, static says 0); logical 3 moved to slot 4 (rank 2, static
+    # says 1). Entries 6..7 are beyond the logical count and keep the
+    # static formula.
+    assert torch.equal(
+        router.laser_expert_locality_ranks,
+        torch.tensor([0, 1, 1, 2, 2, 0, 3, 3], dtype=torch.int32),
+    )
+
+
+def test_locality_ranks_are_rank_specific_under_eplb():
+    """The dispatch owner depends on the observing rank: each rank must see
+    its own local replicas as local."""
+    router = _build_router(ep_rank=3)
+    router.logical_to_physical_map.copy_(
+        torch.tensor(_REARRANGED_L2P, dtype=torch.int32)
+    )
+    router._laser_maybe_refresh_for_eplb()
+    # rank 3 holds slots 6 and 7: logical 5 (slot 6) and logical 4 (slot 7)
+    # are local; non-local experts resolve via 3 % count.
+    assert torch.equal(
+        router.laser_expert_locality_ranks,
+        torch.tensor([0, 1, 1, 2, 3, 3, 3, 3], dtype=torch.int32),
+    )

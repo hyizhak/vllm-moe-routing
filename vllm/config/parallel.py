@@ -55,6 +55,29 @@ class EPLBConfig:
     num_redundant_experts: int = Field(default=0, ge=0)
     """Number of redundant experts to use for expert parallelism."""
 
+    placement_policy: Literal["auto", "balanced", "rank_pinned"] = "auto"
+    """Placement policy for the rearrangement algorithm.
+
+    - `auto` (default): `rank_pinned` when the model runs LASER comm-aware
+      routing (`comm_cost_only` / `comm_tail_only` / `enable_locality`) —
+      placement is what localizes the frozen head that routing cannot move —
+      and `balanced` otherwise. An explicit value always wins.
+    - `balanced`: the DeepSeek EPLB algorithm — replicate the
+      globally hottest experts and pack physical slots to flatten per-GPU
+      load. Locality-blind.
+    - `rank_pinned`: reserve `pins_per_rank` slots on every EP rank and pin
+      there replicas of the hottest experts *non-local to that rank* (judged
+      against the balanced home placement, weighted by comm-cost tier on
+      multi-node deployments); remaining redundancy stays balanced. Turns the
+      head of each rank's remote traffic into local dispatch, compounding
+      with LASER comm/comm-tail routing. Requires
+      `num_redundant_experts >= EP size` to take effect."""
+
+    pins_per_rank: int = Field(default=1, ge=0)
+    """Physical slots per EP rank the `rank_pinned` placement policy reserves
+    for that rank's hottest non-local experts. Clamped to the available
+    redundancy (`num_redundant_experts // EP size`). Ignored by `balanced`."""
+
     log_balancedness: bool = False
     """
     Log the balancedness each step of expert parallelism.

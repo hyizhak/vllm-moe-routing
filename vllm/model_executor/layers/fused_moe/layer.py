@@ -2988,33 +2988,6 @@ class LaserRoutingMixin:
 
         self.laser_locality_costs.zero_()
         self.laser_locality_enabled = False
-        if hasattr(self, "laser_expert_locality_ranks"):
-            expert_ids = torch.arange(
-                self.global_num_experts,
-                device=self.laser_expert_locality_ranks.device,
-                dtype=torch.long,
-            )
-            expert_locality_ranks = self._laser_expert_owner_ranks(expert_ids)
-            if self.dp_size > 1 and self.ep_size % self.dp_size == 0:
-                ranks_per_dp = max(int(self.ep_size) // int(self.dp_size), 1)
-                expert_locality_ranks = torch.div(
-                    expert_locality_ranks,
-                    ranks_per_dp,
-                    rounding_mode="floor",
-                ).clamp(max=int(self.dp_size) - 1)
-            virtual_ranks = self._laser_comm_virtual_ranks
-            if virtual_ranks > 1:
-                # Same linear placement the offline replay uses:
-                # expert e -> floor(e * V / E). Replaces the DP-collapsed
-                # physical map above, which this mode is deliberately
-                # standing in for.
-                n = int(self.global_num_experts)
-                expert_locality_ranks = torch.div(
-                    expert_ids * virtual_ranks, n, rounding_mode="floor"
-                ).clamp(max=virtual_ranks - 1)
-            self.laser_expert_locality_ranks.copy_(
-                expert_locality_ranks.to(dtype=torch.int32),
-            )
 
         # Expert -> owning EP rank, for rank-granularity load aggregation
         # (int64: scatter_add_/gather index). Unlike
@@ -3072,6 +3045,42 @@ class LaserRoutingMixin:
             ).to(dtype=ep_owner_ranks.dtype)
             ep_owner_ranks = ep_owner_ranks.clone()
             ep_owner_ranks[:n] = resolved
+
+        if hasattr(self, "laser_expert_locality_ranks"):
+            # Token-locality consumers (AgRs dispatch, minimize_fanout) must
+            # see the rank a token's assignment would actually REACH. Under
+            # EPLB that is the dispatch-matched owner computed above (the
+            # local replica when one exists, else the ep_rank % count
+            # replica); filling from the static owner formula here was the
+            # EPLB-blind gap left open when the rearrange-driven refresh
+            # landed, and rank-pinned placement would widen it.
+            expert_ids = torch.arange(
+                self.global_num_experts,
+                device=ep_owner_ranks.device,
+                dtype=torch.long,
+            )
+            expert_locality_ranks = ep_owner_ranks
+            if self.dp_size > 1 and self.ep_size % self.dp_size == 0:
+                ranks_per_dp = max(int(self.ep_size) // int(self.dp_size), 1)
+                expert_locality_ranks = torch.div(
+                    expert_locality_ranks,
+                    ranks_per_dp,
+                    rounding_mode="floor",
+                ).clamp(max=int(self.dp_size) - 1)
+            virtual_ranks = self._laser_comm_virtual_ranks
+            if virtual_ranks > 1:
+                # Same linear placement the offline replay uses:
+                # expert e -> floor(e * V / E). Replaces the DP-collapsed
+                # physical map above, which this mode is deliberately
+                # standing in for.
+                n_experts = int(self.global_num_experts)
+                expert_locality_ranks = torch.div(
+                    expert_ids * virtual_ranks, n_experts, rounding_mode="floor"
+                ).clamp(max=virtual_ranks - 1)
+            self.laser_expert_locality_ranks.copy_(
+                expert_locality_ranks.to(dtype=torch.int32),
+            )
+
         # VLLM_LASER_PB_VIRTUAL_RANKS: pretend the experts are spread over N
         # ranks for the POST-BALANCE stage only. Physical dispatch, locality
         # costs and RF are untouched -- this re-partitions the expert->rank map
