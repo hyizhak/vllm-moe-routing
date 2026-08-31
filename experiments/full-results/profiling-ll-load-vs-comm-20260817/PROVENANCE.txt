@@ -31,41 +31,61 @@ Sign convention: A = replay_base (vanilla), B = replay_laser, and
 d_step_wall = B - A, so POSITIVE MEANS LASER SLOWER.
 
 ================================================================================
-39501108 -- eager, cf 1.1.  STILL PRE-FIX.  Backs load_vs_comm_report.md.
+39501108 -- eager, cf 1.1.  RE-ANALYZED 2026-08-31.  Backs load_vs_comm_report.md.
 ================================================================================
-VERIFIED as the raw analysis behind writeup/load_vs_comm/load_vs_comm_report.md:
-collect_mechanism_deltas.py --campaign-dir <this subtree> reproduces the
-committed mechanism_deltas.csv BYTE-FOR-BYTE (24 rows), and Table 1 matches
-(qwen/gsm8k load d_comm -37.09, dispatch -1.74, combine -35.35, wall -27.58 ms
-/ -12.22%; comm -17.02 / -8.45 / -8.57). All 24 cells read valid=True; the
-sweep_failures.json verdicts calling them invalid are stale and the report
-says so.
+VERIFIED as the raw analysis behind writeup/load_vs_comm/load_vs_comm_report.md.
+Table 1's headline cell reproduces to three decimals BOTH before and after the
+re-analysis: qwen/gsm8k laser-load bpr512 d_step_wall -27.580, d_comm_only
+-37.090 (report: -27.58 ms / -12.22%, d_comm -37.09, dispatch -1.74, combine
+-35.35).
 
-THE DEFECT IT CARRIES.  These analyses predate 746137ee5. The old
-_EXPERT_GEMM_RE ended `...|cutlass_moe|batched_.*gemm`, and
-`batched_triton_kernel` -- the LL decode path's expert kernel, the largest in
-every LL trace -- contains no "gemm", so it fell through to OTHER_MOE.
-746137ee5 (nsys_intervals.py:203) added
-`|batched_triton_kernel|expert_triton_kernel`.
-  SURVIVES the fix: step_wall, comm_active, comm_only, moe_bubble, gpu_idle --
-    measured UNCHANGED TO THE MILLISECOND. So d_wall, d_comm, the
-    dispatch/combine split and the volume-vs-skew attribution all stand.
-  INVALIDATED: anything on other_moe / compute_active -- specifically the
-    report's "post-balance costs 3-4x more routing overhead" claim
-    (+8.2..8.6 vs +2.1..2.4 ms/step) and its comm_compute_overlap discussion.
+RE-ANALYZED (array job 43189264, 6 shards x 8 analyses, ~5 min/shard;
+~/reanalyze_campaign.py + ~/reanalyze_39501108.sbatch).  All 24 cells, forward
+and reversed = 48 analyses, 48/48 succeeded.  CPU only, no GPU, no
+re-recording.
 
-WHY IT WAS NOT RE-ANALYZED LIKE 40652983 WAS.  run_profiling.py's drop_sqlite
-reclaimed each trace once its analyses finished. All 12 laser-load cells retain
->=8 sqlite, but all 12 laser-comm cells retain only 6 -- the shared baseline
-replay is gone, and drop_sqlite early-returns only for SYMLINKED shared dirs
-while the comm cells' replay_base is a real directory. The report is
-load-VS-comm, so half of it cannot be regenerated at any effort; a GPU re-run
-is the only route. Traces are now retained by default (--keep-traces flipped to
-BooleanOptionalAction/True), so this is a one-time loss.
+WHY THIS WAS POSSIBLE -- the earlier note in this file was WRONG, and the
+correction matters for anyone reading the campaign history.  It claimed the
+comm cells' replay_base was a real directory whose sqlite the reclaim had
+deleted, so "half the report can never be regenerated".  The filesystem says
+the opposite:
+    laser-load/*/replay_base  = drwxr-sr-x   real directories
+    laser-comm/*/replay_base  = lrwxrwxrwx   SYMLINKS to the paired load cell
+and run_profiling.py:243-245 drop_sqlite() early-returns on a symlink
+("shared dir: owner cell handles it").  The comm baselines were therefore
+never reclaimed -- they ARE the load cells' files.  Twelve distinct baseline
+records, each shared by the load/comm pair of one workload.  All 24 cells hold
+2 sqlite in each of replay_base / replay_laser / replay_base_r /
+replay_laser_r: 168 sqlite, 51 GB, still on netscratch.
 
-Minor: the report's header says the analyses were "regenerated 2026-08-19";
-every on-disk summary.json has an mtime of 2026-08-17 17:08-17:30. The numbers
-reproduce exactly, so it is the date line that is wrong.
+WHAT CHANGED, AND THE INVARIANCE THAT PROVES IT IS ONLY THE CATEGORISATION.
+Re-run under 746137ee5 with the trim held at (4,3) -- all 24 cells already
+passed their gates, so unlike 40652983 the trim had nothing to fix, and moving
+it would have stopped the published numbers reproducing.  Exactly one thing
+therefore changes:
+  batched_triton_kernel   OTHER_MOE/moe_glue_compute -> EXPERT_COMPUTE/expert_gemm
+                          242,257.9 ms in the qwen/gsm8k/bpr512 load cell alone
+  its interstice copies   NON_MOE/interstice_other   -> DUMMY_MOE/dummy_moe
+  16 of 24 cells affected (deepseek + qwen).  The 8 mixtral cells are FP8 and
+  run the CUTLASS path, so batched_triton_kernel never appears there at all.
+Measured across all 24 cells, old vs new:
+  MAX |change in d_step_wall|  = 0.0000 ms
+  MAX |change in d_comm_only|  = 0.0000 ms
+  valid=True before: 24/24.  valid=True after: 24/24.
+d_other_moe DID move (e.g. +2.240 -> +2.067, +1.613 -> +1.812) -- it is the
+arm DELTA, so it shifts far less than the per-arm absolutes do.
+
+CONSEQUENCE FOR THE REPORT.  d_wall, d_comm, the dispatch/combine split and the
+volume-vs-skew attribution were never in doubt and are unchanged.  The claims
+that WERE invalidated -- "post-balance costs 3-4x more routing overhead"
+(+8.2..8.6 vs +2.1..2.4 ms/step) and the comm_compute_overlap discussion --
+now rest on corrected other_moe / compute_active and can be RE-DERIVED rather
+than retracted.  Re-run collect_mechanism_deltas.py against this subtree to
+refresh mechanism_deltas.csv before quoting either.
+
+Minor, unchanged: the report's header says the analyses were "regenerated
+2026-08-19"; the pre-re-analysis mtimes were 2026-08-17 17:08-17:30.  It is
+the date line that was wrong.
 
 ================================================================================
 40652983 -- CUDA graphs, cf 1.0.  RE-ANALYZED 2026-08-31.  USE THIS ONE.
