@@ -124,6 +124,25 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
 logger = init_logger(__name__)
 
 
+# LASER routing state that the CUDA kernel reads through raw pointers baked
+# into captured CUDA graphs. A refresh may rewrite their CONTENTS in place at
+# any time (that is how EPLB rearrangement and the online tuner reach a
+# captured graph), but the tensor objects themselves must outlive capture.
+_LASER_GRAPH_POINTER_BUFFERS = (
+    "laser_locality_costs",
+    "laser_locality_costs_base",
+    "laser_expert_locality_ranks",
+    "laser_expert_ep_ranks",
+    "laser_expert_ep_ranks_i32",
+    "laser_comm_base_costs",
+    "laser_comm_base_costs_base",
+    "laser_load_ema",
+    "laser_ema_weight",
+    "laser_ema_decay",
+    "laser_post_balance_capacity",
+)
+
+
 def _laser_pb_virtual_ranks() -> int:
     """Virtual EP-rank count for the post-balance stage (0/1 = off).
 
@@ -2759,7 +2778,29 @@ class LaserRoutingMixin:
         sig = (id(l2p), int(l2p._version))
         if sig != getattr(self, "_laser_eplb_map_sig", None):
             self._laser_eplb_map_sig = sig
+            # A refresh driven from EplbState.rearrange() lands AFTER the
+            # decode CUDA graphs were captured, and those graphs hold raw
+            # pointers into the buffers below. Every lazy register_buffer in
+            # _refresh_laser_locality_state is hasattr-guarded and fires at
+            # layer init, so a post-capture refresh must only hit the
+            # in-place copy_/fill_/zero_ branches. Verify that rather than
+            # trust it: swapping a tensor object here would leave the graphs
+            # reading freed memory, which fails silently as wrong routing.
+            before = {
+                name: buf.data_ptr()
+                for name in _LASER_GRAPH_POINTER_BUFFERS
+                if (buf := getattr(self, name, None)) is not None
+            }
             self._refresh_laser_locality_state()
+            for name, ptr in before.items():
+                buf = getattr(self, name, None)
+                if buf is None or buf.data_ptr() != ptr:
+                    raise RuntimeError(
+                        f"LASER buffer {name!r} was reallocated by an EPLB "
+                        "locality refresh; CUDA graphs captured before this "
+                        "point still point at the old storage. It must be "
+                        "updated in place."
+                    )
             # The memoized per-call plan and pb workspace signature may embed
             # placement-derived state; re-derive them after a rearrange.
             self._laser_call_plan_key = None

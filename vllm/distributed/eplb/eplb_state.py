@@ -49,6 +49,34 @@ from .rebalance_execute import rearrange_expert_weights_inplace
 logger = init_logger(__name__)
 
 
+def _refresh_laser_locality_after_rearrange(model: "MixtureOfExperts") -> None:
+    """Rebuild LASER's placement-derived routing state after a rearrangement.
+
+    LASER caches per-expert locality costs -- which EP rank holds a physical
+    replica of each logical expert -- in device buffers its routing kernel
+    reads by pointer. EPLB updates `logical_to_physical_map` in place, so
+    those buffers go stale on every rearrange.
+
+    The layer has its own O(1) staleness check, but it runs at the top of
+    `laser_routing`, which is captured in the decode CUDA graphs and so never
+    re-executes at replay. With graphs on (no `--enforce-eager`, and a
+    `max_num_batched_tokens` inside the capture sizes, i.e. every forward is a
+    replay) that check fires exactly once, at capture, and LASER then routes
+    against the INITIAL placement for the rest of the run. Driving it from
+    here -- outside the graph, at the one point where the map actually
+    changes -- is what makes EPLB replication and LASER locality compound.
+
+    Kept as a duck-typed walk so eplb_state takes no dependency on the LASER
+    layer; the per-layer version check makes a spurious call a no-op.
+    """
+    if not isinstance(model, torch.nn.Module):
+        return
+    for module in model.modules():
+        refresh = getattr(module, "_laser_maybe_refresh_for_eplb", None)
+        if refresh is not None:
+            refresh()
+
+
 @dataclass
 class EplbModelState:
     """EPLB metrics."""
@@ -673,6 +701,10 @@ class EplbState:
                     new_logical_to_physical_map
                 )
                 eplb_model_state.logical_replica_count.copy_(new_logical_replica_count)
+                # The placement just moved; rebuild any LASER locality state
+                # derived from it. Must happen here rather than inside the
+                # routing call, which is CUDA-graph captured.
+                _refresh_laser_locality_after_rearrange(eplb_model_state.model)
 
         if is_main_rank:
             assert time_start is not None
