@@ -14,7 +14,6 @@ import torch
 from vllm.distributed.eplb.rebalance_algo import (
     predicted_rank_loads,
     rebalance_experts,
-    rebalance_experts_hierarchical,
 )
 
 
@@ -42,24 +41,18 @@ def _check_contract(phy2log, log2phy, logcnt, num_replicas, num_log):
         assert len(seen) == num_replicas
 
 
-def _phase1_replica_mask(weight, phase1_replicas, num_groups, num_nodes, num_gpus):
-    """Reproduce phase 1 exactly and return has_replica [layers, E, R] plus
-    the phase-1 phy2log (the home placement pins are judged against)."""
-    if num_groups % num_nodes == 0:
-        phy2log1, _, _ = rebalance_experts_hierarchical(
-            weight.float(), phase1_replicas, num_groups, num_nodes, num_gpus
-        )
-    else:
-        phy2log1, _, _ = rebalance_experts_hierarchical(
-            weight.float(), phase1_replicas, 1, 1, num_gpus
-        )
-    slots_per_gpu = phase1_replicas // num_gpus
-    slot_rank = torch.arange(phase1_replicas) // slots_per_gpu
-    num_layers, num_log = weight.shape
-    has = torch.zeros(num_layers, num_log, num_gpus, dtype=torch.bool)
-    for i in range(num_layers):
-        has[i, phy2log1[i], slot_rank] = True
-    return has, phy2log1
+def _static_home_mask(num_log, num_gpus):
+    """The rank_pinned home layout: static linear shares (first
+    `num_log % num_gpus` ranks one larger), identical for every layer and
+    every rearrangement -- the replica-only policy never moves them."""
+    base, rem = divmod(num_log, num_gpus)
+    has = torch.zeros(num_log, num_gpus, dtype=torch.bool)
+    offset = 0
+    for g in range(num_gpus):
+        count = base + (1 if g < rem else 0)
+        has[offset : offset + count, g] = True
+        offset += count
+    return has
 
 
 def _pinned_slots(g, phy_per_gpu, slots1_per_gpu, pins):
@@ -77,14 +70,14 @@ def test_every_rank_pins_its_hottest_non_local_expert():
             [20, 107, 104, 64, 19, 197, 187, 157],
         ]
     )
-    has, _ = _phase1_replica_mask(weight, phase1, num_log, 1, num_gpus)
+    has = _static_home_mask(num_log, num_gpus)
 
     # Give each rank one dominant non-local expert, per layer.
     demand = torch.ones(num_layers, num_gpus, num_log)
     targets = torch.zeros(num_layers, num_gpus, dtype=torch.int64)
     for i in range(num_layers):
         for g in range(num_gpus):
-            non_local = torch.nonzero(~has[i, :, g]).flatten()
+            non_local = torch.nonzero(~has[:, g]).flatten()
             assert len(non_local) > 0
             target = int(non_local[(g + i) % len(non_local)])
             targets[i, g] = target
@@ -114,13 +107,13 @@ def test_pin_skips_experts_already_local():
     num_replicas, pins = 12, 1
     phase1 = num_replicas - num_gpus * pins
     weight = torch.tensor([[90, 132, 40, 61, 104, 165, 39, 4]])
-    has, _ = _phase1_replica_mask(weight, phase1, num_log, 1, num_gpus)
+    has = _static_home_mask(num_log, num_gpus)
 
     demand = torch.ones(1, num_gpus, num_log)
     expected = torch.zeros(num_gpus, dtype=torch.int64)
     for g in range(num_gpus):
-        local = torch.nonzero(has[0, :, g]).flatten()
-        non_local = torch.nonzero(~has[0, :, g]).flatten()
+        local = torch.nonzero(has[:, g]).flatten()
+        non_local = torch.nonzero(~has[:, g]).flatten()
         # Overwhelming demand on a LOCAL expert, moderate on a non-local one.
         demand[0, g, int(local[0])] = 10_000.0
         expected[g] = int(non_local[0])
@@ -149,13 +142,13 @@ def test_tier_weighting_prefers_inter_node_demand():
     gpus_per_node = num_gpus // num_nodes
 
     for nodes in (2, 1):
-        has, _ = _phase1_replica_mask(weight, phase1, num_log, nodes, num_gpus)
+        has = _static_home_mask(num_log, num_gpus)
         rank0_node_ranks = list(range(gpus_per_node)) if nodes == 2 else []
         intra, inter = None, None
         for e in range(num_log):
-            if has[0, e, 0]:
+            if has[e, 0]:
                 continue
-            on_my_node = any(has[0, e, r] for r in rank0_node_ranks)
+            on_my_node = any(has[e, r] for r in rank0_node_ranks)
             if nodes == 2 and on_my_node and intra is None:
                 intra = e
             elif (nodes == 1 or not on_my_node) and inter is None:
@@ -170,7 +163,7 @@ def test_tier_weighting_prefers_inter_node_demand():
             expected = inter
         else:
             # Single node: two non-local experts, raw demand decides.
-            others = torch.nonzero(~has[0, :, 0]).flatten()
+            others = torch.nonzero(~has[:, 0]).flatten()
             assert len(others) >= 2
             a, b = int(others[0]), int(others[1])
             demand = torch.zeros(1, num_gpus, num_log)
@@ -197,7 +190,7 @@ def test_greedy_fallback_when_no_demand():
     num_replicas, pins = 12, 1
     phase1 = num_replicas - num_gpus * pins
     weight = torch.tensor([[90, 132, 40, 61, 104, 165, 39, 4]])
-    has, _ = _phase1_replica_mask(weight, phase1, num_log, 1, num_gpus)
+    has = _static_home_mask(num_log, num_gpus)
     demand = torch.zeros(1, num_gpus, num_log)
 
     phy2log, log2phy, logcnt = rebalance_experts(
@@ -209,7 +202,7 @@ def test_greedy_fallback_when_no_demand():
     slots1_per_gpu = phase1 // num_gpus
     for g in range(num_gpus):
         (slot,) = _pinned_slots(g, phy_per_gpu, slots1_per_gpu, pins)
-        assert not bool(has[0, int(phy2log[0, slot]), g]), (
+        assert not bool(has[int(phy2log[0, slot]), g]), (
             "greedy fallback pinned an expert already local to the rank"
         )
 
@@ -239,10 +232,10 @@ def test_all_redundancy_pinned_by_default():
     num_replicas, pins = 16, 2  # redundancy = 8 = num_gpus * 2 -> all pinned
     phase1 = num_replicas - num_gpus * pins  # == num_log, no greedy slack
     weight = torch.tensor([[90, 132, 40, 61, 104, 165, 39, 4]])
-    has, _ = _phase1_replica_mask(weight, phase1, num_log, 1, num_gpus)
+    has = _static_home_mask(num_log, num_gpus)
 
     demand = torch.zeros(1, num_gpus, num_log)
-    non_local0 = torch.nonzero(~has[0, :, 0]).flatten()
+    non_local0 = torch.nonzero(~has[:, 0]).flatten()
     first, second = int(non_local0[0]), int(non_local0[1])
     demand[0, 0, first] = 500.0
     demand[0, 0, second] = 300.0

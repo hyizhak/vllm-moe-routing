@@ -9,16 +9,16 @@ policy, and the LASER locality refresh hook fires on the updated map -- so a
 pinned expert reads as local (cost 0, dispatch owner = this rank) on the rank
 that pinned it.
 
-Demand is crafted so each rank's hottest non-local expert is known:
+Under the replica-only policy the homes are static linear shares -- rank 0
+owns {e0, e1} (slots 0, 1), rank 1 owns {e2, e3} (slots 3, 4) -- and never
+move; only each rank's spare slot is re-decided:
 
-  global load  w = [110, 90, 111, 100]  ->  phase-1 homes (P1=4, 2/GPU):
-  GPU0 = {e2, e1}, GPU1 = {e0, e3}
-  rank 0 demand [100, 10, 10, 90]   -> hottest non-local e0 -> pinned slot 2
-  rank 1 demand [10, 80, 101, 10]   -> hottest non-local e2 -> pinned slot 5
+  rank 0 demand [100, 10, 10, 90]  -> hottest non-local e3 -> pinned slot 2
+  rank 1 demand [10, 80, 101, 10]  -> hottest non-local e1 -> pinned slot 5
 
-Expected physical_to_logical_map per layer: [2, 1, 0, 0, 3, 2].
-A demand-row swap between ranks would pin e1 on rank 1 instead of e2, so the
-gather ordering is load-bearing for this expectation.
+Expected physical_to_logical_map per layer: [0, 1, 3, 2, 3, 1].
+A demand-row swap between ranks would pin e2 on rank 0 instead of e3 (101 vs
+90), so the gather ordering is load-bearing for this expectation.
 """
 
 import types
@@ -55,12 +55,12 @@ RANK_SLOT_LOADS = {
     0: {0: 60, 4: 40, 1: 10, 2: 10, 3: 90},
     1: {0: 5, 4: 5, 1: 30, 5: 50, 2: 101, 3: 10},
 }
-EXPECTED_PHY2LOG = [2, 1, 0, 0, 3, 2]
-EXPECTED_CNT = [2, 1, 2, 1]
-EXPECTED_LOCAL_LOGICAL = {0: {0, 1, 2}, 1: {0, 2, 3}}
+EXPECTED_PHY2LOG = [0, 1, 3, 2, 3, 1]
+EXPECTED_CNT = [1, 2, 1, 2]
+EXPECTED_LOCAL_LOGICAL = {0: {0, 1, 3}, 1: {1, 2, 3}}
 EXPECTED_LOCALITY_RANKS = {
-    0: [0, 0, 0, 1, 1, 1],
-    1: [1, 0, 1, 1, 1, 1],
+    0: [0, 0, 1, 0, 1, 1],
+    1: [0, 1, 1, 1, 1, 1],
 }
 
 
@@ -186,10 +186,10 @@ def _worker(env, world_size) -> None:
         got = model_state.physical_to_logical_map[layer].tolist()
         assert got == EXPECTED_PHY2LOG, f"layer {layer}: {got}"
         assert model_state.logical_replica_count[layer].tolist() == EXPECTED_CNT
-    # Pinned replicas land in each rank's reserved tail slot with the next
-    # replica ordinal, so log2phy rows stay front-packed.
-    assert model_state.logical_to_physical_map[0, 0].tolist() == [3, 2, -1]
-    assert model_state.logical_to_physical_map[0, 2].tolist() == [0, 5, -1]
+    # Pinned replicas land in each rank's spare tail slot with the next
+    # replica ordinal, so log2phy rows stay front-packed (home first).
+    assert model_state.logical_to_physical_map[0, 1].tolist() == [1, 5, -1]
+    assert model_state.logical_to_physical_map[0, 3].tolist() == [4, 2, -1]
 
     # The rearrange must have refreshed LASER through the hook: the pinned
     # expert reads cost 0 and dispatch-owner == this rank, with no explicit

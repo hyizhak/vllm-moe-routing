@@ -222,130 +222,117 @@ def rebalance_experts_rank_pinned(
     pins_per_rank: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Rank-pinned placement: each EP rank holds replica(s) of the hottest
-    expert(s) *non-local to that specific rank*, so the head of every rank's
-    remote traffic becomes local by placement.
+    Replica-only placement: logical experts keep STATIC linear homes and are
+    never rearranged; only each rank's spare (redundant) slots are re-decided
+    per rearrangement, holding replicas of the hottest experts *non-local to
+    that specific rank*.
 
-    Phase 1 runs the balanced policy with `num_gpus * pins_per_rank` physical
-    slots reserved, which defines every expert's *home* placement. With the
-    full redundancy pinned (the default: `pins_per_rank` resolves to
-    `num_redundant // num_gpus`), phase 1 holds no redundancy at all -- it is
-    a pure balanced single-copy placement, and every replica in the system is
-    a demand pin; only the indivisible remainder (`num_redundant % num_gpus`
-    slots, zero when the expert count divides the GPU count) stays with the
-    greedy policy. Phase 2 fills each rank's reserved slots with the experts
-    maximizing `demand[rank, e] * cost(rank, e)`, where `cost` is the comm
-    tier of reaching `e`'s nearest phase-1 replica (0 local / 1 intra-node /
-    2 inter-node — LASER's default ordinals; with one node this collapses to
-    binary, i.e. a plain demand argmax over non-local experts).
+    Home layout, identical for every layer and every rearrangement: rank `g`
+    holds its contiguous linear share of the logical experts (first
+    `num_log % num_gpus` ranks get one extra — the same convention as vanilla
+    non-EPLB expert parallelism and LASER's owner-rank formula) at the front
+    of its physical block, spare slots at the tail. Because homes are
+    constant, a pin can never make its own expert look local to the *next*
+    decision (no oscillation), and `rearrange_expert_weights_inplace` only
+    ever copies weights for spare slots — home slots are always unchanged.
 
-    Non-locality is judged against the phase-1 homes, NOT the final pinned
-    placement: judging against the pinned map would make a successful pin
-    delete itself at the next rearrangement (the expert becomes "local", the
-    runner-up gets the slot, and the placement oscillates). Homes move only
-    when load moves, so pins are stable under stable demand.
+    Each spare slot holds the expert maximizing
+    `demand[rank, e] * cost(rank, e)` among experts without a copy already on
+    the rank, where `cost` is the comm tier of the expert's home
+    (0 local / 1 intra-node / 2 inter-node; with one node this collapses to a
+    plain demand argmax over non-local experts). `pins_per_rank < 0` (the
+    default) makes every spare slot a demand pin; a non-negative value caps
+    the demand pins per rank and fills the remaining spare slots — like any
+    slot with no scored demand (cold start, the profile rearrange) — with the
+    greedy per-replica-load pick, skipping experts already on the rank.
 
-    A rank with no recorded non-local demand (cold start, or everything
-    already local) spends its slot the way the balanced policy would: on the
-    globally hottest per-replica expert not already on that rank.
+    `num_groups` is accepted for signature parity with the balanced policy
+    and ignored: grouping only affects load-driven packing, and homes here
+    are static.
 
     Parameters:
         weight: [num_layers, num_logical_experts], global load statistics
+            (used only for the greedy fallback picks)
         demand: [num_layers, num_gpus, num_logical_experts], send-side
-            per-rank load statistics (tokens each rank routed to each
-            logical expert)
-        num_physical_experts: total physical slots after replication
-        num_groups / num_nodes / num_gpus: as in `rebalance_experts`
-        pins_per_rank: reserved slots per rank; caller must ensure
-            `num_physical_experts - num_gpus * pins_per_rank >= num_logical`
+            per-rank load statistics
+        num_physical_experts: total physical slots
+        num_nodes / num_gpus: as in `rebalance_experts`
+        pins_per_rank: demand pins per rank; negative = all spare slots
 
     Returns:
         phy2log, phyrank, logcnt — same contract as
         `rebalance_experts_hierarchical`.
     """
     num_layers, num_log = weight.shape
-    pins = int(pins_per_rank)
-    assert pins > 0
-    phase1_replicas = num_physical_experts - num_gpus * pins
-    assert phase1_replicas >= num_log, (
-        f"rank_pinned needs at least {num_gpus * pins} redundant experts, "
-        f"got {num_physical_experts - num_log}"
-    )
+    device = weight.device
+    assert num_physical_experts % num_gpus == 0
+    assert num_gpus % num_nodes == 0
+    phy_per_gpu = num_physical_experts // num_gpus
     assert demand.shape == (num_layers, num_gpus, num_log), (
         f"demand shape {tuple(demand.shape)} != "
         f"{(num_layers, num_gpus, num_log)}"
     )
-    device = weight.device
     demand = demand.to(device=device, dtype=torch.float32)
 
-    if num_groups % num_nodes == 0:
-        phy2log1, phyrank1, logcnt1 = rebalance_experts_hierarchical(
-            weight, phase1_replicas, num_groups, num_nodes, num_gpus
-        )
-    else:
-        phy2log1, phyrank1, logcnt1 = rebalance_experts_hierarchical(
-            weight, phase1_replicas, 1, 1, num_gpus
-        )
+    base = num_log // num_gpus
+    remainder = num_log % num_gpus
+    home_counts = [base + (1 if g < remainder else 0) for g in range(num_gpus)]
+    # P is a multiple of num_gpus and P >= num_log, so P/R >= ceil(E/R).
+    assert phy_per_gpu >= max(home_counts)
 
-    slots1_per_gpu = phase1_replicas // num_gpus
-    phy_per_gpu = num_physical_experts // num_gpus
-    gpus_per_node = num_gpus // num_nodes
-    # Home rank of each phase-1 slot; phase-1 slots are packed contiguously
-    # per GPU, and the final map keeps each GPU's phase-1 slots at the front
-    # of its (larger) contiguous block, pins at the tail.
-    slot_rank1 = (
-        torch.arange(phase1_replicas, dtype=torch.int64, device=device)
-        // slots1_per_gpu
+    home_phy2log = torch.full(
+        (num_physical_experts,), -1, dtype=torch.int64, device=device
     )
+    has_home = torch.zeros(num_log, num_gpus, dtype=torch.bool, device=device)
+    offset = 0
+    for g in range(num_gpus):
+        count = home_counts[g]
+        home_phy2log[g * phy_per_gpu : g * phy_per_gpu + count] = torch.arange(
+            offset, offset + count, dtype=torch.int64, device=device
+        )
+        has_home[offset : offset + count, g] = True
+        offset += count
+
+    gpus_per_node = num_gpus // num_nodes
     rank_node = (
         torch.arange(num_gpus, dtype=torch.int64, device=device)
         // gpus_per_node
     )
-
-    phy2log = torch.empty(
-        num_layers, num_physical_experts, dtype=torch.int64, device=device
+    home_rank = has_home.to(torch.int8).argmax(dim=1)  # exactly one home
+    local = has_home.t()  # [num_gpus, num_log]
+    on_my_node = rank_node.unsqueeze(1) == rank_node[home_rank].unsqueeze(0)
+    cost = torch.where(
+        local,
+        torch.zeros((), device=device),
+        torch.where(
+            on_my_node,
+            torch.ones((), device=device),
+            torch.full((), 2.0, device=device),
+        ),
     )
-    phyrank = torch.empty_like(phy2log)
+
+    phy2log = home_phy2log.unsqueeze(0).repeat(num_layers, 1)
+    phyrank = torch.zeros_like(phy2log)
     logcnt = torch.empty(num_layers, num_log, dtype=torch.int64, device=device)
 
     for i in range(num_layers):
-        has_replica = torch.zeros(
-            num_log, num_gpus, dtype=torch.bool, device=device
-        )
-        has_replica[phy2log1[i], slot_rank1] = True
-        node_has = torch.zeros(
-            num_log, num_nodes, dtype=torch.bool, device=device
-        )
-        node_has[phy2log1[i], rank_node[slot_rank1]] = True
-        local = has_replica.t()  # [num_gpus, num_log]
-        on_my_node = node_has.t()[rank_node]  # [num_gpus, num_log]
-        cost = torch.where(
-            local,
-            torch.zeros((), device=device),
-            torch.where(
-                on_my_node,
-                torch.ones((), device=device),
-                torch.full((), 2.0, device=device),
-            ),
-        )
         score = demand[i] * cost
-        cnt = logcnt1[i].clone()
+        cnt = torch.ones(num_log, dtype=torch.int64, device=device)
         for g in range(num_gpus):
-            dst = g * phy_per_gpu
-            src = g * slots1_per_gpu
-            phy2log[i, dst : dst + slots1_per_gpu] = phy2log1[
-                i, src : src + slots1_per_gpu
-            ]
-            phyrank[i, dst : dst + slots1_per_gpu] = phyrank1[
-                i, src : src + slots1_per_gpu
-            ]
-            taken = has_replica[:, g].clone()
-            for j in range(pins):
-                candidates = score[g].masked_fill(taken, 0.0)
-                expert = int(candidates.argmax())
-                if candidates[expert] <= 0.0:
+            count = home_counts[g]
+            spare = phy_per_gpu - count
+            cap = spare if pins_per_rank < 0 else min(int(pins_per_rank), spare)
+            taken = has_home[:, g].clone()
+            for j in range(spare):
+                expert = -1
+                if j < cap:
+                    candidates = score[g].masked_fill(taken, 0.0)
+                    pick = int(candidates.argmax())
+                    if candidates[pick] > 0.0:
+                        expert = pick
+                if expert < 0:
                     expert = _greedy_slot_pick(weight[i], cnt, taken)
-                slot = dst + slots1_per_gpu + j
+                slot = g * phy_per_gpu + count + j
                 phy2log[i, slot] = expert
                 phyrank[i, slot] = cnt[expert]
                 cnt[expert] += 1
@@ -433,12 +420,13 @@ def rebalance_experts(
         demand: optional [layers, num_gpus, num_logical_experts] send-side
             per-rank load statistics; enables the rank-pinned placement
             policy (see `rebalance_experts_rank_pinned`)
-        pins_per_rank: physical slots per rank reserved for rank pinning.
-            -1 (the intended default) pins ALL redundancy -- rank pinning
-            fully replaces the greedy replication and phase 1 places single
-            copies only; an explicit positive value caps the pins and leaves
-            the remaining redundancy to the greedy policy; 0 disables
-            pinning. Always clamped to the available redundancy.
+        pins_per_rank: demand pins per rank for the rank-pinned policy.
+            -1 (the intended default) makes EVERY spare slot a demand pin --
+            rank pinning fully replaces the greedy replication, and logical
+            experts keep static linear homes (no rearranging of normal
+            experts, ever); a positive value caps the demand pins and fills
+            the remaining spare slots greedily; 0 disables pinning (balanced
+            policy).
 
     Returns:
         physical_to_logical_map:
@@ -457,9 +445,16 @@ def rebalance_experts(
         budget = (num_replicas - num_logical_experts) // num_gpus
         pins = budget if pins_per_rank < 0 else min(int(pins_per_rank), budget)
     if pins > 0:
-        # rank-pinned placement policy (locality-aware replication)
+        # rank-pinned placement policy (replica-only: static homes,
+        # locality-aware replication in the spare slots)
         phy2log, phyrank, logcnt = rebalance_experts_rank_pinned(
-            weight, demand, num_replicas, num_groups, num_nodes, num_gpus, pins
+            weight,
+            demand,
+            num_replicas,
+            num_groups,
+            num_nodes,
+            num_gpus,
+            pins_per_rank if pins_per_rank < 0 else pins,
         )
     elif num_groups % num_nodes == 0:
         # use hierarchical load-balance policy

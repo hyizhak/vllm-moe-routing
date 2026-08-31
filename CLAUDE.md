@@ -40,13 +40,14 @@ should center on them:
   any MoE layer requests locality (comm-only / comm-tail / explicit
   `enable_locality`) and to `balanced` otherwise; set
   `--eplb-config '{"placement_policy": "balanced"}'` to opt out. Still needs
-  `num_redundant_experts >= EP size`. **All redundancy is demand-pinned**
-  (`pins_per_rank` defaults to -1 = replace the greedy replication entirely;
-  a positive value caps pins and leaves the rest greedy): each EP rank holds
-  replicas of the hottest experts *non-local to that rank* (per-rank
-  send-side demand from the existing unsynced load window, re-picked at
-  every rearrange, judged against the single-copy home placement so pins
-  don't oscillate; inter-node demand weighted higher on multi-node). Localizes the frozen head that comm/comm-tail
+  `num_redundant_experts >= EP size`. **Replica-only:** normal experts keep
+  static linear homes (vanilla EP layout) and are never rearranged; every
+  spare slot is demand-pinned (`pins_per_rank` defaults to -1 = all; a
+  positive value caps pins, rest greedy) with replicas of the hottest
+  experts *non-local to that rank* — per-rank send-side demand from the
+  existing unsynced load window, re-picked at every rearrange, judged
+  against the constant homes so pins can't oscillate; inter-node demand
+  weighted higher on multi-node. Localizes the frozen head that comm/comm-tail
   routing can never move, at zero accuracy cost; dispatch already prefers the
   local replica and LASER costs refresh on rearrange. Design + status:
   `experiments/writeup/eplb_pinning/eplb_pinning_design.md`.

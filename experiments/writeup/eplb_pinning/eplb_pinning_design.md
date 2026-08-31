@@ -151,23 +151,32 @@ and leaves the remainder to the greedy policy, for experiments.
 warns once and falls back to the balanced policy, as do elastic-EP
 rearrangements, where the per-rank windows do not exist.
 
-Two phases per layer:
+**Homes — static linear, never rearranged (replica-only; user decision
+2026-08-31).** Logical experts keep the vanilla non-EPLB layout forever: rank
+`g` holds its contiguous linear share (first `E % R` ranks one larger, the
+same convention as `determine_expert_map` and LASER's owner-rank formula) at
+the front of its physical block, spare slots at the tail. No load-driven
+packing of normal experts at all — the earlier drafts' phase 1 (balanced
+packing at reduced budget, then balanced single-copy) is gone. Consequences:
 
-**Phase 1 — balance, with a reserved budget.** Run the existing hierarchical
-(or global-fallback) algorithm with `num_physical - num_gpus * pins_per_rank`
-slots. This yields the *home placement*: every logical expert's primary
-replica set, packed for load balance exactly as today. Under the default
-(`pins_per_rank = -1` → `num_redundant // num_gpus` pins per rank) phase 1
-holds **no redundancy at all** — it degenerates to the balanced single-copy
-placement the applicability report's §7.2 already studied, and every replica
-in the system is a demand pin; only the indivisible remainder
-(`num_redundant % num_gpus` slots, zero when the expert count divides the GPU
-count) stays greedy. An explicit smaller `pins_per_rank` re-enables the
-greedy pool for the rest. (An earlier draft defaulted to 1 pin/rank on a
-head-heaviness argument; superseded by the decision that pinning replaces
-the old replica logic outright.)
+- Rearranges only ever rewrite **spare slots**: `shuffle_layer` skips
+  unchanged slots, so weight movement per rearrange is at most
+  `EP_size × pins` expert copies, not a whole-placement shuffle. (One
+  exception: the loader's initial map packs redundant slots at the tail of
+  the *global* range, so the first rearrange moves normal experts once into
+  their static homes; after that, never again.)
+- Hysteresis is absolute: pins are judged against a constant home map, so a
+  pin can never suppress or re-trigger itself.
+- The trade, carried deliberately: the balanced single-copy placement's
+  imbalance cut (§7.2 measured deepseek I 1.279 → 1.040 at 8 ranks) is given
+  up; load mitigation now rides entirely on demand pins (a globally hot
+  expert non-local to many ranks still gets many replicas). Watch the
+  per-rearrange predicted max/mean log and the sim's `I` column.
+- LASER's static owner-rank formula and the offline replay's linear
+  placement now describe the homes *exactly*, not approximately.
 
-**Phase 2 — pin.** For each EP rank `r`, pin a replica of
+**Pins — every spare slot, every rearrange.** For each EP rank `r`, each
+spare slot pins a replica of
 
 ```
 e*(r) = argmax_e  D[r, e] * c(r, nearest_phase1_replica_rank(e))
@@ -182,14 +191,14 @@ the expensive hop — when two candidates have comparable mass.
 
 Properties:
 
-- **"Non-local" is judged against the phase-1 home placement, not the final
-  placement.** This is the hysteresis rule: if pins were judged against the
-  previous *pinned* map, a successful pin would make its expert "local", the
-  next rearrange would pick the runner-up and drop the pin, and the expert
-  would oscillate. Homes move only when demand moves, so pins are stable under
-  stable demand — no extra state, no decay knob.
-- **If `e*(r)` already has a phase-1 replica on `r`** (greedy happened to place
-  one there), take the next expert down. A rank with no recorded non-local
+- **"Non-local" is judged against the static home placement, not the final
+  placement.** If pins were judged against the previous *pinned* map, a
+  successful pin would make its expert "local", the next rearrange would pick
+  the runner-up and drop the pin, and the expert would oscillate. Static
+  homes make this stability unconditional — no extra state, no decay knob.
+- **If the candidate is already homed on `r`**, take the next expert down
+  (per-rank uniqueness also holds across that rank's pins). A rank with no
+  recorded non-local
   demand at all (cold start, the profile rearrange) spends its slot as the
   balanced policy would — greedy per-replica-load argmax, skipping experts
   already on the rank — so reserved slots are never wasted.
@@ -286,7 +295,7 @@ Order matters: the op-replay harness prices the idea before serving time.
 | Where | What |
 | :---- | :---- |
 | `vllm/config/parallel.py` | `EPLBConfig.placement_policy` (`"auto"` \| `"balanced"` \| `"rank_pinned"`, default `auto` = rank-pinned iff a LASER comm arm is active), `pins_per_rank` (default -1 = pin ALL redundancy; positive caps pins, rest greedy) |
-| `rebalance_algo.py` | `rebalance_experts_rank_pinned` (phase-1 reuse at reduced budget + tier-weighted pinning + greedy cold-start fallback), `predicted_rank_loads` (exact dispatch-rule load predictor), `rebalance_experts(..., demand=, pins_per_rank=)` dispatch |
+| `rebalance_algo.py` | `rebalance_experts_rank_pinned` (STATIC linear homes — normal experts never rearranged — + tier-weighted demand pins in every spare slot + greedy cold-start fallback), `predicted_rank_loads` (exact dispatch-rule load predictor), `rebalance_experts(..., demand=, pins_per_rank=)` dispatch |
 | `eplb_state.py` | `_model_requests_laser_comm` + `auto` policy resolution; per-rank demand row cloned from the (never-synced) window sum before the in-place all-reduce, all-gathered per model, threaded to the policy; clamp/fallback warnings; predicted max/mean rank-load log |
 | `layer.py::_refresh_laser_locality_state` | `laser_expert_locality_ranks` filled from the dispatch-matched owner map (§3.4), closing the `5cc5d0a8b7` EPLB-blind gap |
 | `tests/distributed/test_eplb_rank_pinned.py` | policy invariants on CPU: pin = argmax non-local demand per rank; already-local experts skipped; inter-node tier weighting (and its single-node collapse); greedy cold-start fallback; clamp ≡ balanced; two-pins-per-rank ordering; determinism; `predicted_rank_loads` hand examples (local-first + modulo spread) |
@@ -312,9 +321,10 @@ was not runnable that day (a root-owned server held GPU 0).
   hurts. Note the mitigating structure: a globally hot expert non-local to
   many ranks gets pinned by many ranks, reproducing greedy-style replication
   but with dispatch-matched attribution.
-- **Pin churn across rearranges** costs weight copies. The home-referenced pin
-  rule removes the structural oscillation; residual churn tracks real demand
-  drift at a 3000-step cadence, same as today's greedy churn.
+- **Pin churn across rearranges** costs weight copies — but under replica-only
+  homes that is the ONLY weight movement there is (at most `EP_size × pins`
+  copies per rearrange, vs. a whole-placement shuffle for the balanced
+  policy). Residual churn tracks real demand drift at a 3000-step cadence.
 - **Post-reassignment demand bias** (plain-comm arms only) — conservative
   direction, monitored in the sim by comparing pre/post-routing demand from
   traces.
