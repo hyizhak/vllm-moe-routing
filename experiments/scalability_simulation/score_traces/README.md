@@ -5,6 +5,14 @@ eager inference (model-native routing, no LASER). These are the ground-truth
 inputs for the `simulate_*_from_scores.py` family and the applicability /
 comm-tail sweeps.
 
+**The capture directories are local-only** — the float32 payload is GBs, so
+nothing under them is tracked. What is tracked here: this README and
+`ep8sim_prompts.json`, the sha256-verified prompt shards that make the
+serving-matched capture exactly reproducible (both DP ranks' prompt lists of
+the profiling-ll-pb-ep8sim runs, rebuilt from the deterministic builder in
+run_controlled_ab.py and verified against the hashes recorded in their
+`worker_meta.rank*.json`).
+
 Each capture directory holds:
 
 - `manifest.json` — model, dataset, prompt count, seed, capture scope.
@@ -14,28 +22,29 @@ Each capture directory holds:
   and the routing config (`top_k`, `scoring_func`, `renormalize`, ...).
 - `rank0-pid*.f32` — the raw float32 score matrix the index addresses.
 
-The raw `.f32` binaries are not committed (GitHub's 100 MB limit); they ship
-zstd-compressed, split into <100 MB parts where needed. Restore them next to
-the index before running the simulators:
+Regenerate a capture on a CUDA box with the models cached (one command per
+model, `--model qwen` / `--model deepseek`):
 
 ```
-# single archive
-unzstd rank0-pidXXXX.f32.zst
+# humaneval/ — 164 prompts, 64 max tokens, seed 20260710
+capture_router_scores.py --model qwen --num-prompts 164
 
-# split archive
-cat rank0-pidXXXX.f32.zst.part* | unzstd -o rank0-pidXXXX.f32
+# humaneval-32prompt/ — 32-prompt smoke variant (all defaults)
+capture_router_scores.py --model qwen --output-dir score_traces/humaneval-32prompt
+
+# humaneval-bs256/ — the profiling-ll-pb-ep8sim serving workload, exactly:
+# 512 prompts (both DP ranks' shards), greedy, ignore_eos, 256 new tokens,
+# prefix caching off; ~251 synchronized 512-row decode launches per layer.
+# Input for the serving-matched Iagg sweep
+# (sweep_applicability.py --launch-set decode-steps --physical-sources 2).
+capture_router_scores.py --model qwen \
+    --output-dir score_traces/humaneval-bs256 \
+    --prompts-json score_traces/ep8sim_prompts.json \
+    --max-tokens 256 --ignore-eos --max-num-seqs 512 \
+    --max-model-len 2048 --seed 0
 ```
 
-Captures, each for qwen (Qwen3-30B-A3B, 128 experts, top-8) and deepseek
-(deepseek-moe-16b, 64 experts, top-6):
-
-- `humaneval/` — 164 prompts, 64 max tokens, seed 20260710.
-- `humaneval-32prompt/` — 32-prompt smoke variant.
-- `humaneval-bs256/` — the profiling-ll-pb-ep8sim serving workload replayed
-  exactly: the 512-prompt multiset of both DP ranks' shards
-  (`ep8sim_prompts.json`, reconstructed from the deterministic builder in
-  run_controlled_ab.py and sha256-verified against the recorded
-  `worker_meta.rank*.json` hashes), greedy, `ignore_eos`, 256 new tokens,
-  prefix caching off, seed 0. Every layer carries ~251 synchronized 512-row
-  decode launches — the input for the serving-matched Iagg sweep
-  (`sweep_applicability.py --launch-set decode-steps --physical-sources 2`).
+Generation is greedy with a fixed seed, so a recapture reproduces the same
+token stream up to kernel numerics; the simulator results derived from a
+recapture match at the population level (the committed samples.csv record
+the runs' exact numbers).
