@@ -727,7 +727,19 @@ class EplbState:
                     eplb_model_state.model.num_physical_experts
                     - eplb_model_state.model.num_logical_experts
                 ) // num_gpus
-                pins_per_rank = min(eplb_config.pins_per_rank, budget)
+                if eplb_config.pins_per_rank < 0:
+                    # Default: pin ALL redundancy; rank pinning fully
+                    # replaces the greedy replication.
+                    pins_per_rank = budget
+                else:
+                    pins_per_rank = min(eplb_config.pins_per_rank, budget)
+                    if 0 < eplb_config.pins_per_rank != pins_per_rank:
+                        logger.warning_once(
+                            "EPLB pins_per_rank clamped from %d to %d by "
+                            "the available redundancy.",
+                            eplb_config.pins_per_rank,
+                            pins_per_rank,
+                        )
                 if pins_per_rank <= 0:
                     logger.warning_once(
                         "EPLB rank_pinned placement needs "
@@ -736,13 +748,6 @@ class EplbState:
                         num_gpus,
                     )
                     pins_per_rank = 0
-                elif pins_per_rank < eplb_config.pins_per_rank:
-                    logger.warning_once(
-                        "EPLB pins_per_rank clamped from %d to %d by the "
-                        "available redundancy.",
-                        eplb_config.pins_per_rank,
-                        pins_per_rank,
-                    )
             # Get new expert mappings for the model
             (
                 new_physical_to_logical_map,

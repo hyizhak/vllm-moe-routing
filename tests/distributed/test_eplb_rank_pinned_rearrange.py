@@ -125,15 +125,15 @@ def _worker(env, world_size) -> None:
     )
     router.enable_eplb = True
 
-    # placement_policy is left at its default ("auto"): the router below is
-    # a comm-only LASER arm, so the rearrange must resolve it to rank_pinned
+    # placement_policy and pins_per_rank are left at their defaults ("auto",
+    # -1): the router below is a comm-only LASER arm, so the rearrange must
+    # resolve to rank_pinned and pin the full redundancy (1 slot/rank here)
     # on its own -- this test also covers the default-on behavior.
     parallel_stub = types.SimpleNamespace(
         eplb_config=EPLBConfig(
             window_size=WINDOW,
             step_interval=100,
             num_redundant_experts=NUM_PHYSICAL - NUM_LOGICAL,
-            pins_per_rank=1,
         )
     )
     state = EplbState(parallel_stub, device)

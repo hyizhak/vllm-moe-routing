@@ -223,17 +223,21 @@ def test_clamp_falls_back_to_balanced():
 
     pinned = rebalance_experts(
         weight, num_replicas, num_log, 1, num_gpus,
-        demand=demand, pins_per_rank=1,
+        demand=demand, pins_per_rank=-1,
     )
     vanilla = rebalance_experts(weight, num_replicas, num_log, 1, num_gpus)
     for a, b in zip(pinned, vanilla):
         assert torch.equal(a, b)
 
 
-def test_two_pins_per_rank_are_the_top_two_non_local():
+def test_all_redundancy_pinned_by_default():
+    """pins_per_rank=-1 (the default) pins EVERY redundant slot -- rank
+    pinning fully replaces the greedy replication, so phase 1 degenerates to
+    a balanced single-copy placement and per-rank pins are the top-m
+    non-local demand."""
     num_log, num_gpus = 8, 4
-    num_replicas, pins = 16, 2
-    phase1 = num_replicas - num_gpus * pins  # == num_log, no phase-1 slack
+    num_replicas, pins = 16, 2  # redundancy = 8 = num_gpus * 2 -> all pinned
+    phase1 = num_replicas - num_gpus * pins  # == num_log, no greedy slack
     weight = torch.tensor([[90, 132, 40, 61, 104, 165, 39, 4]])
     has, _ = _phase1_replica_mask(weight, phase1, num_log, 1, num_gpus)
 
@@ -245,7 +249,7 @@ def test_two_pins_per_rank_are_the_top_two_non_local():
 
     phy2log, log2phy, logcnt = rebalance_experts(
         weight, num_replicas, num_log, 1, num_gpus,
-        demand=demand, pins_per_rank=pins,
+        demand=demand, pins_per_rank=-1,
     )
     _check_contract(phy2log, log2phy, logcnt, num_replicas, num_log)
     phy_per_gpu = num_replicas // num_gpus
@@ -253,6 +257,20 @@ def test_two_pins_per_rank_are_the_top_two_non_local():
     s0, s1 = _pinned_slots(0, phy_per_gpu, slots1_per_gpu, pins)
     assert int(phy2log[0, s0]) == first
     assert int(phy2log[0, s1]) == second
+    # Phase 1 holds exactly one copy of each expert: no greedy replicas
+    # anywhere in the system.
+    phase1_slots = [
+        g * phy_per_gpu + j for g in range(num_gpus) for j in range(slots1_per_gpu)
+    ]
+    counts = torch.bincount(phy2log[0, phase1_slots], minlength=num_log)
+    assert torch.all(counts == 1)
+    # An explicit cap equal to the full budget is the same placement.
+    explicit = rebalance_experts(
+        weight, num_replicas, num_log, 1, num_gpus,
+        demand=demand, pins_per_rank=pins,
+    )
+    for a, b in zip((phy2log, log2phy, logcnt), explicit):
+        assert torch.equal(a, b)
 
 
 def test_determinism():
@@ -298,6 +316,7 @@ def test_placement_policy_auto_resolution():
     from vllm.distributed.eplb.eplb_state import _model_requests_laser_comm
 
     assert EPLBConfig().placement_policy == "auto"
+    assert EPLBConfig().pins_per_rank == -1  # all redundancy pinned
 
     def _router(**overrides):
         return _DummyLaserRouter(

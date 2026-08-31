@@ -227,8 +227,13 @@ def rebalance_experts_rank_pinned(
     remote traffic becomes local by placement.
 
     Phase 1 runs the balanced policy with `num_gpus * pins_per_rank` physical
-    slots reserved, which defines every expert's *home* placement exactly as
-    today. Phase 2 fills each rank's reserved slots with the experts
+    slots reserved, which defines every expert's *home* placement. With the
+    full redundancy pinned (the default: `pins_per_rank` resolves to
+    `num_redundant // num_gpus`), phase 1 holds no redundancy at all -- it is
+    a pure balanced single-copy placement, and every replica in the system is
+    a demand pin; only the indivisible remainder (`num_redundant % num_gpus`
+    slots, zero when the expert count divides the GPU count) stays with the
+    greedy policy. Phase 2 fills each rank's reserved slots with the experts
     maximizing `demand[rank, e] * cost(rank, e)`, where `cost` is the comm
     tier of reaching `e`'s nearest phase-1 replica (0 local / 1 intra-node /
     2 inter-node — LASER's default ordinals; with one node this collapses to
@@ -428,8 +433,12 @@ def rebalance_experts(
         demand: optional [layers, num_gpus, num_logical_experts] send-side
             per-rank load statistics; enables the rank-pinned placement
             policy (see `rebalance_experts_rank_pinned`)
-        pins_per_rank: physical slots per rank reserved for rank pinning;
-            clamped to the available redundancy, 0 disables pinning
+        pins_per_rank: physical slots per rank reserved for rank pinning.
+            -1 (the intended default) pins ALL redundancy -- rank pinning
+            fully replaces the greedy replication and phase 1 places single
+            copies only; an explicit positive value caps the pins and leaves
+            the remaining redundancy to the greedy policy; 0 disables
+            pinning. Always clamped to the available redundancy.
 
     Returns:
         physical_to_logical_map:
@@ -444,11 +453,9 @@ def rebalance_experts(
     num_layers, num_logical_experts = weight.shape
     weight = weight.float()
     pins = 0
-    if demand is not None and pins_per_rank > 0:
-        pins = min(
-            int(pins_per_rank),
-            (num_replicas - num_logical_experts) // num_gpus,
-        )
+    if demand is not None and pins_per_rank != 0:
+        budget = (num_replicas - num_logical_experts) // num_gpus
+        pins = budget if pins_per_rank < 0 else min(int(pins_per_rank), budget)
     if pins > 0:
         # rank-pinned placement policy (locality-aware replication)
         phy2log, phyrank, logcnt = rebalance_experts_rank_pinned(

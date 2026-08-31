@@ -73,10 +73,13 @@ class EPLBConfig:
       with LASER comm/comm-tail routing. Requires
       `num_redundant_experts >= EP size` to take effect."""
 
-    pins_per_rank: int = Field(default=1, ge=0)
+    pins_per_rank: int = Field(default=-1, ge=-1)
     """Physical slots per EP rank the `rank_pinned` placement policy reserves
-    for that rank's hottest non-local experts. Clamped to the available
-    redundancy (`num_redundant_experts // EP size`). Ignored by `balanced`."""
+    for that rank's hottest non-local experts. -1 (default) pins ALL
+    redundancy (`num_redundant_experts // EP size` per rank), fully replacing
+    the greedy replication; an explicit positive value caps the pins and
+    leaves the remaining redundancy to the greedy policy. Ignored by
+    `balanced`."""
 
     log_balancedness: bool = False
     """

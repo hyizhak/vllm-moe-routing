@@ -141,7 +141,10 @@ model runs a comm-aware LASER arm** (comm-only / comm-tail / explicit
 `enable_locality`, detected by the same duck-typed module walk the LASER
 refresh hook uses, so the resolution is identical on every rank), and
 `balanced` otherwise; an explicit `"balanced"` / `"rank_pinned"` always wins.
-`EPLBConfig.pins_per_rank` (default 1) sizes the reservation.
+`EPLBConfig.pins_per_rank` sizes the reservation; its default `-1` pins
+**all** redundancy — rank pinning fully replaces the greedy replication
+(user decision 2026-08-31) — while an explicit positive value caps the pins
+and leaves the remainder to the greedy policy, for experiments.
 `rebalance_experts` gains keyword-only
 `demand` / `pins_per_rank` arguments. Effective pins are clamped to
 `num_redundant_experts // EP size`; a clamp to zero (not enough redundancy)
@@ -153,11 +156,16 @@ Two phases per layer:
 **Phase 1 — balance, with a reserved budget.** Run the existing hierarchical
 (or global-fallback) algorithm with `num_physical - num_gpus * pins_per_rank`
 slots. This yields the *home placement*: every logical expert's primary
-replica set, packed for load balance exactly as today. `pins_per_rank`
-defaults to 1 (`min(1, num_redundant // num_gpus)`); remaining redundant slots
-stay in phase 1's greedy pool. Rationale for not pinning deeper by default:
-demand is head-heavy, so the first pin captures most of the per-rank locality
-value, while greedy replication's balance value is roughly constant per slot.
+replica set, packed for load balance exactly as today. Under the default
+(`pins_per_rank = -1` → `num_redundant // num_gpus` pins per rank) phase 1
+holds **no redundancy at all** — it degenerates to the balanced single-copy
+placement the applicability report's §7.2 already studied, and every replica
+in the system is a demand pin; only the indivisible remainder
+(`num_redundant % num_gpus` slots, zero when the expert count divides the GPU
+count) stays greedy. An explicit smaller `pins_per_rank` re-enables the
+greedy pool for the rest. (An earlier draft defaulted to 1 pin/rank on a
+head-heaviness argument; superseded by the decision that pinning replaces
+the old replica logic outright.)
 
 **Phase 2 — pin.** For each EP rank `r`, pin a replica of
 
@@ -242,7 +250,8 @@ see pins instead of fighting them.
   pinned expert's demand off its home rank, which is imbalance-reducing in the
   common case where the hot expert's home rank is the straggler.
 - **Upper bound to expect, per layer:**
-  `ΔRF_max = Σ_r D[r, e*(r)] / Σ_r Σ_e D[r, e]` with `pins_per_rank = 1` —
+  `ΔRF_max = Σ_r Σ_{e in top-m non-local} D[r, e] / Σ_r Σ_e D[r, e]` with
+  `m = num_redundant // num_gpus` pins per rank —
   directly measurable from the shipped router-score traces *before* any
   implementation, and the first number the eval produces (§5). The companion
   diagnostic is **head-remote share**: the fraction of remote assignment mass
@@ -276,7 +285,7 @@ Order matters: the op-replay harness prices the idea before serving time.
 
 | Where | What |
 | :---- | :---- |
-| `vllm/config/parallel.py` | `EPLBConfig.placement_policy` (`"auto"` \| `"balanced"` \| `"rank_pinned"`, default `auto` = rank-pinned iff a LASER comm arm is active), `pins_per_rank` (default 1) |
+| `vllm/config/parallel.py` | `EPLBConfig.placement_policy` (`"auto"` \| `"balanced"` \| `"rank_pinned"`, default `auto` = rank-pinned iff a LASER comm arm is active), `pins_per_rank` (default -1 = pin ALL redundancy; positive caps pins, rest greedy) |
 | `rebalance_algo.py` | `rebalance_experts_rank_pinned` (phase-1 reuse at reduced budget + tier-weighted pinning + greedy cold-start fallback), `predicted_rank_loads` (exact dispatch-rule load predictor), `rebalance_experts(..., demand=, pins_per_rank=)` dispatch |
 | `eplb_state.py` | `_model_requests_laser_comm` + `auto` policy resolution; per-rank demand row cloned from the (never-synced) window sum before the in-place all-reduce, all-gathered per model, threaded to the policy; clamp/fallback warnings; predicted max/mean rank-load log |
 | `layer.py::_refresh_laser_locality_state` | `laser_expert_locality_ranks` filled from the dispatch-matched owner map (§3.4), closing the `5cc5d0a8b7` EPLB-blind gap |
@@ -297,16 +306,21 @@ was not runnable that day (a root-owned server held GPU 0).
 ## 7. Risks and open questions
 
 - **Spending redundancy on locality instead of balance** can raise max replica
-  load vs. pure greedy. Quantified by the sim's `I` column per arm; bounded by
-  `pins_per_rank = 1` default and the optional load guard.
+  load vs. pure greedy — and the default now spends ALL of it, so this risk is
+  fully carried by design. Watch the per-rearrange predicted max/mean log and
+  the sim's `I` column per arm; `pins_per_rank` caps the spend if it ever
+  hurts. Note the mitigating structure: a globally hot expert non-local to
+  many ranks gets pinned by many ranks, reproducing greedy-style replication
+  but with dispatch-matched attribution.
 - **Pin churn across rearranges** costs weight copies. The home-referenced pin
   rule removes the structural oscillation; residual churn tracks real demand
   drift at a 3000-step cadence, same as today's greedy churn.
 - **Post-reassignment demand bias** (plain-comm arms only) — conservative
   direction, monitored in the sim by comparing pre/post-routing demand from
   traces.
-- **Open:** `pins_per_rank > 1` (top-m per rank vs. greedy remainder) —
-  decide from the sim's marginal-value curve, not upfront.
+- **Resolved (2026-08-31):** all redundancy is pinned (top-m per rank);
+  the greedy remainder exists only under an explicit `pins_per_rank` cap or
+  when the expert count does not divide the GPU count.
 - **Open:** a load guard that vetoes a pin when `predicted_rank_loads` says it
   worsens max/mean beyond a factor — deferred; the predictor and its log are
   in, so the sim/serving data will show whether pins ever hurt balance enough
