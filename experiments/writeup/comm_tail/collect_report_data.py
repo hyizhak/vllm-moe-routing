@@ -32,6 +32,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 SIM = REPO / "experiments" / "scalability_simulation" / "results"
+# The routing-cost benchmarks live under kernel_optimization and write their
+# results there, not next to the simulations. Reading them from the simulation
+# tree silently served a stale copy: after the 164-prompt recapture the benches
+# wrote fresh CSVs here while the copy under SIM stayed a month old.
+COST = REPO / "experiments" / "kernel_optimization" / "results" / "pool_rule_overhead"
 
 # Copied verbatim: (source, destination name)
 COPIES = (
@@ -60,7 +65,7 @@ def routing_cost_rows() -> list[dict]:
     """Table 6: top-k and the comm arms at 4096 tokens, by m_choices."""
     rows: list[dict] = []
 
-    shipped = SIM / "pool_rule_overhead" / "shipped_arms_safe_final.csv"
+    shipped = COST / "shipped_arms_safe_final.csv"
     if shipped.exists():
         for r in csv.DictReader(shipped.open()):
             if r["arm"] == "topk" and int(r["tokens"]) == 4096:
@@ -71,7 +76,7 @@ def routing_cost_rows() -> list[dict]:
                     "microseconds": round(float(r["microseconds"]), 1),
                 })
 
-    path = SIM / "pool_rule_overhead" / "pool_rule_overhead.csv"
+    path = COST / "pool_rule_overhead.csv"
     if path.exists():
         for r in csv.DictReader(path.open()):
             if int(r["tokens"]) != 4096 or r["arm"] not in COST_ARMS:
