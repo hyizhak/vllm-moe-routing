@@ -50,7 +50,10 @@ import kernel_replay_core as core  # noqa: E402
 from kernel_driver import run_laser_routing, trace_scoring_func  # noqa: E402
 from simulate_from_scores import MODEL_SPECS, ScoreTrace, native_topk_ids  # noqa: E402
 
-T_FIX_SWEEP = (0.30, 0.20, 0.15, 0.10, 0.05, 0.00)
+# Uniform 0.05 ladder from the served setting down to no gate at all. The
+# earlier grid skipped 0.25, so Figure 1's x-spacing mixed a 0.10 step with
+# 0.05 steps.
+T_FIX_SWEEP = (0.30, 0.25, 0.20, 0.15, 0.10, 0.05, 0.00)
 
 
 def parse_args() -> argparse.Namespace:
