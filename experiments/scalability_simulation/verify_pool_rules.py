@@ -68,6 +68,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--trace-dir", type=Path, default=HERE / "score_traces" / "humaneval"
     )
+    parser.add_argument("--phase", choices=("prefill", "decode", "all"),
+                        default="prefill",
+                        help="prefill = each layer's widest launch (the "
+                             "published selection); decode = strided decode "
+                             "steps (rows <= 1024), the serving population.")
+    parser.add_argument("--decode-per-layer", type=int, default=51)
     parser.add_argument("--models", nargs="+", default=["deepseek", "qwen"])
     parser.add_argument("--ranks", type=int, default=32)
     parser.add_argument("--gpus-per-node", type=int, default=4)
@@ -115,10 +121,21 @@ def main() -> None:
         names = list(by_layer)
         if args.layers:
             names = names[: args.layers]
-        wanted = {
-            max(by_layer[name], key=lambda i: int(trace.records[i]["rows"]))
-            for name in names
-        }
+        wanted: set[int] = set()
+        for name in names:
+            indices = by_layer[name]
+            widest = max(indices, key=lambda i: int(trace.records[i]["rows"]))
+            if args.phase == "prefill":
+                wanted.add(widest)
+            elif args.phase == "all":
+                wanted.update(indices)
+            else:
+                decode = [
+                    i for i in indices
+                    if i != widest and int(trace.records[i]["rows"]) <= 1024
+                ]
+                step = max(len(decode) // args.decode_per_layer, 1)
+                wanted.update(decode[::step][:args.decode_per_layer])
         # Per-launch invariants -- probabilities, the native baseline, the
         # noise draw, the virtual topology and the device uploads -- are
         # identical across arms, so build them once instead of once per arm.

@@ -50,7 +50,10 @@ import kernel_replay_core as core  # noqa: E402
 from kernel_driver import run_laser_routing, trace_scoring_func  # noqa: E402
 from simulate_from_scores import MODEL_SPECS, ScoreTrace, native_topk_ids  # noqa: E402
 
-T_FIX_SWEEP = (0.30, 0.20, 0.15, 0.10, 0.05, 0.00)
+# Uniform 0.05 ladder from the served setting down to no gate at all. The
+# earlier grid skipped 0.25, so Figure 1's x-spacing mixed a 0.10 step with
+# 0.05 steps.
+T_FIX_SWEEP = (0.30, 0.25, 0.20, 0.15, 0.10, 0.05, 0.00)
 
 
 def parse_args() -> argparse.Namespace:
@@ -63,6 +66,12 @@ def parse_args() -> argparse.Namespace:
         "--layers", type=int, default=0, help="0 = every layer in the trace"
     )
     parser.add_argument("--max-rows", type=int, default=1024)
+    parser.add_argument("--phase", choices=("prefill", "decode", "all"),
+                        default="prefill",
+                        help="prefill = each layer's widest launch (the "
+                             "published selection); decode = strided decode "
+                             "steps (rows <= 1024), the serving population.")
+    parser.add_argument("--decode-per-layer", type=int, default=51)
     parser.add_argument("--seed", type=int, default=20260710)
     parser.add_argument(
         "--trace-dir", type=Path, default=HERE / "score_traces" / "humaneval"
@@ -73,18 +82,29 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def select_launches(trace: ScoreTrace, layers: int, max_rows: int) -> list[tuple]:
-    """The widest launch of each layer, so a layer is counted once."""
+def select_launches(trace: ScoreTrace, layers: int, max_rows: int,
+                    phase: str = "prefill",
+                    decode_per_layer: int = 51) -> list[tuple]:
+    """One launch set per layer: the widest (prefill), or strided decode steps."""
     by_layer: dict[str, list[int]] = {}
     for index, record in enumerate(trace.records):
         by_layer.setdefault(str(record["layer_name"]), []).append(index)
     names = list(by_layer)
     if layers:
         names = names[:layers]
-    wanted = {
-        max(by_layer[name], key=lambda i: int(trace.records[i]["rows"]))
-        for name in names
-    }
+    wanted: set[int] = set()
+    for name in names:
+        indices = by_layer[name]
+        widest = max(indices, key=lambda i: int(trace.records[i]["rows"]))
+        if phase == "prefill":
+            wanted.add(widest)
+        elif phase == "all":
+            wanted.update(indices)
+        else:
+            decode = [i for i in indices
+                      if i != widest and int(trace.records[i]["rows"]) <= 1024]
+            step = max(len(decode) // decode_per_layer, 1)
+            wanted.update(decode[::step][:decode_per_layer])
     out = []
     for index, (record, logits) in enumerate(trace.launches()):
         if index not in wanted:
@@ -121,7 +141,8 @@ def main() -> None:
     for model in args.models:
         spec = MODEL_SPECS[model]
         trace = ScoreTrace(args.trace_dir / model)
-        launches = select_launches(trace, args.layers, args.max_rows)
+        launches = select_launches(trace, args.layers, args.max_rows,
+                                    args.phase, args.decode_per_layer)
         top_k = int(launches[0][1]["top_k"])
 
         # Everything except the score gate itself is t_fix-invariant --

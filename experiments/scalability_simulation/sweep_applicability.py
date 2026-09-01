@@ -196,12 +196,23 @@ def parse_args() -> argparse.Namespace:
                              "batching decode steps, the row population the "
                              "serving Iagg figures measure. decode-steps = "
                              "the same launches routed one step at a time.")
+    parser.add_argument("--step-stride", type=int, default=1,
+                        help="decode-steps only: route every Nth decode step "
+                             "per layer. Post-balance arms cost one op call "
+                             "per source rank per step, so wide-rank axes "
+                             "need a stride; the per-step Iagg distribution "
+                             "is tight in steady decode, so a subsampled p50 "
+                             "tracks the full one closely.")
     parser.add_argument("--physical-sources", type=int, default=None,
-                        help="Token owners drawn from this many ranks instead "
-                             "of the full rank count -- the serving shape "
-                             "where a fixed DP degree launches the op while "
-                             "capacity is charged against more virtual ranks "
-                             "(VLLM_LASER_PB_VIRTUAL_RANKS).")
+                        help="Drive post-balance arms once per physical "
+                             "launch: the width splits into this many "
+                             "contiguous chunks (the serving DP degree), so "
+                             "capacity is that launch's, charged against the "
+                             "full rank count (VLLM_LASER_PB_VIRTUAL_RANKS). "
+                             "Token owners still come from --sources over "
+                             "the full rank count -- the virtual partition "
+                             "serving computes locality against. Unset = one "
+                             "launch per owner rank, the deployment shape.")
     parser.add_argument("--seed", type=int, default=20260710)
     parser.add_argument("--verify-anchors", action="store_true",
                         help="Check reproducible cells against published numbers.")
@@ -224,7 +235,7 @@ DECODE_MAX_ROWS = 1024
 
 
 def launch_groups(
-    trace: ScoreTrace, layers: int, launch_set: str
+    trace: ScoreTrace, layers: int, launch_set: str, stride: int = 1
 ) -> list[list[int]]:
     """Per-layer launch-index groups, each pooled into one row population.
 
@@ -253,7 +264,7 @@ def launch_groups(
                 if int(trace.records[i]["rows"]) <= DECODE_MAX_ROWS
             ]
             if launch_set == "decode-steps":
-                groups.extend([i] for i in decode)
+                groups.extend([i] for i in decode[::stride])
             elif decode:
                 groups.append(decode)
     return groups
@@ -283,6 +294,7 @@ def route_arm(
     noise: np.ndarray,
     native: np.ndarray,
     sources: np.ndarray,
+    pb_chunks: np.ndarray | None = None,
     expert_ranks_t: torch.Tensor,
     nodes_t: torch.Tensor | None,
     tiers: tuple[float, float, float],
@@ -299,9 +311,12 @@ def route_arm(
 
     Post-balancing is rank-local in serving -- it runs once per EP rank over
     that rank's own tokens, so its capacity is computed from that rank's own
-    launch. Arms carrying it are therefore driven per source rank. Arms without
-    it are routed in a single call: with the dynamic load term off, routing is
-    independent per token, so the two paths agree exactly.
+    launch. Arms carrying it are therefore driven per launch: by ``pb_chunks``
+    when given (the serving shape, where a fixed physical DP degree launches
+    the op while owners span the whole virtual partition), else by owner rank
+    (the deployment shape, one launch per EP rank). Arms without it are routed
+    in a single call: with the dynamic load term off, routing is independent
+    per token, so the two paths agree exactly.
     """
     if spec["kind"] == "native":
         return native
@@ -347,8 +362,9 @@ def route_arm(
         )
 
     ids = np.empty_like(native)
-    for source in range(num_ranks):
-        mask = sources == source
+    chunks = sources if pb_chunks is None else pb_chunks
+    for chunk in range(int(chunks.max()) + 1):
+        mask = chunks == chunk
         if not mask.any():
             continue
         ids[mask] = run_laser_routing(
@@ -382,7 +398,9 @@ def main() -> None:
     for model in args.models:
         base = MODEL_SPECS[model]
         trace = ScoreTrace(args.trace_dir / model)
-        groups = launch_groups(trace, args.layers, args.launch_set)
+        groups = launch_groups(
+            trace, args.layers, args.launch_set, args.step_stride
+        )
         group_of = {i: g for g, members in enumerate(groups) for i in members}
         parts: dict[int, list[tuple[dict, np.ndarray]]] = {}
         for index, (record, logits) in enumerate(trace.launches()):
@@ -474,8 +492,12 @@ def main() -> None:
                     rng = np.random.default_rng(args.seed + index)
                     noise = rng.random((width, experts), dtype=np.float32)
                     sources = core.virtual_source_ranks(
-                        width, args.physical_sources or num_ranks,
-                        args.seed + index, args.sources,
+                        width, num_ranks, args.seed + index, args.sources
+                    )
+                    pb_chunks = (
+                        (np.arange(width, dtype=np.int64)
+                         * args.physical_sources // width).astype(np.int32)
+                        if args.physical_sources else None
                     )
                     ordinal = layer_steps.get(str(record["layer_name"]), 0)
                     layer_steps[str(record["layer_name"])] = ordinal + 1
@@ -518,6 +540,7 @@ def main() -> None:
                             noise=noise,
                             native=native,
                             sources=sources,
+                            pb_chunks=pb_chunks,
                             expert_ranks_t=expert_ranks_t,
                             nodes_t=nodes_t,
                             tiers=tiers,
@@ -615,6 +638,7 @@ def main() -> None:
             "kind": f"applicability_{args.axis}",
             "axis": args.axis,
             "launch_set": args.launch_set,
+            "step_stride": args.step_stride,
             "arms": list(arms),
             "models": args.models,
             "ranks": rank_counts,
@@ -820,14 +844,19 @@ def report(
 
 ANCHORS = [
     # (model, ranks, arm, metric, published, tolerance, source)
-    ("deepseek", 32, "comm-tail", "inter_node_fraction", 0.632, 0.005,
-     "writeup/comm_tail/topology_scaling.csv"),
-    ("qwen", 32, "comm-tail", "inter_node_fraction", 0.716, 0.005,
-     "writeup/comm_tail/topology_scaling.csv"),
-    ("deepseek", 32, "comm", "inter_node_fraction", 0.820, 0.005,
-     "writeup/comm_tail/topology_scaling.csv"),
-    ("qwen", 32, "comm", "inter_node_fraction", 0.839, 0.005,
-     "writeup/comm_tail/topology_scaling.csv"),
+    # MEASURED serving Iagg (il_rank8_p50, decode, humaneval, m=22, capacity
+    # 1.0) from the profiling-ll-pb-ep8sim-cf1p0 runs: the sim construction
+    # (humaneval-bs256 decode steps, --physical-sources 2) must land on the
+    # serving numbers. Tolerance covers the capture's greedy-generation
+    # divergence from the recorded-token replay plus the pb stage's atomics.
+    ("qwen", 8, "topk", "rank_imbalance_p50", 1.454, 0.02,
+     "full-results/metrics_per_config.csv"),
+    ("qwen", 8, "pb-only", "rank_imbalance_p50", 1.080, 0.02,
+     "full-results/metrics_per_config.csv"),
+    ("deepseek", 8, "topk", "rank_imbalance_p50", 1.192, 0.02,
+     "full-results/metrics_per_config.csv"),
+    ("deepseek", 8, "pb-only", "rank_imbalance_p50", 1.002, 0.02,
+     "full-results/metrics_per_config.csv"),
 ]
 
 
@@ -835,10 +864,11 @@ def verify_anchors(samples: list[dict]) -> None:
     print("\n=== Anchor check: reproducible cells against published numbers ===\n")
     failures = 0
     for model, ranks, arm, metric, published, tol, source in ANCHORS:
-        # The published cells are linear placement, no capacity factor,
-        # 1024-token launches, round-robin owners. Keying on
+        # The measured cells are linear placement, 512-token steps (bs256
+        # over DP2), capacity 1.0 for the pb arm. Keying on
         # (model, ranks, arm) alone let a balanced/random-placement or
         # swept-factor row shadow the real cell and anchor the wrong number.
+        wanted_factor = 1.0 if ARM_SPECS[arm].get("post_balance") else ""
         candidates = [
             r
             for r in samples
@@ -846,13 +876,13 @@ def verify_anchors(samples: list[dict]) -> None:
             and r["ranks"] == ranks
             and r["arm"] == arm
             and r["placement"] == "linear"
-            and r["capacity_factor"] == ""
+            and r["capacity_factor"] == wanted_factor
         ]
-        row = next((r for r in candidates if r["tokens"] == 1024), None)
+        row = next((r for r in candidates if r["tokens"] == 512), None)
         if row is None:
             if candidates:
                 print(f"  SKIP  {model:9} {ranks:>3} ranks  {arm:13} "
-                      f"(no 1024-token linear cell to anchor against)")
+                      f"(no 512-token linear cell to anchor against)")
             continue
         got = row[metric]
         ok = math.isclose(got, published, abs_tol=tol)
