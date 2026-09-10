@@ -44,6 +44,7 @@ sys.path.insert(0, str(REPO))
 import kernel_replay_core as core  # noqa: E402
 from kernel_driver import run_laser_routing, trace_scoring_func  # noqa: E402
 from simulate_from_scores import (  # noqa: E402
+    DEFAULT_TRACES,  # noqa: E402
     MODEL_M_VALUES,
     MODEL_SPECS,
     ScoreTrace,
@@ -73,7 +74,7 @@ METRICS = (
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--trace-dir", type=Path, default=HERE / "score_traces" / "humaneval"
+        "--trace-dir", type=Path, default=DEFAULT_TRACES
     )
     parser.add_argument(
         "--out-dir", type=Path, default=HERE / "results" / "topology_matrix_4gpn"

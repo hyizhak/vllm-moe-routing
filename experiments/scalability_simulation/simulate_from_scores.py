@@ -24,7 +24,35 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from experiments.utils.laser_common import MODEL_ROUTING_CONFIGS  # noqa: E402
 
-DEFAULT_TRACES = THIS_DIR / "score_traces" / "humaneval"
+# The simulator's default capture. `humaneval-bs256` is the serving-matched one:
+# the profiling-ll-pb-ep8sim workload exactly -- 512 prompts (both DP ranks'
+# sha256-verified shards), greedy, ignore_eos, 256 new tokens, prefix caching
+# off, ~251 synchronized 512-row decode launches per layer. It replaced
+# `humaneval` (164 prompts, 64 new tokens, one wide prefill launch per layer) as
+# the default because every routing statistic the sweeps report is a property of
+# the row population, and the served population is the one the serving-side
+# figures are measured against. score_traces/README.md documents both and
+# carries the regenerate command; the captures themselves are untracked.
+SERVING_TRACES = THIS_DIR / "score_traces" / "humaneval-bs256"
+PREFILL_TRACES = THIS_DIR / "score_traces" / "humaneval"
+DEFAULT_TRACES = SERVING_TRACES
+
+
+def resolve_trace_dir(path: Path) -> Path:
+    """Fail with the regenerate command rather than a bare FileNotFoundError.
+
+    The capture payloads are GBs and untracked, so a fresh clone has the scripts
+    but not the traces. Point people at README.md instead of a stack trace.
+    """
+    if any(path.glob("*/rank*-pid*.jsonl")):
+        return path
+    raise SystemExit(
+        f"No capture at {path}.\n"
+        "The score traces are local-only (GBs of float32, untracked). "
+        "Regenerate with the command for this directory in\n"
+        f"  {THIS_DIR / 'score_traces' / 'README.md'}\n"
+        "or point --trace-dir at a capture you already have."
+    )
 DEFAULT_RESULTS = THIS_DIR / "results" / "humaneval_score_replay"
 GPU_COUNTS = (2, 4, 8, 16, 32)
 METHODS = (

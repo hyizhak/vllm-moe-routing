@@ -48,7 +48,12 @@ sys.path.insert(0, str(REPO))
 
 import kernel_replay_core as core  # noqa: E402
 from kernel_driver import run_laser_routing, trace_scoring_func  # noqa: E402
-from simulate_from_scores import MODEL_SPECS, ScoreTrace, native_topk_ids  # noqa: E402
+from simulate_from_scores import (  # noqa: E402
+    DEFAULT_TRACES,
+    MODEL_SPECS,
+    ScoreTrace,
+    native_topk_ids,
+)
 
 # Uniform 0.05 ladder from the served setting down to no gate at all. The
 # earlier grid skipped 0.25, so Figure 1's x-spacing mixed a 0.10 step with
@@ -74,7 +79,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--decode-per-layer", type=int, default=51)
     parser.add_argument("--seed", type=int, default=20260710)
     parser.add_argument(
-        "--trace-dir", type=Path, default=HERE / "score_traces" / "humaneval"
+        "--trace-dir", type=Path, default=DEFAULT_TRACES
     )
     parser.add_argument(
         "--out-dir", type=Path, default=HERE / "results" / "pool_stats_all_layers"
