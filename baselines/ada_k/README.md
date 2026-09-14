@@ -153,7 +153,11 @@ vllm serve Qwen/Qwen3-30B-A3B-Instruct-2507 --data-parallel-size 2 --enable-expe
 all `N` experts, the paper's decision space — large values inflate fused-MoE
 work buffers, so set it from `fraction_above_cap`), `renormalize` (override
 the model's convention), `seed`, `log_interval` (routing calls between
-`Act`/`Rate` log lines; eager mode only).
+`Act`/`Rate` log lines; the counters also accumulate under CUDA graphs, log
+lines print from eager calls only; `0` = off and skips the statistics kernels),
+`backend` (`eager` | `compile` | `triton`, see [Routing
+backends](../README.md#routing-backends); `decision: argmax` only -- `sample`
+stays eager).
 
 lm-eval templates live in `lm-eval/configs/ada-k/`; they are the vanilla
 per-model configs with `additional_config.ada_k` added and run through

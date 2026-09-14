@@ -69,8 +69,10 @@ cd lm-eval && python run_lm_eval.py configs/sere/mixtral_sere_top1_rho0p3_5task_
 model's top-k gives a bit-exact vanilla parity arm), `threshold` (ρ),
 `merge_duplicates` (default true), `log_interval` (routing calls between
 log lines reporting active experts per layer before/after re-routing and the
-re-routed slot fraction; eager mode only). SERE and Ada-K are mutually
-exclusive with each other, with LASER and with EPLB.
+re-routed slot fraction; counters accumulate under CUDA graphs too, `0` = off
+and skips the statistics kernels), `backend` (`eager` | `compile` | `triton`,
+see [Routing backends](../README.md#routing-backends)). SERE and Ada-K are
+mutually exclusive with each other, with LASER and with EPLB.
 
 ## Validation
 

@@ -43,6 +43,11 @@ def main() -> None:
     parser.add_argument(
         "--max-num-seqs", type=int, default=None, help="decode batch cap"
     )
+    parser.add_argument(
+        "--cuda-graphs",
+        action="store_true",
+        help="use CUDA graphs (default enforce_eager; decision=sample needs eager)",
+    )
     args = parser.parse_args()
 
     from vllm import LLM, SamplingParams
@@ -81,7 +86,7 @@ def main() -> None:
     llm = LLM(
         model=args.model,
         additional_config=additional_config,
-        enforce_eager=True,
+        enforce_eager=not args.cuda_graphs,
         gpu_memory_utilization=args.gpu_memory_utilization,
         max_model_len=1024,
         seed=0,

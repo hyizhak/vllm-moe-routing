@@ -116,7 +116,13 @@ def test_router_argmax_masks_and_reports_stats(tmp_path):
     save_allocators(
         tmp_path, {0: torch.randn(num_experts, hidden)}, {"default_top_k": k}
     )
-    cfg = AdaKConfig(allocator_path=str(tmp_path), decision="argmax", max_k=6, min_k=1)
+    cfg = AdaKConfig(
+        allocator_path=str(tmp_path),
+        decision="argmax",
+        max_k=6,
+        min_k=1,
+        log_interval=1,
+    )
     router = AdaKRouter.for_layer(
         cfg,
         prefix="model.layers.0.mlp",

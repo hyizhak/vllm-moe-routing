@@ -106,6 +106,7 @@ def test_threshold_keeps_critical_experts(tmp_path):
     sim.fill_diagonal_(1.0)
     save_similarity(tmp_path, {3: sim}, {})
     cfg = SEREConfig(
+        log_interval=1,
         similarity_path=str(tmp_path),
         select_top_k=1,
         threshold=0.5,

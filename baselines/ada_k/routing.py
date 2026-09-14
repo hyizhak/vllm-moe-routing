@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import torch
 
+from baselines.common.numerics import sequential_sum
+
 INVALID_EXPERT_ID = -1
 
 
@@ -72,6 +74,36 @@ def variable_topk(
     return mask_sorted_topk(top_p, top_i, k_star, renormalize, routed_scaling_factor)
 
 
+def mask_sorted_topk_parts(
+    top_p: torch.Tensor,
+    top_i: torch.Tensor,
+    k_star: torch.Tensor,
+    renormalize: bool,
+    routed_scaling_factor: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """:func:`mask_sorted_topk` without the final division: returns the masked
+    numerators, the ids and the per-token denominator (``None`` when not
+    renormalising). The division is left to the caller so that it runs as an
+    exact eager op even when the rest is ``torch.compile``d -- Inductor's fused
+    division is not correctly rounded, and the fused backends must stay
+    bit-identical to the eager reference."""
+    k_max = top_p.shape[-1]
+    slots = torch.arange(k_max, device=top_p.device)
+    keep = slots.unsqueeze(0) < k_star.to(top_p.device).unsqueeze(1)
+    ids = torch.where(
+        keep,
+        top_i.to(torch.int32),
+        torch.full_like(top_i, INVALID_EXPERT_ID, dtype=torch.int32),
+    )
+    numer = torch.where(keep, top_p, torch.zeros_like(top_p))
+    if renormalize:
+        # fixed left-to-right sum: bit-identical across eager/compile/Triton
+        return numer, ids, sequential_sum(numer)
+    if routed_scaling_factor != 1.0:
+        numer = numer * routed_scaling_factor
+    return numer, ids, None
+
+
 def mask_sorted_topk(
     top_p: torch.Tensor,
     top_i: torch.Tensor,
@@ -83,23 +115,10 @@ def mask_sorted_topk(
     ``k_max`` highest probabilities per token in descending order (e.g. from
     vLLM's fused ``topk_softmax`` kernel): keep the first ``k*`` slots,
     renormalise over them, and mask the rest."""
-    k_max = top_p.shape[-1]
-    slots = torch.arange(k_max, device=top_p.device)
-    keep = slots.unsqueeze(0) < k_star.to(top_p.device).unsqueeze(1)
-    if renormalize:
-        denom = (top_p * keep).sum(dim=-1, keepdim=True)
-        weights = top_p / denom
-    elif routed_scaling_factor != 1.0:
-        weights = top_p * routed_scaling_factor
-    else:
-        weights = top_p
-    weights = torch.where(keep, weights, torch.zeros_like(weights))
-    ids = torch.where(
-        keep,
-        top_i.to(torch.int32),
-        torch.full_like(top_i, INVALID_EXPERT_ID, dtype=torch.int32),
+    numer, ids, denom = mask_sorted_topk_parts(
+        top_p, top_i, k_star, renormalize, routed_scaling_factor
     )
-    return weights, ids
+    return (numer / denom if denom is not None else numer), ids
 
 
 def top_p_expert_count(probs: torch.Tensor, p: float | torch.Tensor) -> torch.Tensor:

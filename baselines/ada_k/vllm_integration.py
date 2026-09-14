@@ -30,7 +30,13 @@ import torch
 from torch.nn import functional as F
 
 from baselines.ada_k.checkpoint import load_allocators
-from baselines.ada_k.routing import expert_count_from_action, mask_sorted_topk
+from baselines.ada_k.routing import (
+    expert_count_from_action,
+    mask_sorted_topk,
+    mask_sorted_topk_parts,
+)
+from baselines.common import selfcheck
+from baselines.common.compile import BACKENDS, default_backend, maybe_compile
 
 try:  # vLLM is the host here, but keep the module importable without it.
     from vllm.logger import init_logger
@@ -55,9 +61,18 @@ class AdaKConfig:
     max_k: int | None = None  # None -> num_experts (paper decision space)
     renormalize: bool | None = None  # None -> the model's own convention
     seed: int | None = None  # seeds torch's default RNG once (sampled decisions)
-    log_interval: int = 0  # routing calls between Act/Rate log lines (0 = off)
+    log_interval: int = (
+        0  # routing calls between Act/Rate log lines (0 = off; also disables stats)
+    )
+    backend: str = (
+        ""  # eager | compile | triton ("" = BASELINES_ROUTING_BACKEND or compile)
+    )
 
     def __post_init__(self) -> None:
+        if not self.backend:
+            self.backend = default_backend()
+        if self.backend not in BACKENDS:
+            raise ValueError(f"ada_k.backend must be one of {BACKENDS}")
         if self.decision not in ("argmax", "sample", "fixed"):
             raise ValueError(
                 f"ada_k.decision must be argmax|sample|fixed, got {self.decision!r}"
@@ -206,6 +221,26 @@ def _fused_topk_values(
     return top_p, top_i
 
 
+def ada_k_post_topk(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    top_p: torch.Tensor,
+    top_i: torch.Tensor,
+    min_k: int,
+    max_k: int,
+    renormalize: bool,
+    routed_scaling_factor: float,
+):
+    """Argmax decision plus slot masking (the deterministic inference path)."""
+    logits = F.linear(hidden_states.to(torch.float32), weight)
+    k_star = expert_count_from_action(logits.argmax(dim=-1), min_k, max_k)
+    numer, ids, denom = mask_sorted_topk_parts(
+        top_p, top_i, k_star, renormalize, routed_scaling_factor
+    )
+    # the division stays outside the compiled region (exact rounding)
+    return numer, ids, denom, k_star
+
+
 class AdaKRouter:
     """``custom_routing_function`` for one MoE layer."""
 
@@ -253,6 +288,14 @@ class AdaKRouter:
         # A fixed count that fills every slot is plain top-k: route it through
         # vLLM's own kernel so the parity arm is bit-identical to vanilla.
         self._parity_arm = config.decision == "fixed" and config.fixed_k == self.max_k
+        if config.backend == "triton":
+            from baselines.ada_k.kernels import ada_k_post_topk_triton
+
+            self._post_topk = ada_k_post_topk_triton
+        else:
+            self._post_topk = maybe_compile(
+                ada_k_post_topk, name="ada_k_post_topk", backend=config.backend
+            )
 
     # -- construction helpers ---------------------------------------------- #
     @classmethod
@@ -365,12 +408,17 @@ class AdaKRouter:
         topk: int,
         renormalize: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        cfg = self.config
         if topk != self.max_k:
             raise ValueError(
                 f"FusedMoE top_k={topk} must equal the Ada-K slot budget "
                 f"max_k={self.max_k}"
             )
-        k_star = self.decide(hidden_states)
+        k_star = (
+            None
+            if (cfg.decision == "argmax" and not self._parity_arm)
+            else self.decide(hidden_states)
+        )
         if self._parity_arm:
             weights, ids = _fused_topk_values(
                 hidden_states, gating_output, self.max_k, renormalize=self.renormalize
@@ -378,12 +426,49 @@ class AdaKRouter:
             if not self.renormalize and self.routed_scaling_factor != 1.0:
                 weights = weights * self.routed_scaling_factor
             ids = ids.to(torch.int32)
+        elif cfg.decision == "argmax" and self.weight.device == hidden_states.device:
+            top_p, top_i = _fused_topk_values(hidden_states, gating_output, self.max_k)
+            weights, ids, denom, k_star = self._post_topk(
+                hidden_states,
+                self.weight,
+                top_p,
+                top_i,
+                self.min_k,
+                self.max_k,
+                self.renormalize,
+                self.routed_scaling_factor,
+            )
+            if denom is not None:
+                weights = weights / denom
+            if selfcheck.enabled() and not selfcheck.capturing():
+                ref_k = self.decide(hidden_states)
+                ref = mask_sorted_topk(
+                    top_p, top_i, ref_k, self.renormalize, self.routed_scaling_factor
+                )
+                selfcheck.compare_and_dump(
+                    "ada_k",
+                    self.layer_idx,
+                    (weights, ids),
+                    ref,
+                    dict(
+                        hidden_states=hidden_states,
+                        gating_output=gating_output,
+                        top_p=top_p,
+                        top_i=top_i,
+                        weight=self.weight,
+                        k_star=k_star,
+                        ref_k_star=ref_k,
+                        min_k=self.min_k,
+                        max_k=self.max_k,
+                        renormalize=self.renormalize,
+                    ),
+                )
         else:
             top_p, top_i = _fused_topk_values(hidden_states, gating_output, self.max_k)
             weights, ids = mask_sorted_topk(
                 top_p, top_i, k_star, self.renormalize, self.routed_scaling_factor
             )
-        if not _is_dummy_forward():
+        if cfg.log_interval > 0 and not _is_dummy_forward():
             _STATS.record(self._stats_slot, k_star)
             self._maybe_log()
         return weights, ids
@@ -392,6 +477,8 @@ class AdaKRouter:
         interval = self.config.log_interval
         if interval <= 0 or self._stats_slot != len(_STATS.layers) - 1:
             return
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return  # snapshot() syncs to host: never inside a CUDA-graph capture
         self._calls += 1
         if self._calls % interval == 0:
             snap = _STATS.snapshot()

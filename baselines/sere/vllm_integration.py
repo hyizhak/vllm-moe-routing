@@ -26,6 +26,7 @@ from typing import Any
 
 import torch
 
+from baselines.common.compile import BACKENDS, default_backend, maybe_compile
 from baselines.sere.rerouting import (
     count_active_experts,
     merge_duplicate_slots,
@@ -53,8 +54,15 @@ class SEREConfig:
     threshold: float = 0.0  # rho in Eq. (3)-(4)
     merge_duplicates: bool = True
     log_interval: int = 0
+    backend: str = (
+        ""  # eager | compile | triton ("" = BASELINES_ROUTING_BACKEND or compile)
+    )
 
     def __post_init__(self) -> None:
+        if not self.backend:
+            self.backend = default_backend()
+        if self.backend not in BACKENDS:
+            raise ValueError(f"sere.backend must be one of {BACKENDS}")
         if self.select_top_k < 1:
             raise ValueError("sere.select_top_k must be >= 1")
         if not 0.0 <= self.threshold <= 1.0:
@@ -165,6 +173,25 @@ def get_sere_stats() -> SEREStats:
     return _STATS
 
 
+def sere_post_topk(
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    similarity: torch.Tensor,
+    select_top_k: int,
+    threshold: float,
+    merge_duplicates: bool,
+    num_experts: int,
+):
+    """Everything after top-k: re-route, optional merge, statistics tensors."""
+    new_ids = reroute_experts(ids, similarity, select_top_k, threshold)
+    rerouted = (new_ids != ids).sum()
+    if merge_duplicates:
+        new_ids, weights = merge_duplicate_slots(new_ids, weights)
+    active_before = count_active_experts(ids, num_experts)
+    active_after = count_active_experts(new_ids, num_experts)
+    return weights, new_ids, rerouted, active_before, active_after
+
+
 class SERERouter:
     """``custom_routing_function`` for one MoE layer."""
 
@@ -201,6 +228,14 @@ class SERERouter:
         )
         self._stats_slot = _STATS.register(layer_idx)
         self._calls = 0
+        if config.backend == "triton":
+            from baselines.sere.kernels import sere_post_topk_triton
+
+            self._post_topk = sere_post_topk_triton
+        else:
+            self._post_topk = maybe_compile(
+                sere_post_topk, name="sere_post_topk", backend=config.backend
+            )
 
     @classmethod
     def for_layer(
@@ -274,19 +309,18 @@ class SERERouter:
         weights, ids = self._topk(hidden_states, gating_output, topk, renormalize)
         if self.similarity.device != ids.device:
             self.similarity = self.similarity.to(ids.device)
-        new_ids = reroute_experts(
-            ids, self.similarity, self.config.select_top_k, self.config.threshold
+        weights, new_ids, rerouted, active_before, active_after = self._post_topk(
+            ids,
+            weights,
+            self.similarity,
+            self.config.select_top_k,
+            self.config.threshold,
+            self.config.merge_duplicates,
+            self.num_experts,
         )
-        rerouted = (new_ids != ids).sum()
-        if self.config.merge_duplicates:
-            new_ids, weights = merge_duplicate_slots(new_ids, weights)
-        if not _is_dummy_forward():
+        if self.config.log_interval > 0 and not _is_dummy_forward():
             _STATS.record(
-                self._stats_slot,
-                count_active_experts(ids, self.num_experts),
-                count_active_experts(new_ids, self.num_experts),
-                rerouted,
-                ids.numel(),
+                self._stats_slot, active_before, active_after, rerouted, ids.numel()
             )
             self._maybe_log()
         return weights, new_ids
@@ -295,6 +329,8 @@ class SERERouter:
         interval = self.config.log_interval
         if interval <= 0 or self._stats_slot != len(_STATS.layers) - 1:
             return
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return  # snapshot() syncs to host: never inside a CUDA-graph capture
         self._calls += 1
         if self._calls % interval == 0:
             snap = _STATS.snapshot()

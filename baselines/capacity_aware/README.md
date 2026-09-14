@@ -47,7 +47,11 @@ scope γ = 1.5 / device scope γ = 1.0).
 arm through vLLM's own top-k kernel, bit-exact vanilla), `mode`
 (`token_drop` | `expanded_drop`), `scope` (`expert` | `device`), `strategy`,
 `renormalize` (override), `keep_empty_fallback`, `max_experts_per_token`,
-`seed` (random strategy), `log_interval`.
+`seed` (random strategy), `log_interval` (`0` = off, also skips the statistics
+kernels), `backend` (`eager` | `compile` | `triton`, see [Routing
+backends](../README.md#routing-backends); the Triton hybrid covers
+`strategy: score` without `max_experts_per_token`, other settings use
+`compile`; `random` always runs eagerly).
 
 The router sees either the DP-gathered batch (naive all-to-all: a
 concatenation in DP-rank order, recovered from the forward context's DP
@@ -60,6 +64,14 @@ single-GPU behaviour.
 
 Statistics (`log_interval`): max normalised expert load before/after,
 fraction of top-k slots dropped, expanded slots kept per top-k slot.
+
+Caveat under CUDA graphs: vLLM pads a captured batch to the graph size, and
+the padded rows are stale entries of the input buffer. Capacity is a property
+of the whole batch, so those rows consume capacity and shift which real tokens
+are dropped; results therefore differ from eager execution and vary between
+runs (measured 37 / 128 identical greedy generations for two identical eager
+runs with graphs on Mixtral). Per-token methods (Ada-K, SERE) are unaffected.
+Use `enforce_eager` when bit-reproducible Capacity-Aware outputs matter.
 
 ## Validation
 

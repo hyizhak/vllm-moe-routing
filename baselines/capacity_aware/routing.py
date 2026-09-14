@@ -33,6 +33,8 @@ from dataclasses import dataclass
 
 import torch
 
+from baselines.common.numerics import sequential_sum
+
 INVALID_EXPERT_ID = -1
 MODES = ("token_drop", "expanded_drop")
 SCOPES = ("expert", "device")
@@ -167,7 +169,7 @@ def _keep_top_per_device(
     return keep
 
 
-def capacity_aware_route(
+def capacity_aware_route_parts(
     probs: torch.Tensor,
     top_k: int,
     gamma: float | None,
@@ -275,16 +277,16 @@ def capacity_aware_route(
         )
         keep = keep & trimmed
 
-    weights = probs * keep
-    if renormalize:
-        weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-20)
-
     # ---- pack into slots ---------------------------------------------------
+    # Kept weights are renormalised over the packed slots (top-k slots in rank
+    # order, then the local experts in table order) with a fixed left-to-right
+    # sum so the eager, compiled and Triton backends give identical weights.
     kept_top = keep.gather(1, top_i)
     ids_top = torch.where(kept_top, top_i, torch.full_like(top_i, INVALID_EXPERT_ID))
-    w_top = torch.where(kept_top, weights.gather(1, top_i), torch.zeros_like(top_p))
+    p_top = torch.where(kept_top, probs.gather(1, top_i), torch.zeros_like(top_p))
     if mode == "token_drop":
-        return w_top, ids_top.to(torch.int32)
+        denom = sequential_sum(p_top).clamp_min(1e-20) if renormalize else None
+        return p_top, denom, ids_top.to(torch.int32)
 
     local_ids = table[token_rank]  # [T, m], -1 padded
     valid_local = local_ids >= 0
@@ -295,11 +297,26 @@ def capacity_aware_route(
     ids_local = torch.where(
         kept_local, local_ids, torch.full_like(local_ids, INVALID_EXPERT_ID)
     )
-    w_local = torch.where(
+    p_local = torch.where(
         kept_local,
-        weights.gather(1, safe_local),
-        torch.zeros_like(safe_local, dtype=weights.dtype),
+        probs.gather(1, safe_local),
+        torch.zeros_like(safe_local, dtype=probs.dtype),
     )
-    return torch.cat([w_top, w_local], dim=1), torch.cat(
-        [ids_top, ids_local], dim=1
-    ).to(torch.int32)
+    packed = torch.cat([p_top, p_local], dim=1)
+    denom = sequential_sum(packed).clamp_min(1e-20) if renormalize else None
+    return packed, denom, torch.cat([ids_top, ids_local], dim=1).to(torch.int32)
+
+
+def capacity_aware_route(
+    probs: torch.Tensor, top_k: int, gamma: float | None, **kwargs
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Capacity-aware routing: ``(weights, ids)`` packed into ``k`` (Token Drop)
+    or ``k + m`` (Expanded Drop) slots, masked slots ``id -1`` / weight 0.
+
+    Thin wrapper over :func:`capacity_aware_route_parts` that performs the
+    renormalising division. The division is kept outside the compiled region
+    on purpose: Inductor's fused division is not correctly rounded, and the
+    eager, compiled and Triton backends must produce bit-identical weights.
+    """
+    numer, denom, ids = capacity_aware_route_parts(probs, top_k, gamma, **kwargs)
+    return (numer / denom if denom is not None else numer), ids

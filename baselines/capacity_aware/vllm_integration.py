@@ -29,8 +29,11 @@ from baselines.capacity_aware.routing import (
     DevicePlacement,
     Segment,
     capacity_aware_route,
+    capacity_aware_route_parts,
     expert_loads,
 )
+from baselines.common import selfcheck
+from baselines.common.compile import BACKENDS, default_backend, maybe_compile
 
 try:
     from vllm.logger import init_logger
@@ -55,8 +58,15 @@ class CapacityAwareConfig:
     max_experts_per_token: int | None = None  # None = paper; k = released code
     seed: int | None = None
     log_interval: int = 0
+    backend: str = (
+        ""  # eager | compile | triton ("" = BASELINES_ROUTING_BACKEND or compile)
+    )
 
     def __post_init__(self) -> None:
+        if not self.backend:
+            self.backend = default_backend()
+        if self.backend not in BACKENDS:
+            raise ValueError(f"capacity_aware.backend must be one of {BACKENDS}")
         if self.mode not in MODES:
             raise ValueError(f"capacity_aware.mode must be one of {MODES}")
         if self.scope not in SCOPES:
@@ -154,6 +164,50 @@ def get_capacity_aware_stats() -> CapacityAwareStats:
     return _STATS
 
 
+def capacity_route_flat(
+    probs: torch.Tensor,
+    top_k: int,
+    gamma: float | None,
+    seg_starts: tuple,
+    seg_ends: tuple,
+    seg_ranks: tuple,
+    expert_rank: torch.Tensor,
+    num_devices: int,
+    local_table: torch.Tensor,
+    device_columns: tuple,
+    mode: str,
+    scope: str,
+    strategy: str,
+    renormalize: bool,
+    keep_empty_fallback: bool,
+    max_experts_per_token: int | None,
+):
+    """``capacity_aware_route_parts`` with flat arguments (ints and tensors
+    only), the form ``torch.compile`` handles with dynamic shapes and no object
+    guards. Returns ``(numerators, denominator | None, ids)``; the caller
+    divides eagerly so the weights are bit-identical across backends."""
+    segments = [
+        Segment(int(a), int(b), int(r))
+        for a, b, r in zip(seg_starts, seg_ends, seg_ranks)
+    ]
+    placement = DevicePlacement(
+        expert_rank, num_devices, local_table, list(device_columns)
+    )
+    return capacity_aware_route_parts(
+        probs,
+        top_k,
+        gamma,
+        segments=segments,
+        placement=placement,
+        mode=mode,
+        scope=scope,
+        strategy=strategy,
+        renormalize=renormalize,
+        keep_empty_fallback=keep_empty_fallback,
+        max_experts_per_token=max_experts_per_token,
+    )
+
+
 class CapacityAwareRouter:
     """``custom_routing_function`` for one MoE layer."""
 
@@ -196,6 +250,22 @@ class CapacityAwareRouter:
         self._segment_cache: dict[tuple, list[Segment]] = {}
         self._stats_slot = _STATS.register(layer_idx)
         self._calls = 0
+        self._route_triton = None
+        backend = config.backend
+        if backend == "triton":
+            if config.strategy == "score" and config.max_experts_per_token is None:
+                from baselines.capacity_aware.kernels import capacity_aware_route_triton
+
+                self._route_triton = capacity_aware_route_triton
+            else:
+                logger.warning(
+                    "capacity_aware: triton backend supports strategy='score' without "
+                    "max_experts_per_token; using the compile backend instead"
+                )
+                backend = "compile"
+        self._route = maybe_compile(
+            capacity_route_flat, name="capacity_route", backend=backend
+        )
 
     @classmethod
     def for_layer(
@@ -319,21 +389,87 @@ class CapacityAwareRouter:
             self._generator = torch.Generator(device=probs.device)
             self._generator.manual_seed(cfg.seed + self.layer_idx)
         segments = self._segments(probs.shape[0])
-        weights, ids = capacity_aware_route(
-            probs,
-            self.top_k,
-            cfg.capacity_factor,
-            segments=segments,
-            placement=self.placement,
-            mode=cfg.mode,
-            scope=cfg.scope,
-            strategy=cfg.strategy,
-            renormalize=self.renormalize,
-            keep_empty_fallback=cfg.keep_empty_fallback,
-            max_experts_per_token=cfg.max_experts_per_token,
-            generator=self._generator,
-        )
-        if not _is_dummy_forward():
+        fused_path = self._route_triton is not None or cfg.backend == "compile"
+        if self._route_triton is not None and cfg.strategy == "score":
+            weights, ids = self._route_triton(
+                probs,
+                self.top_k,
+                cfg.capacity_factor,
+                segments=segments,
+                placement=self.placement,
+                mode=cfg.mode,
+                scope=cfg.scope,
+                renormalize=self.renormalize,
+                keep_empty_fallback=cfg.keep_empty_fallback,
+            )
+        elif cfg.strategy == "random":
+            weights, ids = capacity_aware_route(
+                probs,
+                self.top_k,
+                cfg.capacity_factor,
+                segments=segments,
+                placement=self.placement,
+                mode=cfg.mode,
+                scope=cfg.scope,
+                strategy="random",
+                renormalize=self.renormalize,
+                keep_empty_fallback=cfg.keep_empty_fallback,
+                max_experts_per_token=cfg.max_experts_per_token,
+                generator=self._generator,
+            )
+        else:
+            weights, denom, ids = self._route(
+                probs,
+                self.top_k,
+                cfg.capacity_factor,
+                tuple(sg.start for sg in segments),
+                tuple(sg.end for sg in segments),
+                tuple(sg.rank for sg in segments),
+                self.placement.expert_rank,
+                self.placement.num_devices,
+                self.placement.local_table,
+                tuple(self.placement.device_columns),
+                cfg.mode,
+                cfg.scope,
+                cfg.strategy,
+                self.renormalize,
+                cfg.keep_empty_fallback,
+                cfg.max_experts_per_token,
+            )
+            if denom is not None:
+                weights = weights / denom
+        if fused_path and selfcheck.enabled() and not selfcheck.capturing():
+            ref = capacity_aware_route(
+                probs,
+                self.top_k,
+                cfg.capacity_factor,
+                segments=segments,
+                placement=self.placement,
+                mode=cfg.mode,
+                scope=cfg.scope,
+                strategy=cfg.strategy,
+                renormalize=self.renormalize,
+                keep_empty_fallback=cfg.keep_empty_fallback,
+                max_experts_per_token=cfg.max_experts_per_token,
+            )
+            selfcheck.compare_and_dump(
+                "capacity_aware",
+                self.layer_idx,
+                (weights, ids),
+                ref,
+                dict(
+                    probs=probs,
+                    gating_output=gating_output,
+                    segments=[(sg.start, sg.end, sg.rank) for sg in segments],
+                    expert_rank=self.placement.expert_rank,
+                    local_table=self.placement.local_table,
+                    num_devices=self.placement.num_devices,
+                    config=cfg.__dict__,
+                    top_k=self.top_k,
+                    renormalize=self.renormalize,
+                ),
+            )
+        if cfg.log_interval > 0 and not _is_dummy_forward():
             self._record(probs, ids)
         return weights, ids
 
@@ -364,6 +500,8 @@ class CapacityAwareRouter:
         interval = self.config.log_interval
         if interval <= 0 or self._stats_slot != len(_STATS.layers) - 1:
             return
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return  # snapshot() syncs to host: never inside a CUDA-graph capture
         self._calls += 1
         if self._calls % interval == 0:
             snap = _STATS.snapshot()
