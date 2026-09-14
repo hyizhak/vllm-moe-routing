@@ -3498,6 +3498,17 @@ __global__ void laserPostBalancePlace(
     const long n = static_cast<long>(num_rows) * top_k;
     const int cap = laser_post_balance_cap(
         n, num_ranks, capacity_factor, capacity_factor_ptr);
+    // Two ranks leave exactly one destination: the candidate scan below drops
+    // everything with rr == src, so every survivor sits on the other rank. A
+    // lost claim there means that rank is at cap, and a rescan can only
+    // re-find it -- or chase a transient rollback from a racing mover whose
+    // source claim failed. Retrying for that is a bad trade at two ranks,
+    // where every contender's add/sub lands on one load counter: it doubles
+    // the traffic on the hotspot to salvage a race. Stop after the first lost
+    // claim instead, bounding the slot at one scan and one claim. With three
+    // or more ranks the rescan has genuinely different ranks to try, which is
+    // what the retry is for, so the loop is unchanged there.
+    const bool single_destination_rank = (num_ranks == 2);
 
     // This thread is the sole writer of its token's slots, so one register
     // copy stays coherent for the kernel's lifetime and replaces the O(K^2)
@@ -3612,6 +3623,9 @@ __global__ void laserPostBalancePlace(
 
             if (!laser_post_balance_claim_room(
                     &rank_load[best_rank], cap)) {
+                if (single_destination_rank) {
+                    break;
+                }
                 continue;
             }
             if (!laser_post_balance_claim_excess(&rank_load[src], cap)) {

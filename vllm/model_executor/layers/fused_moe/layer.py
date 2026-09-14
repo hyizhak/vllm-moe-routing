@@ -37,6 +37,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     LaserConfig,
     LaserMode,
     LASER_COMM_TIER_SEPARATION,
+    LASER_PB_MIN_CAPACITY_FACTOR_TWO_RANKS,
     load_comm_cost_pair_matrix,
     load_comm_cost_profile,
     normalize_comm_cost_tiers,
@@ -3528,6 +3529,27 @@ class LaserRoutingMixin:
                 "(physical ep_size=%d); dispatch and RF are unaffected.",
                 self.__class__.__name__, _pb_virtual, ep_size,
             )
+        # Two-rank floor: keyed on the rank domain the placement kernel
+        # actually sees, so an ep_size=2 box running virtual ranks keeps its
+        # configured factor (it has real alternative destinations) while a
+        # genuine two-rank deployment is held off the degenerate boundary.
+        if (
+            self._laser_post_balance
+            and self._laser_post_balance_num_ranks == 2
+            and post_balance_factor < LASER_PB_MIN_CAPACITY_FACTOR_TWO_RANKS
+        ):
+            logger.warning_once(
+                "[%s] post_balance_capacity_factor %.3f raised to %.3f: at "
+                "two EP ranks the destination's room equals the source's "
+                "excess identically, so placement degenerates into an "
+                "O(m_choices^2) retry that moves nothing. Pass >= %.3f to "
+                "silence this, or use more EP ranks for a tight capacity.",
+                self.__class__.__name__, post_balance_factor,
+                LASER_PB_MIN_CAPACITY_FACTOR_TWO_RANKS,
+                LASER_PB_MIN_CAPACITY_FACTOR_TWO_RANKS,
+            )
+            post_balance_factor = LASER_PB_MIN_CAPACITY_FACTOR_TWO_RANKS
+            self._laser_post_balance_factor = post_balance_factor
         # post_balance_only forces comm_cost_only, so this warns only when a
         # bare post_balance is set on a non-comm-only (chunked) config.
         if bool(getattr(cfg, "post_balance", False)) and not comm_cost_only:
@@ -4153,6 +4175,22 @@ class LaserRoutingMixin:
             raise ValueError(
                 f"post_balance capacity must be >= 0, got {value}"
             )
+        # The two-rank floor applies to tuner arms too: an arm that writes a
+        # tight capacity at two ranks would reintroduce the degenerate
+        # placement the plan rebuild just clamped away. +inf (pb off for the
+        # arm) is unaffected, being far above the floor.
+        if (
+            self._laser_post_balance
+            and int(getattr(self, "_laser_post_balance_num_ranks", 0)) == 2
+            and value < LASER_PB_MIN_CAPACITY_FACTOR_TWO_RANKS
+        ):
+            logger.warning_once(
+                "[%s] tuner post_balance capacity %.3f raised to the "
+                "two-rank floor %.3f.",
+                self.__class__.__name__, value,
+                LASER_PB_MIN_CAPACITY_FACTOR_TWO_RANKS,
+            )
+            value = LASER_PB_MIN_CAPACITY_FACTOR_TWO_RANKS
         self._laser_post_balance_factor = value
         buffer = getattr(self, "laser_post_balance_capacity", None)
         if buffer is not None:

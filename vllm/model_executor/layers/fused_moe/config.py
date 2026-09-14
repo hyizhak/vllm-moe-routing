@@ -1083,7 +1083,9 @@ class LaserConfig:
             per-rank load above which a rank is "too heavy" and sheds excess.
             Must be >= 1.0 (a value below the mean cannot be satisfied by the
             water-fill). Default 1.0, i.e. shed until every rank is at the
-            mean. Measured against the previous 1.1 default on
+            mean. Floored to LASER_PB_MIN_CAPACITY_FACTOR_TWO_RANKS when the
+            stage sees exactly two EP ranks, where a tight capacity makes
+            placement degenerate (see that constant). Measured against the previous 1.1 default on
             deepseek-humaneval (8 EP ranks, m22): rank imbalance 1.1016 ->
             1.0000 and rank MV 0.1016 -> ~0, for the same routing cost
             (+1.222 vs +1.224 ms/step -- the stage's cost is dominated by
@@ -1264,6 +1266,19 @@ COMM_COST_TIER_NAMES = ("local", "intra_node", "inter_node")
 # score outright ((0.3 - 1e6) + 1e6 == 0.3125). Near 8.0 the same roundtrip
 # error is ~1e-7.
 LASER_COMM_TIER_SEPARATION = 8.0
+
+# Minimum post-balance capacity factor when the stage sees exactly two EP
+# ranks. At two ranks a tight capacity is degenerate: load_src + load_dst = n
+# and cap = ceil(factor * n / 2), so the destination's room minus the source's
+# excess is exactly (factor - 1) * n slots -- zero at factor 1.0. Supply then
+# equals demand identically, every unit of room is contested, and the losers
+# hit the retry path in laserPostBalancePlace, which filters candidates by
+# rr != src: with only two ranks there is no "different rank" for the rescan
+# to try, so each lost claim burns an O(m_choices^2) pool scan and places
+# nothing. Three or more ranks do not degenerate -- a token's pool spans
+# several under-cap destinations, so the retry does real work -- which is why
+# the 1.0 default stands at EP >= 4 and is floored only here.
+LASER_PB_MIN_CAPACITY_FACTOR_TWO_RANKS = 1.1
 
 
 def normalize_comm_cost_tiers(
