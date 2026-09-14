@@ -1,0 +1,70 @@
+# Ada-K (ICLR 2025) baseline on Mixtral, PPO-trained allocators, *sampled* decision
+# (the paper's Eq. 5 read literally at inference; seed 1). Otherwise identical to
+# mixtral_ada_k_ppo_5task_seed1.yaml and the vanilla seed-1 repeat. enforce_eager is
+# required: the sampled decision draws through a torch.Generator that CUDA-graph
+# capture rejects.
+evaluation:
+  model: vllm
+  tasks:
+  - gsm8k
+  - arc_easy
+  - arc_challenge
+  - mmlu
+  - humaneval_instruct
+  batch_size: auto
+  limit: null
+  num_fewshot: 0
+  system_prompt: 'You are a highly knowledgeable assistant. When answering multiple-choice questions,
+
+    only output the final answer as a single capital letter (A, B, C, or D).
+
+    For math word problems, output only the final numeric answer.
+
+    '
+  task_system_prompts:
+    gsm8k: 'You are a helpful assistant. Solve the following problem step-by-step and you must provide
+      the final answer in the end.
+
+      Reminder: only include the final numeric answer on the last line
+
+      '
+    arc_easy: 'You are a highly knowledgeable assistant. Please choose the best answer to the following
+      question.
+
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+
+      '
+    arc_challenge: 'You are a highly knowledgeable assistant. Please choose the best answer to the following
+      question.
+
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+
+      '
+    mmlu: 'You are a highly knowledgeable assistant. Please choose the best answer to the following question.
+
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+
+      '
+  output_path: /home/hyizhan/vllm-moe-routing/lm-eval/full-results/ada-k/mixtral-ada-k-ppo-sample-seed1
+  log_samples: false
+vllm_args:
+  pretrained: neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8
+  tensor_parallel_size: 1
+  data_parallel_size: 2
+  enable_expert_parallel: true
+  dtype: auto
+  gpu_memory_utilization: 0.9
+  trust_remote_code: true
+  max_model_len: 4096
+  seed: 1
+  additional_config:
+    ada_k:
+      allocator_path: /home/hyizhan/vllm-moe-routing/baselines/ada_k/runs/mixtral_8x7b/ppo
+      decision: sample
+      max_k: 8
+      min_k: 1
+      seed: 1
+  enforce_eager: true
+vllm_server:
+  port: 8000
+  log_file: /home/hyizhan/vllm-moe-routing/lm-eval/full-results/ada-k/mixtral-ada-k-ppo-sample-seed1/vllm_server.log

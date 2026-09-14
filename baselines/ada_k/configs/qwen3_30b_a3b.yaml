@@ -1,0 +1,25 @@
+# Qwen3-30B-A3B-Instruct-2507: 48 MoE layers, 128 experts, top-8, norm_topk_prob=true.
+# ~61 GB in bf16: fits one 96 GB GPU; rollout buffer on the second GPU.
+model:
+  name_or_path: Qwen/Qwen3-30B-A3B-Instruct-2507
+  dtype: bfloat16
+  device_map: cuda:0
+  attn_implementation: sdpa
+data:
+  num_samples: 10000
+  max_length: 2048
+  loss_on: all
+warm_start:
+  mode: p
+  p: null
+  batch_size: 64
+  micro_batch_size: 4
+ppo:
+  batch_size: 64
+  micro_batch_size: 4
+  ppo_epochs: 2
+  clip_eps: 0.2
+  gamma: 1.0
+  reg_coef: 3.0e-3
+  buffer_device: cuda:1
+output_dir: baselines/ada_k/runs/qwen3_30b_a3b

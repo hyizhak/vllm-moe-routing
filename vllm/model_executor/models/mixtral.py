@@ -43,6 +43,8 @@ from vllm.distributed import (
 from vllm.model_executor.layers.fused_moe import FusedMoE, LaserMoE, LaserConfig
 from vllm.model_executor.layers.fused_moe.laser_model_config import (
     laser_config_for_layer, parse_laser_configs)
+from vllm.model_executor.layers.fused_moe.ada_k import (
+    AdaKConfig, AdaKRouter, parse_ada_k_config)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
@@ -95,6 +97,7 @@ class MixtralMoE(nn.Module):
         prefix: str = "",
         enable_eplb: bool = False,
         laser_config: LaserConfig | None = None,
+        ada_k_config: AdaKConfig | None = None,
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -130,6 +133,8 @@ class MixtralMoE(nn.Module):
         )
 
         self.laser_config = laser_config
+        if self.laser_config and ada_k_config is not None:
+            raise ValueError("LASER and Ada-K routing are mutually exclusive")
 
         if self.laser_config:
             self.experts = LaserMoE(
@@ -149,6 +154,23 @@ class MixtralMoE(nn.Module):
                 laser_config=self.laser_config,
             )
         else:
+            routing_kwargs = {}
+            if ada_k_config is not None:
+                # Ada-K baseline: learned per-token expert counts. The layer
+                # is built with max_k slots; the router masks unused ones.
+                if self.enable_eplb:
+                    raise NotImplementedError(
+                        "Ada-K routing does not support EPLB")
+                self.ada_k_router = AdaKRouter.for_layer(
+                    ada_k_config,
+                    prefix=prefix,
+                    num_experts=num_experts,
+                    hidden_size=hidden_size,
+                    default_top_k=top_k,
+                    renormalize=True,
+                )
+                top_k = self.ada_k_router.max_k
+                routing_kwargs["custom_routing_function"] = self.ada_k_router
             self.experts = FusedMoE(
                 num_experts=num_experts,
                 top_k=top_k,
@@ -163,6 +185,7 @@ class MixtralMoE(nn.Module):
                 prefix=f"{prefix}.experts",
                 enable_eplb=self.enable_eplb,
                 num_redundant_experts=self.n_redundant_experts,
+                **routing_kwargs,
             )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -267,6 +290,7 @@ class MixtralDecoderLayer(nn.Module):
         prefix: str = "",
         enable_eplb: bool = False,
         laser_config: LaserConfig | None = None,
+        ada_k_config: AdaKConfig | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -289,6 +313,7 @@ class MixtralDecoderLayer(nn.Module):
             prefix=f"{prefix}.block_sparse_moe",
             enable_eplb=enable_eplb,
             laser_config=laser_config,
+            ada_k_config=ada_k_config,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -348,6 +373,7 @@ class MixtralModel(nn.Module):
         laser_configs = parse_laser_configs(vllm_config.additional_config)
         if laser_configs is not None:
             self.laser_configs = laser_configs
+        ada_k_config = parse_ada_k_config(vllm_config.additional_config)
 
         def get_layer_config(prefix: str) -> LaserConfig | None:
             return laser_config_for_layer(
@@ -365,6 +391,7 @@ class MixtralModel(nn.Module):
                 prefix=prefix,
                 enable_eplb=self.enable_eplb,
                 laser_config=get_layer_config(prefix),
+                ada_k_config=ada_k_config,
             ),
             prefix=f"{prefix}.layers",
         )

@@ -33,6 +33,8 @@ from vllm.distributed import (
 from vllm.distributed.utils import split_tensor_along_last_dim
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoE
+from vllm.model_executor.layers.fused_moe.ada_k import (
+    AdaKConfig, AdaKRouter, parse_ada_k_config)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
@@ -80,6 +82,7 @@ class OlmoeMoE(nn.Module):
         quant_config: QuantizationConfig | None = None,
         tp_size: int | None = None,
         prefix: str = "",
+        ada_k_config: AdaKConfig | None = None,
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -88,6 +91,21 @@ class OlmoeMoE(nn.Module):
         self.gate = ReplicatedLinear(
             hidden_size, num_experts, bias=False, quant_config=None
         )
+
+        routing_kwargs = {}
+        if ada_k_config is not None:
+            # Ada-K baseline: learned per-token expert counts. The layer is
+            # built with max_k slots; the router masks unused ones.
+            self.ada_k_router = AdaKRouter.for_layer(
+                ada_k_config,
+                prefix=prefix,
+                num_experts=num_experts,
+                hidden_size=hidden_size,
+                default_top_k=top_k,
+                renormalize=False,
+            )
+            top_k = self.ada_k_router.max_k
+            routing_kwargs["custom_routing_function"] = self.ada_k_router
 
         self.experts = FusedMoE(
             num_experts=num_experts,
@@ -99,6 +117,7 @@ class OlmoeMoE(nn.Module):
             quant_config=quant_config,
             tp_size=tp_size,
             prefix=f"{prefix}.experts",
+            **routing_kwargs,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -234,6 +253,7 @@ class OlmoeDecoderLayer(nn.Module):
             intermediate_size=config.intermediate_size,
             quant_config=quant_config,
             prefix=f"{prefix}.mlp",
+            ada_k_config=parse_ada_k_config(vllm_config.additional_config),
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=1e-5)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=1e-5)
