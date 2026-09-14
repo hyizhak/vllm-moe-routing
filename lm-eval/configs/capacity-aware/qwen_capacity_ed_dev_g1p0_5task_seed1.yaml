@@ -1,0 +1,68 @@
+# Capacity-Aware Inference (He et al., ICLR 2026) on qwen: {'capacity_factor': 1.0, 'mode': 'expanded_drop', 'scope': 'device'}
+# Identical to configs/vanilla-repeats/qwen_vanilla_5task_seed1.yaml except for
+# additional_config.capacity_aware, the output_path and the server log. Capacity is
+# enforced per DP rank's tokens (the paper's local-device rule); expanded drop proposes
+# the experts hosted on the token's EP rank.
+evaluation:
+  batch_size: auto
+  limit: null
+  log_samples: false
+  model: vllm
+  num_fewshot: 0
+  output_path: /home/hyizhan/vllm-moe-routing/lm-eval/full-results/capacity-aware/qwen-capacity-ed_dev_g1p0-seed1
+  system_prompt: 'You are a highly knowledgeable assistant. When answering multiple-choice questions,
+
+    only output the final answer as a single capital letter (A, B, C, or D).
+
+    For math word problems, output only the final numeric answer.
+
+    '
+  task_system_prompts:
+    arc_challenge: 'You are a highly knowledgeable assistant. Please choose the best answer to the following
+      question.
+
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+
+      '
+    arc_easy: 'You are a highly knowledgeable assistant. Please choose the best answer to the following
+      question.
+
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+
+      '
+    gsm8k: 'You are a helpful assistant. Solve the following problem step-by-step and you must provide
+      the final answer in the end.
+
+      Reminder: only include the final numeric answer on the last line
+
+      '
+    mmlu: 'You are a highly knowledgeable assistant. Please choose the best answer to the following question.
+
+      Respond only with the letter corresponding to the correct choice: A, B, C, or D.
+
+      '
+  tasks:
+  - gsm8k
+  - arc_easy
+  - arc_challenge
+  - mmlu
+  - humaneval_instruct
+vllm_args:
+  data_parallel_size: 2
+  dtype: auto
+  enable_expert_parallel: true
+  gpu_memory_utilization: 0.8
+  max_model_len: 4096
+  max_num_seqs: 64
+  pretrained: Qwen/Qwen3-30B-A3B-Instruct-2507
+  seed: 1
+  tensor_parallel_size: 1
+  trust_remote_code: true
+  additional_config:
+    capacity_aware:
+      capacity_factor: 1.0
+      mode: expanded_drop
+      scope: device
+vllm_server:
+  log_file: /home/hyizhan/vllm-moe-routing/lm-eval/full-results/capacity-aware/qwen-capacity-ed_dev_g1p0-seed1/vllm_server.log
+  port: 8000

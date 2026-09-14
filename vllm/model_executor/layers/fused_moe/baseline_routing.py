@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Resolve the research-baseline router (Ada-K or SERE) for one MoE layer.
+"""Resolve the research-baseline router (Ada-K, SERE, Capacity-Aware) for a layer.
 
 Both baselines plug into ``FusedMoE`` as ``custom_routing_function``; this
 helper reads ``additional_config`` once per layer, enforces mutual exclusion
@@ -12,6 +12,10 @@ from collections.abc import Callable
 
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.ada_k import AdaKRouter, parse_ada_k_config
+from vllm.model_executor.layers.fused_moe.capacity_aware import (
+    CapacityAwareRouter,
+    parse_capacity_aware_config,
+)
 from vllm.model_executor.layers.fused_moe.sere import SERERouter, parse_sere_config
 
 
@@ -32,16 +36,31 @@ def resolve_baseline_routing(
         additional_config = get_current_vllm_config().additional_config
     ada_k_config = parse_ada_k_config(additional_config)
     sere_config = parse_sere_config(additional_config)
-    if ada_k_config is None and sere_config is None:
+    cap_config = parse_capacity_aware_config(additional_config)
+    active = [c for c in (ada_k_config, sere_config, cap_config) if c is not None]
+    if not active:
         return None, top_k
-    if ada_k_config is not None and sere_config is not None:
-        raise ValueError("Ada-K and SERE routing are mutually exclusive")
+    if len(active) > 1:
+        raise ValueError(
+            "Ada-K, SERE and capacity-aware routing are mutually exclusive"
+        )
     if laser_active:
         raise ValueError(
-            "LASER and baseline (Ada-K/SERE) routing are mutually exclusive"
+            "LASER and baseline routing (Ada-K/SERE/capacity-aware) are exclusive"
         )
     if enable_eplb:
-        raise NotImplementedError("Ada-K/SERE routing does not support EPLB")
+        raise NotImplementedError(
+            "baseline routing (Ada-K/SERE/capacity-aware) needs EPLB off"
+        )
+    if cap_config is not None:
+        router = CapacityAwareRouter.for_layer(
+            cap_config,
+            prefix=prefix,
+            num_experts=num_experts,
+            default_top_k=top_k,
+            renormalize=renormalize,
+        )
+        return router, router.slots
     if ada_k_config is not None:
         router = AdaKRouter.for_layer(
             ada_k_config,

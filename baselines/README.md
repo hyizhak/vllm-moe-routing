@@ -8,6 +8,7 @@ under the same serving and lm-eval harnesses.
 |---|---|---|---|
 | Ada-K routing | Yue et al., "Ada-K Routing: Boosting the Efficiency of MoE-based LLMs", ICLR 2025 | [`ada_k/`](ada_k/) | Implemented from the paper (official code not released); pipeline validated end-to-end on OLMoE-1B-7B |
 | SERE | Wu, Cheng et al., "SERE: Similarity-based Expert Re-routing for Efficient Batch Decoding in MoE Models", ICLR 2026 | [`sere/`](sere/) | Implemented following the paper and the official kernel semantics; training-free (calibration only) |
+| Capacity-Aware Inference | He, Cai, Huang, Li, "Capacity-Aware Inference: Mitigating the Straggler Effect in Mixture of Experts", ICLR 2026 | [`capacity_aware/`](capacity_aware/) | Token Drop and Expanded Drop from the paper's Alg. 1-2 with per-device capacity; released-code variants as knobs; training-free |
 
 Conventions:
 
