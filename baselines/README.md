@@ -7,6 +7,7 @@ under the same serving and lm-eval harnesses.
 | Baseline | Paper | Directory | Status |
 |---|---|---|---|
 | Ada-K routing | Yue et al., "Ada-K Routing: Boosting the Efficiency of MoE-based LLMs", ICLR 2025 | [`ada_k/`](ada_k/) | Implemented from the paper (official code not released); pipeline validated end-to-end on OLMoE-1B-7B |
+| SERE | Wu, Cheng et al., "SERE: Similarity-based Expert Re-routing for Efficient Batch Decoding in MoE Models", ICLR 2026 | [`sere/`](sere/) | Implemented following the paper and the official kernel semantics; training-free (calibration only) |
 
 Conventions:
 

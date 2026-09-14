@@ -45,8 +45,8 @@ from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fused_moe import FusedMoE, LaserMoE, LaserConfig
 from vllm.model_executor.layers.fused_moe.laser_model_config import (
     laser_config_for_layer, parse_laser_configs)
-from vllm.model_executor.layers.fused_moe.ada_k import (
-    AdaKConfig, AdaKRouter, parse_ada_k_config)
+from vllm.model_executor.layers.fused_moe.baseline_routing import (
+    resolve_baseline_routing)
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -128,7 +128,6 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         vllm_config: VllmConfig,
         prefix: str = "",
         laser_config: LaserConfig | None = None,
-        ada_k_config: AdaKConfig | None = None,
     ):
         super().__init__()
 
@@ -167,8 +166,17 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         )
 
         self.laser_config = laser_config
-        if self.laser_config and ada_k_config is not None:
-            raise ValueError("LASER and Ada-K routing are mutually exclusive")
+        # Research baselines (Ada-K / SERE) plug in as custom routing; the
+        # resolver enforces mutual exclusion with LASER and EPLB.
+        baseline_router, moe_top_k = resolve_baseline_routing(
+            prefix=prefix,
+            num_experts=self.n_routed_experts,
+            hidden_size=config.hidden_size,
+            top_k=config.num_experts_per_tok,
+            renormalize=config.norm_topk_prob,
+            laser_active=bool(self.laser_config),
+            enable_eplb=self.enable_eplb,
+        )
 
         if self.laser_config:
             self.experts = LaserMoE(
@@ -187,24 +195,10 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
                 laser_config=self.laser_config,
             )
         else:
-            moe_top_k = config.num_experts_per_tok
             routing_kwargs = {}
-            if ada_k_config is not None:
-                # Ada-K baseline: learned per-token expert counts. The layer
-                # is built with max_k slots; the router masks unused ones.
-                if self.enable_eplb:
-                    raise NotImplementedError(
-                        "Ada-K routing does not support EPLB")
-                self.ada_k_router = AdaKRouter.for_layer(
-                    ada_k_config,
-                    prefix=prefix,
-                    num_experts=self.n_routed_experts,
-                    hidden_size=config.hidden_size,
-                    default_top_k=config.num_experts_per_tok,
-                    renormalize=config.norm_topk_prob,
-                )
-                moe_top_k = self.ada_k_router.max_k
-                routing_kwargs["custom_routing_function"] = self.ada_k_router
+            if baseline_router is not None:
+                self.baseline_router = baseline_router
+                routing_kwargs["custom_routing_function"] = baseline_router
             self.experts = FusedMoE(
                 num_experts=self.n_routed_experts,
                 top_k=moe_top_k,
@@ -366,7 +360,6 @@ class Qwen3MoeDecoderLayer(nn.Module):
         vllm_config: VllmConfig, 
         prefix: str = "",
         laser_config: LaserConfig | None = None,
-        ada_k_config: AdaKConfig | None = None,
     ) -> None:
         super().__init__()
 
@@ -406,7 +399,6 @@ class Qwen3MoeDecoderLayer(nn.Module):
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.mlp", 
                 laser_config=laser_config,
-                ada_k_config=ada_k_config,
             )
         else:
             self.mlp = Qwen3MoeMLP(
@@ -470,7 +462,6 @@ class Qwen3MoeModel(nn.Module):
         laser_configs = parse_laser_configs(vllm_config.additional_config)
         if laser_configs is not None:
             self.laser_configs = laser_configs
-        ada_k_config = parse_ada_k_config(vllm_config.additional_config)
 
         def get_layer_config(prefix: str) -> LaserConfig | None:
             return laser_config_for_layer(
@@ -485,7 +476,6 @@ class Qwen3MoeModel(nn.Module):
                 vllm_config=vllm_config,
                 prefix=prefix,
                 laser_config=get_layer_config(prefix),
-                ada_k_config=ada_k_config,
             ),
             prefix=f"{prefix}.layers",
         )

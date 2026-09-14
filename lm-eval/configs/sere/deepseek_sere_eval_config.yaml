@@ -1,0 +1,50 @@
+# SERE baseline (Wu, Cheng et al., ICLR 2026) on top of the vanilla deepseek lm-eval config.
+# similarity_path is resolved from the lm-eval/ working directory; run
+# `python -m baselines.sere.calibrate` first. select_top_k / threshold follow the paper's
+# settings for the closest model (Table 2/3).
+evaluation:
+  model: vllm
+  tasks:
+  - gsm8k
+  - arc_easy
+  - arc_challenge
+  - mmlu
+  - humaneval_instruct
+  batch_size: auto
+  limit: null
+  num_fewshot: 0
+  system_prompt: 'You are a highly knowledgeable assistant. When answering multiple-choice questions,
+
+    only output the final answer as a single capital letter (A, B, C, or D).
+
+    For math word problems, output only the final numeric answer.
+
+    '
+  task_system_prompts:
+    gsm8k: "You are a helpful assistant. Solve the following problem step-by-step and you must provide\
+      \ the final answer in the end. \nReminder: only include the final numeric answer on the last line\n"
+    arc_easy: "You are a highly knowledgeable assistant. Please choose the best answer to the following\
+      \ question. \nRespond only with the letter corresponding to the correct choice: A, B, C, or D.\n"
+    arc_challenge: "You are a highly knowledgeable assistant. Please choose the best answer to the following\
+      \ question. \nRespond only with the letter corresponding to the correct choice: A, B, C, or D.\n"
+    mmlu: "You are a highly knowledgeable assistant. Please choose the best answer to the following question.\
+      \ \nRespond only with the letter corresponding to the correct choice: A, B, C, or D.\n"
+    humaneval_instruct: 'You are an intelligent programming assistant. Complete the python function provided.
+      Return only the code logic inside the function. Do not include any explanations.
+
+      '
+  output_path: ./deepseek-sere-results
+vllm_args:
+  pretrained: deepseek-ai/deepseek-moe-16b-chat
+  tensor_parallel_size: 1
+  data_parallel_size: 2
+  enable_expert_parallel: true
+  dtype: auto
+  gpu_memory_utilization: 0.9
+  trust_remote_code: true
+  max_model_len: 4096
+  additional_config:
+    sere:
+      similarity_path: ../baselines/sere/runs/deepseek_moe_16b/fineweb_frobenius
+      select_top_k: 2
+      threshold: 0.3

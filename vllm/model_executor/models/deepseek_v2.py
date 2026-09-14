@@ -53,8 +53,8 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import SharedFusedMoE, SharedLaserMoE, LaserConfig
 from vllm.model_executor.layers.fused_moe.laser_model_config import (
     laser_config_for_layer, parse_laser_configs)
-from vllm.model_executor.layers.fused_moe.ada_k import (
-    AdaKConfig, AdaKRouter, parse_ada_k_config)
+from vllm.model_executor.layers.fused_moe.baseline_routing import (
+    resolve_baseline_routing)
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -284,7 +284,6 @@ class DeepseekV2MoE(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         laser_config: LaserConfig | None = None,
-        ada_k_config: AdaKConfig | None = None,
     ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -354,10 +353,16 @@ class DeepseekV2MoE(nn.Module):
             )
 
         self.laser_config = laser_config
-        if self.laser_config and ada_k_config is not None:
-            raise ValueError("LASER and Ada-K routing are mutually exclusive")
 
         if self.laser_config:
+            resolve_baseline_routing(
+                prefix=prefix,
+                num_experts=config.n_routed_experts,
+                hidden_size=config.hidden_size,
+                top_k=config.num_experts_per_tok,
+                renormalize=config.norm_topk_prob,
+                laser_active=True,
+            )
             if os.environ.get("VLLM_DEEPSEEK_GROUPED_TOPK"):
                 logger.warning_once(
                     "VLLM_DEEPSEEK_GROUPED_TOPK is ignored on the LASER arm; "
@@ -428,29 +433,27 @@ class DeepseekV2MoE(nn.Module):
                 or os.environ.get("VLLM_DEEPSEEK_FORCE_GROUPED_TOPK") == "1"
             )
             routing_kwargs = {}
-            if ada_k_config is not None:
-                # Ada-K baseline: learned per-token expert counts over a
-                # plain softmax router (deepseek-moe V1). Grouped / noaux-tc
-                # gates are out of scope for the paper's method.
+            # Research baselines (Ada-K / SERE) over a plain softmax router
+            # (deepseek-moe V1, V2-Lite); grouped / noaux-tc gates are out of
+            # scope for both papers.
+            baseline_router, moe_top_k = resolve_baseline_routing(
+                prefix=prefix,
+                num_experts=config.n_routed_experts,
+                hidden_size=config.hidden_size,
+                top_k=config.num_experts_per_tok,
+                renormalize=config.norm_topk_prob,
+                laser_active=False,
+                enable_eplb=self.enable_eplb,
+            )
+            if baseline_router is not None:
                 if (num_expert_group > 1 or e_score_correction_bias is not None
                         or getattr(config, "scoring_func", "softmax") != "softmax"):
                     raise NotImplementedError(
-                        "Ada-K routing needs a softmax router without expert "
-                        "groups or score-correction bias")
-                if self.enable_eplb:
-                    raise NotImplementedError(
-                        "Ada-K routing does not support EPLB")
-                self.ada_k_router = AdaKRouter.for_layer(
-                    ada_k_config,
-                    prefix=prefix,
-                    num_experts=config.n_routed_experts,
-                    hidden_size=config.hidden_size,
-                    default_top_k=config.num_experts_per_tok,
-                    renormalize=config.norm_topk_prob,
-                )
-                moe_top_k = self.ada_k_router.max_k
+                        "Ada-K/SERE routing needs a softmax router without "
+                        "expert groups or score-correction bias")
+                self.baseline_router = baseline_router
                 use_grouped_topk = False
-                routing_kwargs["custom_routing_function"] = self.ada_k_router
+                routing_kwargs["custom_routing_function"] = baseline_router
             self.experts = DeepseekSharedFusedMoE(
                 shared_experts=self.shared_experts,
                 gate=self.gate,
@@ -1232,7 +1235,6 @@ class DeepseekV2DecoderLayer(nn.Module):
         config: DeepseekV2Config | None = None,
         topk_indices_buffer: torch.Tensor | None = None,
         laser_config: LaserConfig | None = None,
-        ada_k_config: AdaKConfig | None = None,
     ) -> None:
         super().__init__()
 
@@ -1294,7 +1296,6 @@ class DeepseekV2DecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
                 laser_config=laser_config,
-                ada_k_config=ada_k_config,
             )
         else:
             self.mlp = DeepseekV2MLP(
@@ -1373,7 +1374,6 @@ class DeepseekV2Model(nn.Module):
         laser_configs = parse_laser_configs(vllm_config.additional_config)
         if laser_configs is not None:
             self.laser_configs = laser_configs
-        ada_k_config = parse_ada_k_config(vllm_config.additional_config)
 
         self.is_v32 = hasattr(config, "index_topk")
         if self.is_v32:
@@ -1409,7 +1409,6 @@ class DeepseekV2Model(nn.Module):
             lambda prefix: DeepseekV2DecoderLayer(
                 vllm_config, prefix, topk_indices_buffer=topk_indices_buffer,
                 laser_config=get_layer_config(prefix),
-                ada_k_config=ada_k_config,
             ),
             prefix=f"{prefix}.layers",
         )

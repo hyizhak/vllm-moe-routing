@@ -33,8 +33,8 @@ from vllm.distributed import (
 from vllm.distributed.utils import split_tensor_along_last_dim
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoE
-from vllm.model_executor.layers.fused_moe.ada_k import (
-    AdaKConfig, AdaKRouter, parse_ada_k_config)
+from vllm.model_executor.layers.fused_moe.baseline_routing import (
+    resolve_baseline_routing)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
@@ -82,7 +82,6 @@ class OlmoeMoE(nn.Module):
         quant_config: QuantizationConfig | None = None,
         tp_size: int | None = None,
         prefix: str = "",
-        ada_k_config: AdaKConfig | None = None,
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -92,20 +91,18 @@ class OlmoeMoE(nn.Module):
             hidden_size, num_experts, bias=False, quant_config=None
         )
 
+        # Research baselines (Ada-K / SERE) plug in as custom routing.
         routing_kwargs = {}
-        if ada_k_config is not None:
-            # Ada-K baseline: learned per-token expert counts. The layer is
-            # built with max_k slots; the router masks unused ones.
-            self.ada_k_router = AdaKRouter.for_layer(
-                ada_k_config,
-                prefix=prefix,
-                num_experts=num_experts,
-                hidden_size=hidden_size,
-                default_top_k=top_k,
-                renormalize=False,
-            )
-            top_k = self.ada_k_router.max_k
-            routing_kwargs["custom_routing_function"] = self.ada_k_router
+        baseline_router, top_k = resolve_baseline_routing(
+            prefix=prefix,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            top_k=top_k,
+            renormalize=False,
+        )
+        if baseline_router is not None:
+            self.baseline_router = baseline_router
+            routing_kwargs["custom_routing_function"] = baseline_router
 
         self.experts = FusedMoE(
             num_experts=num_experts,
@@ -253,7 +250,6 @@ class OlmoeDecoderLayer(nn.Module):
             intermediate_size=config.intermediate_size,
             quant_config=quant_config,
             prefix=f"{prefix}.mlp",
-            ada_k_config=parse_ada_k_config(vllm_config.additional_config),
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=1e-5)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=1e-5)

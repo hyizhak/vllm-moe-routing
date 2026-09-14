@@ -28,6 +28,7 @@ def main() -> None:
     parser.add_argument("--num-samples", type=int, default=128)
     parser.add_argument("--seed-offset", type=int, default=12345)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--additional-config", default=None, help="full JSON")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.85)
     parser.add_argument("--max-model-len", type=int, default=2048)
     args = parser.parse_args()
@@ -57,7 +58,11 @@ def main() -> None:
         if len(ids) >= 2:
             prompts.append({"prompt_token_ids": ids})
 
-    additional_config = {"ada_k": json.loads(args.ada_k)} if args.ada_k else {}
+    additional_config = (
+        json.loads(args.additional_config) if args.additional_config else {}
+    )
+    if args.ada_k:
+        additional_config["ada_k"] = json.loads(args.ada_k)
     llm = LLM(
         model=cfg.model.name_or_path,
         additional_config=additional_config,
