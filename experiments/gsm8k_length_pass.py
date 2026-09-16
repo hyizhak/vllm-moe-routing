@@ -395,6 +395,18 @@ def legend_pdf() -> None:
     ax.legend(handles=h, ncol=3, frameon=False, loc="center")
     save_legend_pdf(plt, OUT / f"gsm8k_length_legend_arms{_SFX}.pdf")
 
+    # The quality figure draws lines with markers, not filled bars, so it gets
+    # its own legend rather than borrowing the histograms' colour swatches --
+    # a swatch key next to a line plot misreads as a different series type.
+    fig, ax = create_legend_canvas(plt)
+    h = [plt.Line2D([], [], color=c, marker="o", label=l,
+                    lw=SCORE_LINEWIDTH, ms=SCORE_MARKERSIZE,
+                    markeredgecolor=MARKER_EDGECOLOR,
+                    markeredgewidth=MARKER_EDGEWIDTH)
+         for l, _, c in ARMS]
+    ax.legend(handles=h, ncol=len(ARMS), frameon=False, loc="center")
+    save_legend_pdf(plt, OUT / f"gsm8k_quality_legend_arms{_SFX}.pdf")
+
 
 def main() -> None:
     ap = argparse.ArgumentParser()
