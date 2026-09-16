@@ -17,10 +17,14 @@ from pathlib import Path
 # Task -> (metric key, pretty name). gsm8k's strict-match filter expects the
 # "#### <n>" training format, which an instruct model does not emit, so the
 # flexible extractor is the meaningful one here.
+# arc_* use acc_norm to match experiments/utils/laser_common.py::SCORE_METRIC_KEY,
+# which is what every score figure plots. These two were out of sync until
+# 2026-09-12 (this file said acc), so a verdict and a figure about the same arm
+# could disagree -- mixtral comm arms flipped PASS/FAIL between them.
 HEADLINE = {
     "gsm8k": ("exact_match,flexible-extract", "gsm8k"),
-    "arc_easy": ("acc,none", "arc_easy"),
-    "arc_challenge": ("acc,none", "arc_chal"),
+    "arc_easy": ("acc_norm,none", "arc_easy"),
+    "arc_challenge": ("acc_norm,none", "arc_chal"),
     "mmlu": ("acc,none", "mmlu"),
     "humaneval_instruct": ("pass@1,create_test", "humaneval"),
 }
