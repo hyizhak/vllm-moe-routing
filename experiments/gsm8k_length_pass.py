@@ -380,20 +380,30 @@ def quality_figure(model: str, m: int, data: dict[str, list[Sample]]) -> None:
     plt.close(fig)
 
 
+def _save_legend(path: Path) -> None:
+    """Write a legend canvas as both PDF and PNG.
+
+    PDF is what the paper figures use; the PNG is what gsm8k_length.md can
+    actually display, since markdown will not render a PDF inline.
+    """
+    save_legend_pdf(plt, path)
+    plt.savefig(path.with_suffix(".png"), dpi=200, bbox_inches=None, pad_inches=0.0)
+
+
 def legend_pdf() -> None:
-    """Separate legend PDFs, as the other score figures ship."""
+    """Separate legend files, as the other score figures ship."""
     for label, _, colour in ARMS:
         fig, ax = create_legend_canvas(plt)
         h = [plt.Rectangle((0, 0), 1, 1, facecolor=colour, edgecolor="white", label="correct"),
              plt.Rectangle((0, 0), 1, 1, facecolor=colour, edgecolor="white",
                            alpha=FAIL_ALPHA, label="incorrect")]
         ax.legend(handles=h, ncol=2, frameon=False, loc="center")
-        save_legend_pdf(plt, OUT / f"gsm8k_length_legend_{SLUG[label]}{_SFX}.pdf")
+        _save_legend(OUT / f"gsm8k_length_legend_{SLUG[label]}{_SFX}.pdf")
     fig, ax = create_legend_canvas(plt)
     h = [plt.Rectangle((0, 0), 1, 1, facecolor=c, edgecolor="white", label=l)
          for l, _, c in ARMS]
     ax.legend(handles=h, ncol=3, frameon=False, loc="center")
-    save_legend_pdf(plt, OUT / f"gsm8k_length_legend_arms{_SFX}.pdf")
+    _save_legend(OUT / f"gsm8k_length_legend_arms{_SFX}.pdf")
 
     # The quality figure draws lines with markers, not filled bars, so it gets
     # its own legend rather than borrowing the histograms' colour swatches --
@@ -405,7 +415,7 @@ def legend_pdf() -> None:
                     markeredgewidth=MARKER_EDGEWIDTH)
          for l, _, c in ARMS]
     ax.legend(handles=h, ncol=len(ARMS), frameon=False, loc="center")
-    save_legend_pdf(plt, OUT / f"gsm8k_quality_legend_arms{_SFX}.pdf")
+    _save_legend(OUT / f"gsm8k_quality_legend_arms{_SFX}.pdf")
 
 
 def main() -> None:
