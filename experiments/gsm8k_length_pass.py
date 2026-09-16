@@ -280,9 +280,14 @@ def figure(model: str, m: int, data: dict[str, list[Sample]],
         ax.set_ylabel("GSM8K problems")
         ax.set_ylim(0, ymax)
         fig.tight_layout()
+        # Top-K is the same run at every m -- the baseline does not depend on
+        # the candidate pool -- so it is written once per model, without an m
+        # in the name. Emitting it per m produced byte-identical copies whose
+        # filenames implied a dependence that is not there.
+        stem = (f"{model}_gsm8k_length_topk{_SFX}" if label == "Top-K"
+                else f"{model}_m{m}_gsm8k_length_{SLUG[label]}{_SFX}")
         for ext in ("pdf", "png"):
-            fig.savefig(OUT / f"{model}_m{m}_gsm8k_length_{SLUG[label]}{_SFX}.{ext}",
-                        bbox_inches="tight", dpi=200)
+            fig.savefig(OUT / f"{stem}.{ext}", bbox_inches="tight", dpi=200)
         plt.close(fig)
 
 
@@ -452,8 +457,10 @@ def main() -> None:
             continue
         # One scale for the whole model, so a row mixing m rungs stays honest.
         bins, ymax = model_scale(per_m)
-        for m, data in per_m.items():
-            figure(model, m, data, bins, ymax)
+        for i, (m, data) in enumerate(per_m.items()):
+            # Top-K only on the first rung; see the naming note in figure().
+            panels = data if i == 0 else {k: v for k, v in data.items() if k != "Top-K"}
+            figure(model, m, panels, bins, ymax)
             quality_figure(model, m, data)
             made += 2
             for label, pattern, _ in ARMS:
