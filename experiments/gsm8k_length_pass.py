@@ -46,7 +46,6 @@ import argparse
 import csv
 import json
 import math
-import os
 import statistics as st
 import sys
 from pathlib import Path
@@ -96,17 +95,14 @@ def tokenizer(model: str):
         _TOK[model] = AutoTokenizer.from_pretrained(TOKENIZER_ID[model],
                                                     trust_remote_code=True)
     return _TOK[model]
-# arm label -> (cell pattern, colour). t_fix 0.4 for both LASER arms.
-# TFIX_ARMS selects which t_fix the LASER arms come from: "t0p4" (default) or
-# "t0p3", whose cells carry no t_fix tag in their names.
-_TF = os.environ.get("TFIX_ARMS", "t0p4")
-_COMM = "{mo}-comm-only-m{m}" if _TF == "t0p3" else "{mo}-comm-only-t0p4-m{m}"
-_PB = ("{mo}-pb-only-ep8sim-cf1p0-m{m}" if _TF == "t0p3"
-       else "{mo}-pb-only-ep8sim-cf1p0-t0p4-m{m}")
+# arm label -> (cell pattern, colour). t_fix 0.3 throughout -- the t0p3 cells
+# carry no t_fix tag in their names. The t_fix 0.4 arms used to be selectable
+# here through a TFIX_ARMS env var; they are not analysed any more, so the
+# switch is gone rather than left as a second unused output set.
 ARMS = [
-    ("Top-K",       "{mo}-vanilla", BASELINE_COLOR),
-    ("LASER-Comm",  _COMM,          LASER_COMM_COLOR),
-    ("LASER-Load",  _PB,            LASER_LOAD_COLOR),
+    ("Top-K",       "{mo}-vanilla",                   BASELINE_COLOR),
+    ("LASER-Comm",  "{mo}-comm-only-m{m}",            LASER_COMM_COLOR),
+    ("LASER-Load",  "{mo}-pb-only-ep8sim-cf1p0-m{m}", LASER_LOAD_COLOR),
 ]
 # Correct-vs-incorrect within one arm: same hue, different saturation, so the
 # eye reads arm by colour and outcome by shade.
@@ -234,26 +230,42 @@ def collect(model: str, m: int) -> dict[str, list[Sample]]:
 
 
 SLUG = {"Top-K": "topk", "LASER-Comm": "comm", "LASER-Load": "load"}
-_SFX = "" if _TF == "t0p4" else f"_{_TF}"
+# Kept in every filename so a figure states the t_fix it came from on its face.
+_SFX = "_t0p3"
 
 
-def figure(model: str, m: int, data: dict[str, list[Sample]]) -> None:
-    """One square figure per arm, shared bins and y-limit so they compare."""
-    arms = [(l, c) for l, _, c in ARMS if l in data]
-    if not arms:
-        return
-    allv = [r.tokens for rows in data.values() for r in rows]
+def model_scale(per_m: dict[int, dict[str, list[Sample]]]) -> tuple[list[int], float]:
+    """Bins and y-limit shared by every panel of one model.
+
+    Scoped to the model, not to one m: the writeup lays these out as a row per
+    model x arm running the Top-K baseline against the arm's m rungs, so panels
+    from different m sit side by side and their heights have to mean the same
+    thing. Per-m bins would silently rescale across a row.
+    """
+    allv = [r.tokens for data in per_m.values()
+            for rows in data.values() for r in rows]
+    if not allv:
+        return [0, 10], 1.0
     hi = int(st.quantiles(allv, n=100)[98]) if len(allv) > 100 else max(allv)
     step = max(1, hi // 25 or 1)
     bins = list(range(0, max(hi, 10) + step, step))
 
-    # Common y-limit across the arms, so the split figures stay comparable.
+    import numpy as np
+
     ymax = 0
-    for label, _ in arms:
-        counts, _ = __import__("numpy").histogram(
-            [r.tokens for r in data[label]], bins=bins)
-        ymax = max(ymax, int(counts.max()))
-    ymax *= 1.12
+    for data in per_m.values():
+        for rows in data.values():
+            counts, _ = np.histogram([r.tokens for r in rows], bins=bins)
+            ymax = max(ymax, int(counts.max()))
+    return bins, ymax * 1.12
+
+
+def figure(model: str, m: int, data: dict[str, list[Sample]],
+           bins: list[int], ymax: float) -> None:
+    """One square figure per arm, on the model-wide scale so all panels compare."""
+    arms = [(l, c) for l, _, c in ARMS if l in data]
+    if not arms:
+        return
 
     for label, colour in arms:
         rows = data[label]
@@ -433,13 +445,15 @@ def main() -> None:
     print(header)
     print("-" * len(header))
     for model, ms in MODELS.items():
-        for m in ms:
-            if args.m and m != args.m:
-                continue
-            data = collect(model, m)
-            if not data:
-                continue
-            figure(model, m, data)
+        wanted = [m for m in ms if not args.m or m == args.m]
+        per_m = {m: collect(model, m) for m in wanted}
+        per_m = {m: d for m, d in per_m.items() if d}
+        if not per_m:
+            continue
+        # One scale for the whole model, so a row mixing m rungs stays honest.
+        bins, ymax = model_scale(per_m)
+        for m, data in per_m.items():
+            figure(model, m, data, bins, ymax)
             quality_figure(model, m, data)
             made += 2
             for label, pattern, _ in ARMS:

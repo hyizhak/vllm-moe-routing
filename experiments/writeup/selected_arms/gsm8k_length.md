@@ -9,7 +9,7 @@ Source: the per-sample gsm8k records the s5 runs log (`log_samples: [gsm8k]`),
 now split out to a `gsm8k_samples.json` sidecar per run. Regenerate with
 
 ```
-TFIX_ARMS=t0p3 .venv/bin/python experiments/gsm8k_length_pass.py \
+.venv/bin/python experiments/gsm8k_length_pass.py \
     --csv experiments/writeup/selected_arms/gsm8k_length_t0p3.csv
 ```
 
@@ -18,13 +18,15 @@ model's own tokens, which is what maps to decode steps.
 
 ## Figures
 
-Two families, both written as PDF (for layout) and PNG (shown below), for each
-of the nine model x m cells:
+Two families, both written as PDF (for layout) and PNG (shown below):
 
 * **completion-length histogram**, `figures/{model}_m{m}_gsm8k_length_{topk,comm,load}_t0p3.*`
-  — one per arm, columns split correct over incorrect;
+  — one per model x m x arm (27), columns split correct over incorrect. Shown
+  below grouped by model and arm, each group running the Top-K baseline panel
+  against that arm's three candidate-pool rungs.
 * **quality vs length**, `figures/{model}_m{m}_gsm8k_quality_vs_length_t0p3.*`
-  — pass rate against completion length, all three arms on one axis.
+  — one per model x m (9), all three arms on one axis. Shown in its own
+  section, three panels per model.
 
 No figure carries an inline legend; every key ships as its own file, as the
 other score figures do, so a figure can be dropped into a layout at any width
@@ -89,131 +91,104 @@ until-strings — see the limits section for why those two cannot be separated.
 | mixtral | 5 | LASER-Comm | 1319 | 57.7 | 212 | 209 | 374 | 0.08 | 99.92 | 0.00 | 0.00 | 203 | 218 |
 | mixtral | 5 | LASER-Load | 1319 | 57.4 | 206 | 202 | 357 | 0.00 | 100.00 | 0.00 | 0.00 | 196 | 210 |
 
-## Figures, model by model
+## Completion length, by model × arm
+
+One group per model and arm: the Top-K baseline panel, then that arm at each
+candidate-pool rung. Top-K does not depend on m, so the same baseline panel
+appears in both of a model's groups and every row is a like-for-like
+comparison against it.
 ### deepseek
 
 
-#### m = 10
+#### LASER-Comm — comm-only, t_fix 0.3
 
-| Top-K | LASER-Comm | LASER-Load |
-|---|---|---|
-| ![deepseek m10 Top-K gsm8k length](figures/deepseek_m10_gsm8k_length_topk_t0p3.png) | ![deepseek m10 LASER-Comm gsm8k length](figures/deepseek_m10_gsm8k_length_comm_t0p3.png) | ![deepseek m10 LASER-Load gsm8k length](figures/deepseek_m10_gsm8k_length_load_t0p3.png) |
+| Top-K (baseline) | m = 10 | m = 16 | m = 22 |
+|---|---|---|---|
+| ![deepseek Top-K gsm8k length](figures/deepseek_m10_gsm8k_length_topk_t0p3.png) | ![deepseek LASER-Comm m10 gsm8k length](figures/deepseek_m10_gsm8k_length_comm_t0p3.png) | ![deepseek LASER-Comm m16 gsm8k length](figures/deepseek_m16_gsm8k_length_comm_t0p3.png) | ![deepseek LASER-Comm m22 gsm8k length](figures/deepseek_m22_gsm8k_length_comm_t0p3.png) |
 
-**Figure — deepseek, m = 10: GSM8K completion-length distribution, one panel per arm.** Left to right: vanilla top-k, comm-only (t_fix 0.3), post-balance-only (ep8sim, cf 1.0). Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; all three panels share bins and y-limit, so their heights compare directly. **Top-K** median 213, p95 403, 0.68% at the cap; **LASER-Comm** median 215, p95 396, 1.44% at the cap; **LASER-Load** median 211, p95 388, 0.61% at the cap. The incorrect mass sits in the right tail in every panel and the three shapes are near-identical, so LASER is not buying its locality by making the model talk longer. Legend: `figures/gsm8k_length_legend_{topk,comm,load}_t0p3.png`.
-
-![deepseek m10 gsm8k quality vs length](figures/deepseek_m10_gsm8k_quality_vs_length_t0p3.png)
-
-**Figure — deepseek, m = 10: GSM8K pass rate against completion length, all three arms on one axis.** Buckets are deciles of the three arms pooled (57-1024 tokens, boundaries at 133, 158, 177, 194, 214, 234, 256, 286, 338), not fixed token widths: the distribution is right-skewed enough that equal widths would leave the tail buckets too thin to read a rate off. Error bars are the binomial stderr within each bucket. Shortest to longest decile: **Top-K** 65% → 18%; **LASER-Comm** 66% → 16%; **LASER-Load** 62% → 14%. The arms track each other inside their error bars across the whole range — widest gap between any two of them in any bucket is 13 pp. That is the point of the figure: routing moves which problems land where on this curve, it does not move the curve. Legend: `figures/gsm8k_quality_legend_arms_t0p3.png`.
+**Figure — deepseek, LASER-Comm: GSM8K completion length against the Top-K baseline, across the candidate-pool rungs.** Leftmost panel is vanilla top-k, the same run in both of this model's arm groups since it does not depend on m; the other three are LASER-Comm at m = 10, 16, 22. Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; bins and y-limit are shared across every panel of this model, m rungs included, so heights compare directly along the row. **Top-K** median 213, p95 403, 0.68% at the cap, 47.9% pass; **m 10** median 215, p95 396, 1.44% at the cap, 45.2% pass; **m 16** median 213, p95 405, 1.29% at the cap, 45.8% pass; **m 22** median 216, p95 406, 1.21% at the cap, 45.5% pass. Widening the pool does not stretch the distribution — the four shapes are near-identical, so this arm is not buying its locality by making the model talk longer. Legend: `figures/gsm8k_length_legend_{topk,comm}_t0p3.png`.
 
 
-#### m = 16
+#### LASER-Load — post-balance-only, ep8sim cf 1.0
 
-| Top-K | LASER-Comm | LASER-Load |
-|---|---|---|
-| ![deepseek m16 Top-K gsm8k length](figures/deepseek_m16_gsm8k_length_topk_t0p3.png) | ![deepseek m16 LASER-Comm gsm8k length](figures/deepseek_m16_gsm8k_length_comm_t0p3.png) | ![deepseek m16 LASER-Load gsm8k length](figures/deepseek_m16_gsm8k_length_load_t0p3.png) |
+| Top-K (baseline) | m = 10 | m = 16 | m = 22 |
+|---|---|---|---|
+| ![deepseek Top-K gsm8k length](figures/deepseek_m10_gsm8k_length_topk_t0p3.png) | ![deepseek LASER-Load m10 gsm8k length](figures/deepseek_m10_gsm8k_length_load_t0p3.png) | ![deepseek LASER-Load m16 gsm8k length](figures/deepseek_m16_gsm8k_length_load_t0p3.png) | ![deepseek LASER-Load m22 gsm8k length](figures/deepseek_m22_gsm8k_length_load_t0p3.png) |
 
-**Figure — deepseek, m = 16: GSM8K completion-length distribution, one panel per arm.** Left to right: vanilla top-k, comm-only (t_fix 0.3), post-balance-only (ep8sim, cf 1.0). Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; all three panels share bins and y-limit, so their heights compare directly. **Top-K** median 213, p95 403, 0.68% at the cap; **LASER-Comm** median 213, p95 405, 1.29% at the cap; **LASER-Load** median 210, p95 380, 0.83% at the cap. The incorrect mass sits in the right tail in every panel and the three shapes are near-identical, so LASER is not buying its locality by making the model talk longer. Legend: `figures/gsm8k_length_legend_{topk,comm,load}_t0p3.png`.
-
-![deepseek m16 gsm8k quality vs length](figures/deepseek_m16_gsm8k_quality_vs_length_t0p3.png)
-
-**Figure — deepseek, m = 16: GSM8K pass rate against completion length, all three arms on one axis.** Buckets are deciles of the three arms pooled (57-1024 tokens, boundaries at 133, 158, 176, 194, 212, 232, 255, 288, 337), not fixed token widths: the distribution is right-skewed enough that equal widths would leave the tail buckets too thin to read a rate off. Error bars are the binomial stderr within each bucket. Shortest to longest decile: **Top-K** 65% → 18%; **LASER-Comm** 71% → 13%; **LASER-Load** 64% → 21%. The arms track each other inside their error bars across the whole range — widest gap between any two of them in any bucket is 11 pp. That is the point of the figure: routing moves which problems land where on this curve, it does not move the curve. Legend: `figures/gsm8k_quality_legend_arms_t0p3.png`.
-
-
-#### m = 22
-
-| Top-K | LASER-Comm | LASER-Load |
-|---|---|---|
-| ![deepseek m22 Top-K gsm8k length](figures/deepseek_m22_gsm8k_length_topk_t0p3.png) | ![deepseek m22 LASER-Comm gsm8k length](figures/deepseek_m22_gsm8k_length_comm_t0p3.png) | ![deepseek m22 LASER-Load gsm8k length](figures/deepseek_m22_gsm8k_length_load_t0p3.png) |
-
-**Figure — deepseek, m = 22: GSM8K completion-length distribution, one panel per arm.** Left to right: vanilla top-k, comm-only (t_fix 0.3), post-balance-only (ep8sim, cf 1.0). Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; all three panels share bins and y-limit, so their heights compare directly. **Top-K** median 213, p95 403, 0.68% at the cap; **LASER-Comm** median 216, p95 406, 1.21% at the cap; **LASER-Load** median 214, p95 397, 1.14% at the cap. The incorrect mass sits in the right tail in every panel and the three shapes are near-identical, so LASER is not buying its locality by making the model talk longer. Legend: `figures/gsm8k_length_legend_{topk,comm,load}_t0p3.png`.
-
-![deepseek m22 gsm8k quality vs length](figures/deepseek_m22_gsm8k_quality_vs_length_t0p3.png)
-
-**Figure — deepseek, m = 22: GSM8K pass rate against completion length, all three arms on one axis.** Buckets are deciles of the three arms pooled (57-1024 tokens, boundaries at 133, 158, 177, 195, 214, 234, 259, 288, 341), not fixed token widths: the distribution is right-skewed enough that equal widths would leave the tail buckets too thin to read a rate off. Error bars are the binomial stderr within each bucket. Shortest to longest decile: **Top-K** 65% → 17%; **LASER-Comm** 71% → 15%; **LASER-Load** 67% → 12%. The arms track each other inside their error bars across the whole range — widest gap between any two of them in any bucket is 14 pp. That is the point of the figure: routing moves which problems land where on this curve, it does not move the curve. Legend: `figures/gsm8k_quality_legend_arms_t0p3.png`.
+**Figure — deepseek, LASER-Load: GSM8K completion length against the Top-K baseline, across the candidate-pool rungs.** Leftmost panel is vanilla top-k, the same run in both of this model's arm groups since it does not depend on m; the other three are LASER-Load at m = 10, 16, 22. Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; bins and y-limit are shared across every panel of this model, m rungs included, so heights compare directly along the row. **Top-K** median 213, p95 403, 0.68% at the cap, 47.9% pass; **m 10** median 211, p95 388, 0.61% at the cap, 46.9% pass; **m 16** median 210, p95 380, 0.83% at the cap, 46.2% pass; **m 22** median 214, p95 397, 1.14% at the cap, 47.8% pass. Widening the pool does not stretch the distribution — the four shapes are near-identical, so this arm is not buying its locality by making the model talk longer. Legend: `figures/gsm8k_length_legend_{topk,load}_t0p3.png`.
 
 
 ### qwen
 
 
-#### m = 10
+#### LASER-Comm — comm-only, t_fix 0.3
 
-| Top-K | LASER-Comm | LASER-Load |
-|---|---|---|
-| ![qwen m10 Top-K gsm8k length](figures/qwen_m10_gsm8k_length_topk_t0p3.png) | ![qwen m10 LASER-Comm gsm8k length](figures/qwen_m10_gsm8k_length_comm_t0p3.png) | ![qwen m10 LASER-Load gsm8k length](figures/qwen_m10_gsm8k_length_load_t0p3.png) |
+| Top-K (baseline) | m = 10 | m = 16 | m = 22 |
+|---|---|---|---|
+| ![qwen Top-K gsm8k length](figures/qwen_m10_gsm8k_length_topk_t0p3.png) | ![qwen LASER-Comm m10 gsm8k length](figures/qwen_m10_gsm8k_length_comm_t0p3.png) | ![qwen LASER-Comm m16 gsm8k length](figures/qwen_m16_gsm8k_length_comm_t0p3.png) | ![qwen LASER-Comm m22 gsm8k length](figures/qwen_m22_gsm8k_length_comm_t0p3.png) |
 
-**Figure — qwen, m = 10: GSM8K completion-length distribution, one panel per arm.** Left to right: vanilla top-k, comm-only (t_fix 0.3), post-balance-only (ep8sim, cf 1.0). Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; all three panels share bins and y-limit, so their heights compare directly. **Top-K** median 209, p95 422, 1.44% at the cap; **LASER-Comm** median 212, p95 428, 1.44% at the cap; **LASER-Load** median 210, p95 423, 1.29% at the cap. The incorrect mass sits in the right tail in every panel and the three shapes are near-identical, so LASER is not buying its locality by making the model talk longer. Legend: `figures/gsm8k_length_legend_{topk,comm,load}_t0p3.png`.
-
-![qwen m10 gsm8k quality vs length](figures/qwen_m10_gsm8k_quality_vs_length_t0p3.png)
-
-**Figure — qwen, m = 10: GSM8K pass rate against completion length, all three arms on one axis.** Buckets are deciles of the three arms pooled (61-1024 tokens, boundaries at 123, 152, 172, 190, 210, 231, 255, 287, 352), not fixed token widths: the distribution is right-skewed enough that equal widths would leave the tail buckets too thin to read a rate off. Error bars are the binomial stderr within each bucket. Shortest to longest decile: **Top-K** 98% → 78%; **LASER-Comm** 95% → 72%; **LASER-Load** 97% → 75%. The arms track each other inside their error bars across the whole range — widest gap between any two of them in any bucket is 6 pp. That is the point of the figure: routing moves which problems land where on this curve, it does not move the curve. Legend: `figures/gsm8k_quality_legend_arms_t0p3.png`.
+**Figure — qwen, LASER-Comm: GSM8K completion length against the Top-K baseline, across the candidate-pool rungs.** Leftmost panel is vanilla top-k, the same run in both of this model's arm groups since it does not depend on m; the other three are LASER-Comm at m = 10, 16, 22. Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; bins and y-limit are shared across every panel of this model, m rungs included, so heights compare directly along the row. **Top-K** median 209, p95 422, 1.44% at the cap, 93.3% pass; **m 10** median 212, p95 428, 1.44% at the cap, 91.5% pass; **m 16** median 209, p95 414, 1.36% at the cap, 92.0% pass; **m 22** median 209, p95 428, 1.29% at the cap, 92.1% pass. Widening the pool does not stretch the distribution — the four shapes are near-identical, so this arm is not buying its locality by making the model talk longer. Legend: `figures/gsm8k_length_legend_{topk,comm}_t0p3.png`.
 
 
-#### m = 16
+#### LASER-Load — post-balance-only, ep8sim cf 1.0
 
-| Top-K | LASER-Comm | LASER-Load |
-|---|---|---|
-| ![qwen m16 Top-K gsm8k length](figures/qwen_m16_gsm8k_length_topk_t0p3.png) | ![qwen m16 LASER-Comm gsm8k length](figures/qwen_m16_gsm8k_length_comm_t0p3.png) | ![qwen m16 LASER-Load gsm8k length](figures/qwen_m16_gsm8k_length_load_t0p3.png) |
+| Top-K (baseline) | m = 10 | m = 16 | m = 22 |
+|---|---|---|---|
+| ![qwen Top-K gsm8k length](figures/qwen_m10_gsm8k_length_topk_t0p3.png) | ![qwen LASER-Load m10 gsm8k length](figures/qwen_m10_gsm8k_length_load_t0p3.png) | ![qwen LASER-Load m16 gsm8k length](figures/qwen_m16_gsm8k_length_load_t0p3.png) | ![qwen LASER-Load m22 gsm8k length](figures/qwen_m22_gsm8k_length_load_t0p3.png) |
 
-**Figure — qwen, m = 16: GSM8K completion-length distribution, one panel per arm.** Left to right: vanilla top-k, comm-only (t_fix 0.3), post-balance-only (ep8sim, cf 1.0). Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; all three panels share bins and y-limit, so their heights compare directly. **Top-K** median 209, p95 422, 1.44% at the cap; **LASER-Comm** median 209, p95 414, 1.36% at the cap; **LASER-Load** median 210, p95 434, 1.36% at the cap. The incorrect mass sits in the right tail in every panel and the three shapes are near-identical, so LASER is not buying its locality by making the model talk longer. Legend: `figures/gsm8k_length_legend_{topk,comm,load}_t0p3.png`.
-
-![qwen m16 gsm8k quality vs length](figures/qwen_m16_gsm8k_quality_vs_length_t0p3.png)
-
-**Figure — qwen, m = 16: GSM8K pass rate against completion length, all three arms on one axis.** Buckets are deciles of the three arms pooled (59-1024 tokens, boundaries at 124, 151, 172, 189, 209, 231, 255, 288, 352), not fixed token widths: the distribution is right-skewed enough that equal widths would leave the tail buckets too thin to read a rate off. Error bars are the binomial stderr within each bucket. Shortest to longest decile: **Top-K** 98% → 78%; **LASER-Comm** 97% → 75%; **LASER-Load** 98% → 71%. The arms track each other inside their error bars across the whole range — widest gap between any two of them in any bucket is 7 pp. That is the point of the figure: routing moves which problems land where on this curve, it does not move the curve. Legend: `figures/gsm8k_quality_legend_arms_t0p3.png`.
-
-
-#### m = 22
-
-| Top-K | LASER-Comm | LASER-Load |
-|---|---|---|
-| ![qwen m22 Top-K gsm8k length](figures/qwen_m22_gsm8k_length_topk_t0p3.png) | ![qwen m22 LASER-Comm gsm8k length](figures/qwen_m22_gsm8k_length_comm_t0p3.png) | ![qwen m22 LASER-Load gsm8k length](figures/qwen_m22_gsm8k_length_load_t0p3.png) |
-
-**Figure — qwen, m = 22: GSM8K completion-length distribution, one panel per arm.** Left to right: vanilla top-k, comm-only (t_fix 0.3), post-balance-only (ep8sim, cf 1.0). Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; all three panels share bins and y-limit, so their heights compare directly. **Top-K** median 209, p95 422, 1.44% at the cap; **LASER-Comm** median 209, p95 428, 1.29% at the cap; **LASER-Load** median 208, p95 429, 1.06% at the cap. The incorrect mass sits in the right tail in every panel and the three shapes are near-identical, so LASER is not buying its locality by making the model talk longer. Legend: `figures/gsm8k_length_legend_{topk,comm,load}_t0p3.png`.
-
-![qwen m22 gsm8k quality vs length](figures/qwen_m22_gsm8k_quality_vs_length_t0p3.png)
-
-**Figure — qwen, m = 22: GSM8K pass rate against completion length, all three arms on one axis.** Buckets are deciles of the three arms pooled (61-1024 tokens, boundaries at 124, 151, 172, 190, 209, 230, 253, 287, 355), not fixed token widths: the distribution is right-skewed enough that equal widths would leave the tail buckets too thin to read a rate off. Error bars are the binomial stderr within each bucket. Shortest to longest decile: **Top-K** 98% → 78%; **LASER-Comm** 97% → 72%; **LASER-Load** 98% → 72%. The arms track each other inside their error bars across the whole range — widest gap between any two of them in any bucket is 6 pp. That is the point of the figure: routing moves which problems land where on this curve, it does not move the curve. Legend: `figures/gsm8k_quality_legend_arms_t0p3.png`.
+**Figure — qwen, LASER-Load: GSM8K completion length against the Top-K baseline, across the candidate-pool rungs.** Leftmost panel is vanilla top-k, the same run in both of this model's arm groups since it does not depend on m; the other three are LASER-Load at m = 10, 16, 22. Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; bins and y-limit are shared across every panel of this model, m rungs included, so heights compare directly along the row. **Top-K** median 209, p95 422, 1.44% at the cap, 93.3% pass; **m 10** median 210, p95 423, 1.29% at the cap, 92.5% pass; **m 16** median 210, p95 434, 1.36% at the cap, 92.0% pass; **m 22** median 208, p95 429, 1.06% at the cap, 92.4% pass. Widening the pool does not stretch the distribution — the four shapes are near-identical, so this arm is not buying its locality by making the model talk longer. Legend: `figures/gsm8k_length_legend_{topk,load}_t0p3.png`.
 
 
 ### mixtral
 
 
-#### m = 3
+#### LASER-Comm — comm-only, t_fix 0.3
 
-| Top-K | LASER-Comm | LASER-Load |
+| Top-K (baseline) | m = 3 | m = 4 | m = 5 |
+|---|---|---|---|
+| ![mixtral Top-K gsm8k length](figures/mixtral_m3_gsm8k_length_topk_t0p3.png) | ![mixtral LASER-Comm m3 gsm8k length](figures/mixtral_m3_gsm8k_length_comm_t0p3.png) | ![mixtral LASER-Comm m4 gsm8k length](figures/mixtral_m4_gsm8k_length_comm_t0p3.png) | ![mixtral LASER-Comm m5 gsm8k length](figures/mixtral_m5_gsm8k_length_comm_t0p3.png) |
+
+**Figure — mixtral, LASER-Comm: GSM8K completion length against the Top-K baseline, across the candidate-pool rungs.** Leftmost panel is vanilla top-k, the same run in both of this model's arm groups since it does not depend on m; the other three are LASER-Comm at m = 3, 4, 5. Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; bins and y-limit are shared across every panel of this model, m rungs included, so heights compare directly along the row. **Top-K** median 203, p95 359, 0.08% at the cap, 58.5% pass; **m 3** median 212, p95 373, 0.00% at the cap, 61.6% pass; **m 4** median 211, p95 377, 0.00% at the cap, 62.5% pass; **m 5** median 209, p95 374, 0.08% at the cap, 57.7% pass. Widening the pool does not stretch the distribution — the four shapes are near-identical, so this arm is not buying its locality by making the model talk longer. The spike at the left edge is mixtral's sub-60-token cluster, which passes at 2-6%: Top-K holds 103 of 1319 against 1 at m3, 9 at m4, 122 at m5 for this arm, so an arm's count of them moves its gsm8k score independently of how it reasons. Legend: `figures/gsm8k_length_legend_{topk,comm}_t0p3.png`.
+
+
+#### LASER-Load — post-balance-only, ep8sim cf 1.0
+
+| Top-K (baseline) | m = 3 | m = 4 | m = 5 |
+|---|---|---|---|
+| ![mixtral Top-K gsm8k length](figures/mixtral_m3_gsm8k_length_topk_t0p3.png) | ![mixtral LASER-Load m3 gsm8k length](figures/mixtral_m3_gsm8k_length_load_t0p3.png) | ![mixtral LASER-Load m4 gsm8k length](figures/mixtral_m4_gsm8k_length_load_t0p3.png) | ![mixtral LASER-Load m5 gsm8k length](figures/mixtral_m5_gsm8k_length_load_t0p3.png) |
+
+**Figure — mixtral, LASER-Load: GSM8K completion length against the Top-K baseline, across the candidate-pool rungs.** Leftmost panel is vanilla top-k, the same run in both of this model's arm groups since it does not depend on m; the other three are LASER-Load at m = 3, 4, 5. Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; bins and y-limit are shared across every panel of this model, m rungs included, so heights compare directly along the row. **Top-K** median 203, p95 359, 0.08% at the cap, 58.5% pass; **m 3** median 208, p95 372, 0.00% at the cap, 59.3% pass; **m 4** median 217, p95 396, 0.00% at the cap, 63.1% pass; **m 5** median 202, p95 357, 0.00% at the cap, 57.4% pass. Widening the pool does not stretch the distribution — the four shapes are near-identical, so this arm is not buying its locality by making the model talk longer. The spike at the left edge is mixtral's sub-60-token cluster, which passes at 2-6%: Top-K holds 103 of 1319 against 78 at m3, 10 at m4, 100 at m5 for this arm, so an arm's count of them moves its gsm8k score independently of how it reasons. Legend: `figures/gsm8k_length_legend_{topk,load}_t0p3.png`.
+
+## Quality vs length
+
+These overlay the arms instead of separating them, so they are where the arms
+get compared to each other; the histograms above compare each arm against
+Top-K.
+### deepseek
+
+| m = 10 | m = 16 | m = 22 |
 |---|---|---|
-| ![mixtral m3 Top-K gsm8k length](figures/mixtral_m3_gsm8k_length_topk_t0p3.png) | ![mixtral m3 LASER-Comm gsm8k length](figures/mixtral_m3_gsm8k_length_comm_t0p3.png) | ![mixtral m3 LASER-Load gsm8k length](figures/mixtral_m3_gsm8k_length_load_t0p3.png) |
+| ![deepseek m10 gsm8k quality vs length](figures/deepseek_m10_gsm8k_quality_vs_length_t0p3.png) | ![deepseek m16 gsm8k quality vs length](figures/deepseek_m16_gsm8k_quality_vs_length_t0p3.png) | ![deepseek m22 gsm8k quality vs length](figures/deepseek_m22_gsm8k_quality_vs_length_t0p3.png) |
 
-**Figure — mixtral, m = 3: GSM8K completion-length distribution, one panel per arm.** Left to right: vanilla top-k, comm-only (t_fix 0.3), post-balance-only (ep8sim, cf 1.0). Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; all three panels share bins and y-limit, so their heights compare directly. **Top-K** median 203, p95 359, 0.08% at the cap; **LASER-Comm** median 212, p95 373, 0.00% at the cap; **LASER-Load** median 208, p95 372, 0.00% at the cap. The incorrect mass sits in the right tail in every panel and the three shapes are near-identical, so LASER is not buying its locality by making the model talk longer. Note the spike at the left edge: generations under 60 tokens number 103 for Top-K, 1 for LASER-Comm, 78 for LASER-Load out of 1319, and they pass at 2-6%, so an arm's count of them moves its score independently of how it reasons. Legend: `figures/gsm8k_length_legend_{topk,comm,load}_t0p3.png`.
-
-![mixtral m3 gsm8k quality vs length](figures/mixtral_m3_gsm8k_quality_vs_length_t0p3.png)
-
-**Figure — mixtral, m = 3: GSM8K pass rate against completion length, all three arms on one axis.** Buckets are deciles of the three arms pooled (13-1024 tokens, boundaries at 128, 152, 171, 189, 208, 229, 252, 280, 325), not fixed token widths: the distribution is right-skewed enough that equal widths would leave the tail buckets too thin to read a rate off. Error bars are the binomial stderr within each bucket. Shortest to longest decile: **Top-K** 31% → 35%; **LASER-Comm** 77% → 39%; **LASER-Load** 33% → 41%. The arms agree inside their error bars everywhere except the 13-128 token bucket, where they spread 46 pp. That bucket is the short-generation cluster above, not a reasoning difference: the arms hold different numbers of near-empty answers, so the bucket mixes different populations rather than scoring the same problems differently. Across the other nine deciles the curves lie on top of each other. Legend: `figures/gsm8k_quality_legend_arms_t0p3.png`.
+**Figure — deepseek: GSM8K pass rate against completion length, one panel per candidate-pool rung.** All three arms share each axis, so these are the figures that compare arms directly; the length histograms above compare an arm against Top-K instead. Buckets are deciles of the three arms pooled, not fixed token widths — the distribution is right-skewed enough that equal widths leave the tail buckets too thin to read a rate off. Error bars are the binomial stderr within each bucket. **m = 10**: Top-K 65→18%, Comm 66→16%, Load 62→14% across the deciles; widest inter-arm gap 13 pp. **m = 16**: Top-K 65→18%, Comm 71→13%, Load 64→21% across the deciles; widest inter-arm gap 11 pp. **m = 22**: Top-K 65→17%, Comm 71→15%, Load 67→12% across the deciles; widest inter-arm gap 14 pp. Legend: `figures/gsm8k_quality_legend_arms_t0p3.png`.
 
 
-#### m = 4
+### qwen
 
-| Top-K | LASER-Comm | LASER-Load |
+| m = 10 | m = 16 | m = 22 |
 |---|---|---|
-| ![mixtral m4 Top-K gsm8k length](figures/mixtral_m4_gsm8k_length_topk_t0p3.png) | ![mixtral m4 LASER-Comm gsm8k length](figures/mixtral_m4_gsm8k_length_comm_t0p3.png) | ![mixtral m4 LASER-Load gsm8k length](figures/mixtral_m4_gsm8k_length_load_t0p3.png) |
+| ![qwen m10 gsm8k quality vs length](figures/qwen_m10_gsm8k_quality_vs_length_t0p3.png) | ![qwen m16 gsm8k quality vs length](figures/qwen_m16_gsm8k_quality_vs_length_t0p3.png) | ![qwen m22 gsm8k quality vs length](figures/qwen_m22_gsm8k_quality_vs_length_t0p3.png) |
 
-**Figure — mixtral, m = 4: GSM8K completion-length distribution, one panel per arm.** Left to right: vanilla top-k, comm-only (t_fix 0.3), post-balance-only (ep8sim, cf 1.0). Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; all three panels share bins and y-limit, so their heights compare directly. **Top-K** median 203, p95 359, 0.08% at the cap; **LASER-Comm** median 211, p95 377, 0.00% at the cap; **LASER-Load** median 217, p95 396, 0.00% at the cap. The incorrect mass sits in the right tail in every panel and the three shapes are near-identical, so LASER is not buying its locality by making the model talk longer. Note the spike at the left edge: generations under 60 tokens number 103 for Top-K, 9 for LASER-Comm, 10 for LASER-Load out of 1319, and they pass at 2-6%, so an arm's count of them moves its score independently of how it reasons. Legend: `figures/gsm8k_length_legend_{topk,comm,load}_t0p3.png`.
-
-![mixtral m4 gsm8k quality vs length](figures/mixtral_m4_gsm8k_quality_vs_length_t0p3.png)
-
-**Figure — mixtral, m = 4: GSM8K pass rate against completion length, all three arms on one axis.** Buckets are deciles of the three arms pooled (13-1024 tokens, boundaries at 131, 155, 174, 191, 211, 231, 252, 282, 331), not fixed token widths: the distribution is right-skewed enough that equal widths would leave the tail buckets too thin to read a rate off. Error bars are the binomial stderr within each bucket. Shortest to longest decile: **Top-K** 34% → 34%; **LASER-Comm** 72% → 34%; **LASER-Load** 74% → 38%. The arms agree inside their error bars everywhere except the 13-131 token bucket, where they spread 40 pp. That bucket is the short-generation cluster above, not a reasoning difference: the arms hold different numbers of near-empty answers, so the bucket mixes different populations rather than scoring the same problems differently. Across the other nine deciles the curves lie on top of each other. Legend: `figures/gsm8k_quality_legend_arms_t0p3.png`.
+**Figure — qwen: GSM8K pass rate against completion length, one panel per candidate-pool rung.** All three arms share each axis, so these are the figures that compare arms directly; the length histograms above compare an arm against Top-K instead. Buckets are deciles of the three arms pooled, not fixed token widths — the distribution is right-skewed enough that equal widths leave the tail buckets too thin to read a rate off. Error bars are the binomial stderr within each bucket. **m = 10**: Top-K 98→78%, Comm 95→72%, Load 97→75% across the deciles; widest inter-arm gap 6 pp. **m = 16**: Top-K 98→78%, Comm 97→75%, Load 98→71% across the deciles; widest inter-arm gap 7 pp. **m = 22**: Top-K 98→78%, Comm 97→72%, Load 98→72% across the deciles; widest inter-arm gap 6 pp. Legend: `figures/gsm8k_quality_legend_arms_t0p3.png`.
 
 
-#### m = 5
+### mixtral
 
-| Top-K | LASER-Comm | LASER-Load |
+| m = 3 | m = 4 | m = 5 |
 |---|---|---|
-| ![mixtral m5 Top-K gsm8k length](figures/mixtral_m5_gsm8k_length_topk_t0p3.png) | ![mixtral m5 LASER-Comm gsm8k length](figures/mixtral_m5_gsm8k_length_comm_t0p3.png) | ![mixtral m5 LASER-Load gsm8k length](figures/mixtral_m5_gsm8k_length_load_t0p3.png) |
+| ![mixtral m3 gsm8k quality vs length](figures/mixtral_m3_gsm8k_quality_vs_length_t0p3.png) | ![mixtral m4 gsm8k quality vs length](figures/mixtral_m4_gsm8k_quality_vs_length_t0p3.png) | ![mixtral m5 gsm8k quality vs length](figures/mixtral_m5_gsm8k_quality_vs_length_t0p3.png) |
 
-**Figure — mixtral, m = 5: GSM8K completion-length distribution, one panel per arm.** Left to right: vanilla top-k, comm-only (t_fix 0.3), post-balance-only (ep8sim, cf 1.0). Columns are split solid over faded, correct over incorrect, so the pass rate is readable per length bucket rather than only in aggregate; all three panels share bins and y-limit, so their heights compare directly. **Top-K** median 203, p95 359, 0.08% at the cap; **LASER-Comm** median 209, p95 374, 0.08% at the cap; **LASER-Load** median 202, p95 357, 0.00% at the cap. The incorrect mass sits in the right tail in every panel and the three shapes are near-identical, so LASER is not buying its locality by making the model talk longer. Note the spike at the left edge: generations under 60 tokens number 103 for Top-K, 122 for LASER-Comm, 100 for LASER-Load out of 1319, and they pass at 2-6%, so an arm's count of them moves its score independently of how it reasons. Legend: `figures/gsm8k_length_legend_{topk,comm,load}_t0p3.png`.
-
-![mixtral m5 gsm8k quality vs length](figures/mixtral_m5_gsm8k_quality_vs_length_t0p3.png)
-
-**Figure — mixtral, m = 5: GSM8K pass rate against completion length, all three arms on one axis.** Buckets are deciles of the three arms pooled (10-1024 tokens, boundaries at 102, 146, 166, 186, 204, 224, 248, 279, 323), not fixed token widths: the distribution is right-skewed enough that equal widths would leave the tail buckets too thin to read a rate off. Error bars are the binomial stderr within each bucket. Shortest to longest decile: **Top-K** 18% → 35%; **LASER-Comm** 11% → 38%; **LASER-Load** 17% → 38%. The arms track each other inside their error bars across the whole range — widest gap between any two of them in any bucket is 14 pp. That is the point of the figure: routing moves which problems land where on this curve, it does not move the curve. Legend: `figures/gsm8k_quality_legend_arms_t0p3.png`.
+**Figure — mixtral: GSM8K pass rate against completion length, one panel per candidate-pool rung.** All three arms share each axis, so these are the figures that compare arms directly; the length histograms above compare an arm against Top-K instead. Buckets are deciles of the three arms pooled, not fixed token widths — the distribution is right-skewed enough that equal widths leave the tail buckets too thin to read a rate off. Error bars are the binomial stderr within each bucket. **m = 3**: Top-K 31→35%, Comm 77→39%, Load 33→41% across the deciles; **46 pp gap in the 13-128 token bucket**, the short-generation cluster. **m = 4**: Top-K 34→34%, Comm 72→34%, Load 74→38% across the deciles; **40 pp gap in the 13-131 token bucket**, the short-generation cluster. **m = 5**: Top-K 18→35%, Comm 11→38%, Load 17→38% across the deciles; widest inter-arm gap 14 pp. Legend: `figures/gsm8k_quality_legend_arms_t0p3.png`.
 
 ## What the figures say
 
