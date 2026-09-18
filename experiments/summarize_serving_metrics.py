@@ -10,7 +10,9 @@ An "arm" is one server configuration directory under the result root:
 
     <model_tag>-<parallelism>-results                      -> vanilla
     <model_tag>-topk-<parallelism>-results                 -> topk
+    <model_tag>-grouped-<G>-<K>-<parallelism>-results      -> grouped topk (G, K)
     <model_tag>-laser-<mode>-<C>-<m>-<parallelism>-results -> laser (C, m)
+    <model_tag>-baseline-<tag>-<parallelism>-results       -> published baseline (tag)
 
 Repeats: when an arm contains ``repeat-N`` subdirectories, ONLY those are
 read and the per-metric value is aggregated across them (median by default).
@@ -80,7 +82,9 @@ MATRIX_METRICS = [
 ARM_RE = re.compile(
     r"^(?P<model>.+?)"
     r"(?:-laser-(?P<mode>[a-z0-9-]+?)-(?P<candidates>\d+)-(?P<m>\d+)"
-    r"|-(?P<topk>topk))?"
+    r"|-(?P<topk>topk)"
+    r"|-grouped-(?P<ngroup>\d+)-(?P<kgroup>\d+)"
+    r"|-baseline-(?P<baseline>[a-z0-9._]+))?"
     r"-(?P<parallelism>[a-z0-9-]*)-results$"
 )
 
@@ -99,18 +103,54 @@ def classify_arm(dir_name: str) -> dict[str, Any] | None:
         }
     if match.group("topk"):
         return {"kind": "topk", "mode": "", "max_candidates": None, "m": None}
+    if match.group("ngroup"):
+        return {
+            "kind": "grouped",
+            "mode": f"grouped-{match.group('ngroup')}-{match.group('kgroup')}",
+            "max_candidates": None,
+            "m": None,
+        }
+    if match.group("baseline"):
+        # run_m_sweep --baseline-arm: Ada-K / SERE / Capacity-Aware arm; the
+        # tag is hyphen-free, which is what makes this split unambiguous.
+        return {
+            "kind": "baseline",
+            "mode": match.group("baseline"),
+            "max_candidates": None,
+            "m": None,
+        }
     return {"kind": "vanilla", "mode": "", "max_candidates": None, "m": None}
 
 
-def arm_label(info: dict[str, Any]) -> str:
+def arm_label(info: dict[str, Any], qualify_laser: bool = False) -> str:
+    """Row label. LASER arms are ``m<M>``; when a root holds more than one
+    LASER variant (e.g. comm-only and pb-only side by side) the label carries
+    the variant too (``comm-m22`` / ``pb-m22``), otherwise the two would
+    collapse onto one row of the matrix tables."""
     if info["kind"] == "laser":
+        if qualify_laser:
+            mode = info["mode"]
+            short = mode[: -len("-only")] if mode.endswith("-only") else mode
+            return f"{short}-m{info['m']}"
         return f"m{info['m']}"
+    if info["kind"] in ("grouped", "baseline"):
+        return info["mode"]
     return info["kind"]
 
 
 def sort_key(info: dict[str, Any]) -> tuple[int, int]:
-    order = {"vanilla": 0, "topk": 1, "laser": 2}
-    return (order.get(info["kind"], 3), info["m"] if info["m"] is not None else -1)
+    order = {"vanilla": 0, "topk": 1, "grouped": 2, "baseline": 3, "laser": 4}
+    return (order.get(info["kind"], 4), info["m"] if info["m"] is not None else -1)
+
+
+def clean_bench_files(directory: Path) -> list[Path]:
+    """Bench JSONs excluding health-gate quarantined windows (renamed to
+    ``*.contaminatedN.json`` before their re-run)."""
+    return sorted(
+        path
+        for path in directory.glob("bench_*.json")
+        if ".contaminated" not in path.name
+    )
 
 
 def repeat_files(arm_dir: Path) -> tuple[list[list[Path]], bool]:
@@ -120,8 +160,8 @@ def repeat_files(arm_dir: Path) -> tuple[list[list[Path]], bool]:
         key=lambda d: int(d.name.split("-")[-1]),
     )
     if repeats:
-        return [sorted(d.glob("bench_*.json")) for d in repeats], True
-    return [sorted(arm_dir.glob("bench_*.json"))], False
+        return [clean_bench_files(d) for d in repeats], True
+    return [clean_bench_files(arm_dir)], False
 
 
 def aggregate(values: list[float], how: str) -> float | None:
@@ -146,6 +186,8 @@ def collect(result_root: Path, how: str) -> tuple[list[dict[str, Any]], list[str
             continue
         arms.append((info, path))
 
+    laser_modes = {info["mode"] for info, _ in arms if info["kind"] == "laser"}
+    qualify_laser = len(laser_modes) > 1
     for info, arm_dir in sorted(arms, key=lambda item: sort_key(item[0])):
         groups, used_repeats = repeat_files(arm_dir)
         if not used_repeats:
@@ -165,13 +207,23 @@ def collect(result_root: Path, how: str) -> tuple[list[dict[str, Any]], list[str
                 if rate is None:
                     warnings.append(f"no request_rate: {path}")
                     continue
+                if payload.get("health_contaminated"):
+                    # The health gate re-ran this window once and the node was
+                    # still degraded, so run_sweep kept the retry under the
+                    # plain name but flagged it. Same verdict as a renamed
+                    # *.contaminated*.json: it does not enter the aggregate.
+                    warnings.append(
+                        f"{arm_dir.name}/{path.parent.name}/{path.name}: "
+                        "health_contaminated=true (kept retry) -- excluded"
+                    )
+                    continue
                 by_rate.setdefault(float(rate), []).append(payload)
 
         for rate in sorted(by_rate):
             payloads = by_rate[rate]
             row: dict[str, Any] = {
                 "result_root": result_root.name,
-                "arm": arm_label(info),
+                "arm": arm_label(info, qualify_laser),
                 "kind": info["kind"],
                 "mode": info["mode"],
                 "max_candidates": info["max_candidates"],
@@ -214,12 +266,22 @@ def decimals_for(column: str) -> int:
     return 2
 
 
+def arm_order(label: str) -> tuple[int, str, int]:
+    """Table order: vanilla/topk, grouped, published baselines (by tag),
+    then LASER m arms by m."""
+    if label in ("vanilla", "topk"):
+        return (0, label, -1)
+    if label.startswith("grouped"):
+        return (1, label, -1)
+    m_match = re.fullmatch(r"(?:(?P<mode>[a-z][a-z-]*)-)?m(?P<m>\d+)", label)
+    if m_match:
+        return (3, m_match.group("mode") or "", int(m_match.group("m")))
+    return (2, label, -1)
+
+
 def render(rows: list[dict[str, Any]], warnings: list[str], how: str) -> str:
     root = rows[0]["result_root"] if rows else "(no data)"
-    arms = sorted(
-        {r["arm"] for r in rows},
-        key=lambda a: (0, -1) if a in ("vanilla", "topk") else (1, int(a[1:])),
-    )
+    arms = sorted({r["arm"] for r in rows}, key=arm_order)
     arms = [a for a in ("vanilla", "topk") if a in arms] + [
         a for a in arms if a not in ("vanilla", "topk")
     ]

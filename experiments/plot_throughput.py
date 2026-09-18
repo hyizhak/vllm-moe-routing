@@ -2,6 +2,7 @@ import argparse
 import itertools
 import os
 
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -23,6 +24,9 @@ from utils.laser_common import (
 )
 from utils.plot_style import (
     BASELINE_COLOR,
+    LASER_COMM_COLOR,
+    LASER_LOAD_COLOR,
+    LOADONLY_COLOR,
     IAGG_LINEWIDTH,
     IAGG_MARKERSIZE,
     LEGEND_BORDERAXESPAD,
@@ -36,11 +40,9 @@ from utils.plot_style import (
     MV_LINESTYLES,
     MV_MARKERS,
     PLOT_FIGSIZE,
-    QWEN_LEGEND_NCOL,
-    QWEN_LEGEND_PLOT_FIGSIZE,
     THROUGHPUT_RCPARAMS,
     create_legend_canvas,
-    legend_fontsize_for_model,
+    legend_layout,
     routing_variant_colors,
     row_major_legend_items,
     save_legend_pdf,
@@ -187,8 +189,51 @@ def _set_plot_style():
     set_plot_style(plt, sns=sns, rc_params=THROUGHPUT_RCPARAMS)
 
 
-def _baseline_legend_label(mode: str) -> str:
-    return "Top-k baseline"
+def _baseline_legend_label(mode: str, override: str | None = None) -> str:
+    return override or "Top-k baseline"
+
+
+# Colors for --extra-arm series. These are NOT LASER m variants, so they take
+# fixed style-module hues instead of a ROUTING_VARIANT_COLORS m slot (which
+# would imply a d value the arm does not have).
+EXTRA_ARM_COLORS = (LOADONLY_COLOR, LASER_COMM_COLOR, LASER_LOAD_COLOR)
+
+
+def parse_extra_arms(
+    items: list[str] | None,
+) -> tuple[list[dict], list[str], list[str | None]]:
+    """Parse ``--extra-arm PATH=LABEL[=COLOR]`` into (sources, legends, colors).
+
+    PATH is a ``*-results`` directory (or its ``*-analysis`` sibling stem),
+    so an arm living outside this root -- e.g. the same vanilla arm under a
+    different sweep root, as in an EPLB on/off A/B -- can be drawn alongside
+    the baseline with the normal arm styling.
+
+    COLOR pins the series hue. Pass it whenever an arm means the same thing
+    across a figure set (a published baseline, say) so it keeps one colour
+    everywhere instead of taking whichever cycle slot it landed in; omit it
+    to keep the positional EXTRA_ARM_COLORS default.
+    """
+    sources, legends, colors = [], [], []
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError(f"--extra-arm needs PATH=LABEL[=COLOR], got {item!r}")
+        path, rest = item.split("=", 1)
+        # Split the colour off the RIGHT and only when it really is one: arm
+        # labels legitimately contain "=" ("LASER-Load (d=22)"), so a
+        # left-to-right split would cut the label in half and hand matplotlib
+        # the remainder as a colour.
+        head, sep, tail = rest.rpartition("=")
+        if sep and mcolors.is_color_like(tail):
+            label, color = head, tail
+        else:
+            label, color = rest, None
+        path = path.rstrip("/")
+        stem = path[: -len("-results")] if path.endswith("-results") else path
+        sources.append([build_source(os.path.dirname(stem), os.path.basename(stem))])
+        legends.append(label)
+        colors.append(color)
+    return sources, legends, colors
 
 # ------------------------------------------------------------
 # Path construction
@@ -511,6 +556,12 @@ def error_column(summary: pd.DataFrame, error_stat: str):
         return pd.Series(np.zeros(len(summary)), index=summary.index)
 
     count = summary["count"].astype(float)
+    if error_stat == "minmax":
+        # The min-max band is asymmetric about a median centre, so callers
+        # read lo/hi through band_bounds(). This half-spread only decides
+        # whether a band is worth drawing at all.
+        half = (summary["hi"] - summary["lo"]).astype(float) / 2.0
+        return half.where(count > 1, 0.0)
     std = summary["std"].fillna(0.0).astype(float)
     if error_stat == "std":
         err = std
@@ -522,27 +573,58 @@ def error_column(summary: pd.DataFrame, error_stat: str):
     return err.where(count > 1, 0.0)
 
 
-def summarize_metric(df: pd.DataFrame, metric_name: str, error_stat: str):
+def summarize_metric(
+    df: pd.DataFrame,
+    metric_name: str,
+    error_stat: str,
+    repeat_agg: str = "mean",
+):
+    """Collapse repeats of each arrival rate to one point.
+
+    ``repeat_agg`` picks the centre: "mean" (historical default) or "median".
+    Use "median" whenever the figure sits beside a table from
+    summarize_serving_metrics.py, which medians its repeats -- on a bimodal
+    arm (mixtral's transient server-state mode) the two differ by more than
+    the effects being plotted. The column stays named "mean" so every
+    downstream consumer is unchanged; lo/hi carry the observed spread.
+    """
     column = resolve_metric_column(df, metric_name)
     if column is None:
         return None, None
 
     summary = (
         df.groupby("arrival_rate", as_index=False)[column]
-        .agg(mean="mean", std="std", count="count")
+        .agg(mean=repeat_agg, std="std", count="count", lo="min", hi="max")
         .sort_values("arrival_rate")
     )
     summary["err"] = error_column(summary, error_stat)
     return column, summary
 
 
-def plot_metric_band(ax, summary: pd.DataFrame, color, alpha: float = 0.14):
+def band_bounds(summary: pd.DataFrame, error_stat: str):
+    """(lower, upper) edges of a series' shaded band."""
+    if error_stat == "minmax":
+        return (
+            summary["lo"].to_numpy(dtype=float),
+            summary["hi"].to_numpy(dtype=float),
+        )
+    centre = summary["mean"].to_numpy(dtype=float)
+    err = summary["err"].to_numpy(dtype=float)
+    return centre - err, centre + err
+
+
+def plot_metric_band(
+    ax,
+    summary: pd.DataFrame,
+    color,
+    alpha: float = 0.14,
+    error_stat: str = "std",
+):
     if summary["err"].le(0).all():
         return
     x = summary["arrival_rate"].to_numpy(dtype=float)
-    y = summary["mean"].to_numpy(dtype=float)
-    err = summary["err"].to_numpy(dtype=float)
-    ax.fill_between(x, y - err, y + err, color=color, alpha=alpha, linewidth=0)
+    lower, upper = band_bounds(summary, error_stat)
+    ax.fill_between(x, lower, upper, color=color, alpha=alpha, linewidth=0)
 
 
 def summarize_tradeoff(
@@ -550,9 +632,10 @@ def summarize_tradeoff(
     x_metric: str,
     y_metric: str,
     error_stat: str,
+    repeat_agg: str = "mean",
 ):
-    x_col, x_summary = summarize_metric(df, x_metric, error_stat)
-    y_col, y_summary = summarize_metric(df, y_metric, error_stat)
+    x_col, x_summary = summarize_metric(df, x_metric, error_stat, repeat_agg)
+    y_col, y_summary = summarize_metric(df, y_metric, error_stat, repeat_agg)
     if x_col is None or y_col is None:
         return None, None, None
 
@@ -564,14 +647,28 @@ def summarize_tradeoff(
     return x_col, y_col, summary
 
 
-def plot_tradeoff_errors(ax, summary: pd.DataFrame, color):
+def _tradeoff_bars(summary: pd.DataFrame, axis: str, error_stat: str):
+    """Error-bar lengths for one axis: 2xN (below, above) under minmax,
+    which is asymmetric about a median, else the symmetric err column."""
+    if error_stat != "minmax":
+        return summary[f"err_{axis}"].to_numpy(dtype=float)
+    centre = summary[f"mean_{axis}"].to_numpy(dtype=float)
+    return np.vstack(
+        (
+            centre - summary[f"lo_{axis}"].to_numpy(dtype=float),
+            summary[f"hi_{axis}"].to_numpy(dtype=float) - centre,
+        )
+    )
+
+
+def plot_tradeoff_errors(ax, summary: pd.DataFrame, color, error_stat: str = "std"):
     if summary["err_x"].le(0).all() and summary["err_y"].le(0).all():
         return
     ax.errorbar(
         summary["mean_x"],
         summary["mean_y"],
-        xerr=summary["err_x"].to_numpy(dtype=float),
-        yerr=summary["err_y"].to_numpy(dtype=float),
+        xerr=_tradeoff_bars(summary, "x", error_stat),
+        yerr=_tradeoff_bars(summary, "y", error_stat),
         fmt="none",
         ecolor=color,
         elinewidth=1.0,
@@ -621,9 +718,50 @@ def main():
     )
     parser.add_argument(
         "--m-values",
-        nargs="+",
+        nargs="*",
         default=None,
-        help="Override the model default LASER m values for result paths.",
+        help=(
+            "Override the model default LASER m values for result paths. "
+            "Pass with no values to plot no LASER arms at all (useful with "
+            "--extra-arm)."
+        ),
+    )
+    parser.add_argument(
+        "--filename-tag",
+        default=None,
+        help=(
+            "Override the mode's filename tag in output names (rule: the "
+            "filename identifies the figure). E.g. '_eplb'."
+        ),
+    )
+    parser.add_argument(
+        "--baseline-label",
+        default=None,
+        help="Legend label for the baseline series. Default: 'Top-k baseline'.",
+    )
+    parser.add_argument(
+        "--extra-arm",
+        action="append",
+        default=None,
+        metavar="PATH=LABEL[=COLOR]",
+        help=(
+            "Plot an additional arm from an arbitrary results directory, "
+            "e.g. a sibling sweep root. An optional third field pins the "
+            "series colour, so an arm that appears in several figures keeps "
+            "one hue across them (see utils.plot_style."
+            "PUBLISHED_BASELINE_COLORS). Repeatable."
+        ),
+    )
+    parser.add_argument(
+        "--laser-color",
+        default=None,
+        help=(
+            "Draw every LASER arm in this colour instead of the per-d "
+            "ROUTING_VARIANT_COLORS palette. Use it when the figure "
+            "contrasts routing VARIANTS rather than pool widths, so that "
+            "e.g. LASER-Comm is the same colour for every model "
+            "(utils.plot_style.LASER_COMM_COLOR / LASER_LOAD_COLOR)."
+        ),
     )
     parser.add_argument(
         "--metrics",
@@ -637,11 +775,34 @@ def main():
     )
     parser.add_argument(
         "--error-stat",
-        choices=["none", "std", "sem", "ci95"],
+        choices=["none", "std", "sem", "ci95", "minmax"],
         default="ci95",
         help=(
             "Error statistic for repeated runs. Line plots use bands; "
-            "tradeoff plots use x/y error bars. Default: ci95."
+            "tradeoff plots use x/y error bars. 'minmax' draws the observed "
+            "spread, which is the honest companion to --repeat-agg median "
+            "(a bad boot widens the band instead of moving the line). "
+            "Default: ci95."
+        ),
+    )
+    parser.add_argument(
+        "--max-arrival-rate",
+        type=float,
+        default=None,
+        help=(
+            "Drop rungs above this arrival rate. For rungs whose end-to-end "
+            "latency has run away from anything a deployment would serve, "
+            "which otherwise dominate the x-axis and the y-scale."
+        ),
+    )
+    parser.add_argument(
+        "--repeat-agg",
+        choices=["mean", "median"],
+        default="mean",
+        help=(
+            "How to collapse repeats of the same arrival rate. Use 'median' "
+            "to match summarize_serving_metrics.py, so a figure and the "
+            "table beside it report the same number. Default: mean."
         ),
     )
     parser.add_argument(
@@ -666,6 +827,30 @@ def main():
     )
     slo_ms = parse_slo_arg(args.slo)
 
+    def _series_colors():
+        if args.laser_color:
+            # One fixed hue for the LASER arms instead of the per-d palette:
+            # for a figure whose point is the ROUTING VARIANT rather than the
+            # pool width, the variant's colour has to mean the same thing in
+            # every panel, and the per-d palette is keyed per model.
+            base = [args.laser_color] * len(plotted_m_values)
+        else:
+            base = list(
+                routing_variant_colors(
+                    args.model,
+                    plotted_m_values,
+                    post_balance_gradient=use_post_balance_gradient,
+                )
+            )
+        extra_defaults = list(EXTRA_ARM_COLORS[: len(laser_legends) - len(base)])
+        extra = [
+            pinned or fallback
+            for pinned, fallback in zip(
+                extra_colors, extra_defaults + [None] * len(extra_colors)
+            )
+        ]
+        return base + extra
+
     baseline_sources, laser_sources, laser_legends = build_paths(
         args.model,
         args.p,
@@ -675,6 +860,9 @@ def main():
         max_candidates=args.max_candidates,
         m_list=m_values,
     )
+    extra_sources, extra_legends, extra_colors = parse_extra_arms(args.extra_arm)
+    laser_sources += extra_sources
+    laser_legends += extra_legends
     # ------------------------------------------------------------
     # Data loading + FILTER arrival_rate == 0
     # ------------------------------------------------------------
@@ -698,6 +886,20 @@ def main():
             print(f"Warning: {exc}")
             dfs_laser.append(None)
 
+    if args.max_arrival_rate is not None:
+        def _cap(df):
+            return None if df is None else df[
+                df["arrival_rate"] <= args.max_arrival_rate
+            ]
+
+        df_baseline = _cap(df_baseline)
+        dfs_laser = [_cap(df) for df in dfs_laser]
+        if df_baseline.empty:
+            raise ValueError(
+                f"--max-arrival-rate {args.max_arrival_rate:g} removed every "
+                "baseline rung"
+            )
+
     # Collect arrival rates for ticks
     all_rates = sorted(
         set(df_baseline["arrival_rate"]).union(
@@ -716,6 +918,7 @@ def main():
             df_baseline,
             metric_name,
             args.error_stat,
+            args.repeat_agg,
         )
         if baseline_summary is None:
             print(
@@ -729,15 +932,11 @@ def main():
         fig, ax = plt.subplots(1, 1, figsize=PLOT_FIGSIZE, layout="tight")
 
         # Reset cycle iterators so both plots have same colors for same models
-        colors = routing_variant_colors(
-            args.model,
-            plotted_m_values,
-            post_balance_gradient=use_post_balance_gradient,
-        )
+        colors = _series_colors()
         markers = itertools.cycle(MV_MARKERS)
         linestyles = itertools.cycle(MV_LINESTYLES)
 
-        baseline_label = _baseline_legend_label(args.mode)
+        baseline_label = _baseline_legend_label(args.mode, args.baseline_label)
 
         # 1. Plot Baseline
         ax.plot(
@@ -752,7 +951,9 @@ def main():
             label=baseline_label,
             zorder=10,
         )
-        plot_metric_band(ax, baseline_summary, BASELINE_COLOR)
+        plot_metric_band(
+            ax, baseline_summary, BASELINE_COLOR, error_stat=args.error_stat
+        )
 
         # 2. Plot LASER variants
         for i, df in enumerate(dfs_laser):
@@ -768,6 +969,7 @@ def main():
                 df,
                 metric_name,
                 args.error_stat,
+                args.repeat_agg,
             )
 
             if current_summary is not None:
@@ -783,7 +985,9 @@ def main():
                     markeredgecolor=MARKER_EDGECOLOR,
                     label=label,
                 )
-                plot_metric_band(ax, current_summary, color)
+                plot_metric_band(
+                    ax, current_summary, color, error_stat=args.error_stat
+                )
 
         # 3. Formatting
         # Figure titles are supplied by the surrounding paper layout.
@@ -795,7 +999,11 @@ def main():
         # plt.legend(loc="best")
         
         # Save
-        filename_tag = LASER_MODE_CONFIG[args.mode]["filename_tag"]
+        filename_tag = (
+            args.filename_tag
+            if args.filename_tag is not None
+            else LASER_MODE_CONFIG[args.mode]["filename_tag"]
+        )
         outname = (
             f"{args.model}_{args.p}_{args.dataset}"
             f"{filename_tag}_{spec['suffix']}.pdf"
@@ -820,6 +1028,7 @@ def main():
             x_metric,
             y_metric,
             args.error_stat,
+            args.repeat_agg,
         )
         if baseline_summary is None:
             print(
@@ -831,16 +1040,12 @@ def main():
         _set_plot_style()
         fig, ax = plt.subplots(1, 1, figsize=PLOT_FIGSIZE, layout="tight")
 
-        colors = routing_variant_colors(
-            args.model,
-            plotted_m_values,
-            post_balance_gradient=use_post_balance_gradient,
-        )
+        colors = _series_colors()
         markers = itertools.cycle(MV_MARKERS)
         linestyles = itertools.cycle(MV_LINESTYLES)
 
         baseline_curve = baseline_summary.sort_values("arrival_rate")
-        baseline_label = _baseline_legend_label(args.mode)
+        baseline_label = _baseline_legend_label(args.mode, args.baseline_label)
         ax.plot(
             baseline_curve["mean_x"],
             baseline_curve["mean_y"],
@@ -853,7 +1058,9 @@ def main():
             label=baseline_label,
             zorder=10,
         )
-        plot_tradeoff_errors(ax, baseline_curve, BASELINE_COLOR)
+        plot_tradeoff_errors(
+            ax, baseline_curve, BASELINE_COLOR, error_stat=args.error_stat
+        )
 
         for i, df in enumerate(dfs_laser):
             if df is None:
@@ -864,6 +1071,7 @@ def main():
                 x_metric,
                 y_metric,
                 args.error_stat,
+                args.repeat_agg,
             )
             if summary is None:
                 print(
@@ -886,12 +1094,16 @@ def main():
                 markeredgecolor=MARKER_EDGECOLOR,
                 label=laser_legends[i],
             )
-            plot_tradeoff_errors(ax, curve, color)
+            plot_tradeoff_errors(ax, curve, color, error_stat=args.error_stat)
 
         plt.xlabel(spec["xlabel"])
         plt.ylabel(spec["ylabel"])
 
-        filename_tag = LASER_MODE_CONFIG[args.mode]["filename_tag"]
+        filename_tag = (
+            args.filename_tag
+            if args.filename_tag is not None
+            else LASER_MODE_CONFIG[args.mode]["filename_tag"]
+        )
         outname = (
             f"{args.model}_{args.p}_{args.dataset}"
             f"{filename_tag}_{spec['suffix']}.pdf"
@@ -909,17 +1121,13 @@ def main():
 
     def save_legend_only():
         # Create a dummy figure
-        ncol = len(laser_legends) + 1
-        fig, ax = create_legend_canvas(
-            plt,
-            font_size=legend_fontsize_for_model(args.model),
-        )
-        if args.model == "qwen":
-            fig.set_size_inches(*QWEN_LEGEND_PLOT_FIGSIZE, forward=True)
+        n_entries = len(laser_legends) + 1
+        figsize, ncol, font_size = legend_layout(n_entries)
+        fig, ax = create_legend_canvas(plt, font_size=font_size, figsize=figsize)
 
         handles = []
         labels = []
-        baseline_label = _baseline_legend_label(args.mode)
+        baseline_label = _baseline_legend_label(args.mode, args.baseline_label)
 
         # ---- Baseline (must match plot style) ----
         h_base, = ax.plot(
@@ -938,11 +1146,7 @@ def main():
         labels.append(baseline_label)
 
         # ---- LASER variants ----
-        colors = routing_variant_colors(
-            args.model,
-            plotted_m_values,
-            post_balance_gradient=use_post_balance_gradient,
-        )
+        colors = _series_colors()
         markers = itertools.cycle(MV_MARKERS)
         linestyles = itertools.cycle(MV_LINESTYLES)
 
@@ -962,16 +1166,16 @@ def main():
             handles.append(h)
             labels.append(label)
 
-        # Qwen uses two rows so the seven entries remain legible when scaled.
-        if args.model == "qwen":
-            handles = row_major_legend_items(handles, QWEN_LEGEND_NCOL)
-            labels = row_major_legend_items(labels, QWEN_LEGEND_NCOL)
+        # A wrapped legend fills columns; reorder so it reads across rows.
+        if ncol < n_entries:
+            handles = row_major_legend_items(handles, ncol)
+            labels = row_major_legend_items(labels, ncol)
 
         ax.legend(
             handles,
             labels,
             loc="center",
-            ncol=QWEN_LEGEND_NCOL if args.model == "qwen" else ncol,
+            ncol=ncol,
             frameon=False,
             columnspacing=LEGEND_COLUMNSPACING,
             handlelength=LEGEND_HANDLELENGTH,
@@ -979,7 +1183,11 @@ def main():
             borderaxespad=LEGEND_BORDERAXESPAD,
         )
 
-        filename_tag = LASER_MODE_CONFIG[args.mode]["filename_tag"]
+        filename_tag = (
+            args.filename_tag
+            if args.filename_tag is not None
+            else LASER_MODE_CONFIG[args.mode]["filename_tag"]
+        )
         outname = f"{args.model}{filename_tag}_throughput_legend.pdf"
         output_path = os.path.join(args.outdir, outname)
         sns.despine(fig)

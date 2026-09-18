@@ -658,6 +658,7 @@ def main(argv: list[str] | None = None) -> None:
         level=getattr(logging, cfg.log_level.upper(), logging.INFO),
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
+    os.makedirs(cfg.output_dir, exist_ok=True)  # trainer creates it too, but later
     with open(
         os.path.join(cfg.output_dir, "resolved_config.yaml"), "w", encoding="utf-8"
     ) as f:

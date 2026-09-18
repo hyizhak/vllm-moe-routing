@@ -704,6 +704,14 @@ def load_benchmark_records_from_dir(
         with path.open("r", encoding="utf-8") as f:
             data = json.load(f)
 
+        # The health gate re-ran this window and the node was STILL degraded,
+        # so run_sweep kept the retry under the plain name and flagged it in
+        # the payload. Same verdict as a quarantined *.contaminatedN.json:
+        # it must not enter an aggregate. summarize_serving_metrics.py drops
+        # these too, so tables and figures agree.
+        if data.get("health_contaminated"):
+            continue
+
         record = {**info}
         for key, value in data.items():
             new_key = key
