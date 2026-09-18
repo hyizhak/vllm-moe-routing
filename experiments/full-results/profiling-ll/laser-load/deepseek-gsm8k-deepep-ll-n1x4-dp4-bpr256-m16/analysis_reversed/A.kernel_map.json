@@ -1,0 +1,2703 @@
+{
+  "rules": [
+    {
+      "index": 0,
+      "locations": [
+        "combine",
+        "compute",
+        "dispatch",
+        "interstice",
+        "step"
+      ],
+      "pattern": "deep_ep::layout::",
+      "coarse": "OTHER_MOE",
+      "group": "moe_layout"
+    },
+    {
+      "index": 1,
+      "locations": [
+        "combine",
+        "compute",
+        "dispatch",
+        "interstice",
+        "step"
+      ],
+      "pattern": "deep_ep::.*combine",
+      "coarse": "COMM",
+      "group": "comm_combine"
+    },
+    {
+      "index": 2,
+      "locations": [
+        "combine",
+        "compute",
+        "dispatch",
+        "interstice",
+        "step"
+      ],
+      "pattern": "deep_ep::",
+      "coarse": "COMM",
+      "group": "comm_dispatch"
+    },
+    {
+      "index": 3,
+      "locations": [
+        "compute"
+      ],
+      "pattern": "fused_moe_kernel|deep_gemm|DeepGemm|fp8_gemm|grouped_gemm|group_gemm|moe_wna16|marlin_moe|cutlass_moe|batched_.*gemm|batched_triton_kernel|expert_triton_kernel",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "expert_gemm"
+    },
+    {
+      "index": 4,
+      "locations": [
+        "compute"
+      ],
+      "pattern": "act_and_mul|silu|gelu|swiglu",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "expert_activation"
+    },
+    {
+      "index": 5,
+      "locations": [
+        "compute"
+      ],
+      "pattern": "vllm::moe::|moe_align|count_and_sort_expert|expert_first_token",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_compute"
+    },
+    {
+      "index": 6,
+      "locations": [
+        "compute"
+      ],
+      "pattern": "^mem(cpy|set)$",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_compute"
+    },
+    {
+      "index": 7,
+      "locations": [
+        "compute"
+      ],
+      "pattern": ".",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "expert_other"
+    },
+    {
+      "index": 8,
+      "locations": [
+        "dispatch"
+      ],
+      "pattern": "^mem(cpy|set)$",
+      "coarse": "OTHER_MOE",
+      "group": "sidecar_stage_copy"
+    },
+    {
+      "index": 9,
+      "locations": [
+        "dispatch"
+      ],
+      "pattern": ".",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_dispatch"
+    },
+    {
+      "index": 10,
+      "locations": [
+        "combine"
+      ],
+      "pattern": "cutlass|cublas|gemm|gemv|splitKreduce|nvjet|wgrad",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert"
+    },
+    {
+      "index": 11,
+      "locations": [
+        "combine"
+      ],
+      "pattern": "elementwise|silu|gelu|Functor|vectorized",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert"
+    },
+    {
+      "index": 12,
+      "locations": [
+        "combine"
+      ],
+      "pattern": ".",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_combine"
+    },
+    {
+      "index": 13,
+      "locations": [
+        "step"
+      ],
+      "pattern": "sbtopk|gatherTopK|laserRouting|grouped_topk|topk_softmax|moe_topk|fused__softmax|masked_fill_scatter|triton_poi_fused__to_copy_\\d+$|fused_renormalize|sigmoid.*rout|rout.*sigmoid",
+      "coarse": "OTHER_MOE",
+      "group": "moe_routing"
+    },
+    {
+      "index": 14,
+      "locations": [
+        "step"
+      ],
+      "pattern": "fused_moe_kernel|deep_gemm|DeepGemm|fp8_gemm|grouped_gemm|group_gemm|moe_wna16|marlin_moe|cutlass_moe|batched_.*gemm|batched_triton_kernel|expert_triton_kernel",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_step"
+    },
+    {
+      "index": 15,
+      "locations": [
+        "step"
+      ],
+      "pattern": "vllm::moe::|moe_align|count_and_sort_expert|expert_first_token",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_step"
+    },
+    {
+      "index": 16,
+      "locations": [
+        "step"
+      ],
+      "pattern": "^mem(cpy|set)$",
+      "coarse": "NON_MOE",
+      "group": "memcpy_other"
+    },
+    {
+      "index": 17,
+      "locations": [
+        "step"
+      ],
+      "pattern": "^nccl",
+      "coarse": "NON_MOE",
+      "group": "collective"
+    },
+    {
+      "index": 18,
+      "locations": [
+        "step"
+      ],
+      "pattern": "flash|fmha|attention|paged_attn|reshape_and_cache|concat_and_cache|rotary_embedding|cache_kernel|mla_|cascade",
+      "coarse": "NON_MOE",
+      "group": "attention"
+    },
+    {
+      "index": 19,
+      "locations": [
+        "step"
+      ],
+      "pattern": "cutlass|cublas|gemm|gemv|splitKreduce|nvjet|wgrad",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm"
+    },
+    {
+      "index": 20,
+      "locations": [
+        "step"
+      ],
+      "pattern": "elementwise|rsqrt|norm|reduce_kernel|Functor|triton_|fill|copy|gather|scatter|index|cat|where|CompareEq|embedding",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise"
+    },
+    {
+      "index": 21,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": "fused_moe_kernel|deep_gemm|DeepGemm|fp8_gemm|grouped_gemm|group_gemm|moe_wna16|marlin_moe|cutlass_moe|batched_.*gemm|batched_triton_kernel|expert_triton_kernel",
+      "coarse": "DUMMY_MOE",
+      "group": "dummy_moe"
+    },
+    {
+      "index": 22,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": "vllm::moe::|moe_align|count_and_sort_expert|expert_first_token",
+      "coarse": "DUMMY_MOE",
+      "group": "dummy_moe"
+    },
+    {
+      "index": 23,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": "sbtopk|gatherTopK|laserRouting|grouped_topk|topk_softmax|moe_topk|fused__softmax|masked_fill_scatter|triton_poi_fused__to_copy_\\d+$|fused_renormalize|sigmoid.*rout|rout.*sigmoid",
+      "coarse": "DUMMY_MOE",
+      "group": "dummy_moe"
+    },
+    {
+      "index": 24,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": "^mem(cpy|set)$",
+      "coarse": "NON_MOE",
+      "group": "memcpy_other"
+    },
+    {
+      "index": 25,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": "^nccl",
+      "coarse": "NON_MOE",
+      "group": "collective"
+    },
+    {
+      "index": 26,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": "ArgMax|argmax|multinomial|gumbel|sampling|radixSort|sortKeyValue|DeviceRadixSort|DeviceSegmentedRadixSort",
+      "coarse": "NON_MOE",
+      "group": "sampler"
+    },
+    {
+      "index": 27,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": "flash|fmha|attention|paged_attn|reshape_and_cache|concat_and_cache|rotary_embedding|cache_kernel|mla_|cascade",
+      "coarse": "NON_MOE",
+      "group": "interstice_other"
+    },
+    {
+      "index": 28,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": ".",
+      "coarse": "NON_MOE",
+      "group": "interstice_other"
+    }
+  ],
+  "observed": [
+    {
+      "location": "combine",
+      "name": "void deep_ep::legacy::internode_ll::combine<(bool)0, (int)2048, (int)11, (int)4>(void *, void *, int *, void *, const void *, const long *, const float *, const int *, const long *, int *, long *, int *, int, int *, int, int, int, int, int, int, int, int, int, int, bool)",
+      "coarse": "COMM",
+      "group": "comm_combine",
+      "rule_index": 1,
+      "count": 115020,
+      "total_ms": 97424.874512
+    },
+    {
+      "location": "compute",
+      "name": "batched_triton_kernel",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "expert_gemm",
+      "rule_index": 3,
+      "count": 115020,
+      "total_ms": 75251.508664
+    },
+    {
+      "location": "dispatch",
+      "name": "void deep_ep::legacy::internode_ll::dispatch<(bool)0, (bool)0, (int)2048>(void *, void *, int *, long *, int *, int *, int *, long *, void *, int *, void *, const void *, const long *, int *, int *, int *, int, int, int, int, int, int, int, int, int, bool, int)",
+      "coarse": "COMM",
+      "group": "comm_dispatch",
+      "rule_index": 2,
+      "count": 115020,
+      "total_ms": 54722.183154
+    },
+    {
+      "location": "compute",
+      "name": "void vllm::act_and_mul_kernel<c10::BFloat16, &vllm::silu_kernel<c10::BFloat16>, (bool)1>(T1 *, const T1 *, int)",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "expert_activation",
+      "rule_index": 4,
+      "count": 57510,
+      "total_ms": 8306.020306
+    },
+    {
+      "location": "step",
+      "name": "void cutlass::device_kernel<flash::enable_sm90_or_later<flash::FlashAttnFwdSm90<flash::CollectiveMainloopFwdSm90<(int)2, cute::tuple<cute::C<(int)1>, cute::C<(int)1>, cute::C<(int)1>>, cute::tuple<cute::C<(int)64>, cute::C<(int)128>, cute::C<(int)128>>, (int)128, cutlass::bfloat16_t, float, cutlass::arch::Sm90, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)1, (bool)1, (bool)0, cutlass::bfloat16_t, (int)1>, flash::CollectiveEpilogueFwd<cute::tuple<cute::C<(int)64>, cute::C<(int)128>, cute::C<(int)128>>, cute::tuple<cute::C<(int)1>, cute::C<(int)1>, cute::C<(int)1>>, cutlass::bfloat16_t, cutlass::arch::Sm90, (int)128, (bool)1, (bool)1, (bool)1, (bool)0, (int)1>, flash::VarlenDynamicPersistentTileScheduler<(int)64, (int)128, (int)128, (bool)1, (bool)1, (bool)1>>>>(T1::Params)",
+      "coarse": "NON_MOE",
+      "group": "attention",
+      "rule_index": 18,
+      "count": 54180,
+      "total_ms": 7590.463785
+    },
+    {
+      "location": "compute",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "expert_other",
+      "rule_index": 7,
+      "count": 57510,
+      "total_ms": 1082.956231
+    },
+    {
+      "location": "interstice",
+      "name": "batched_triton_kernel",
+      "coarse": "DUMMY_MOE",
+      "group": "dummy_moe",
+      "rule_index": 21,
+      "count": 9396,
+      "total_ms": 778.342007
+    },
+    {
+      "location": "interstice",
+      "name": "void vllm::act_and_mul_kernel<c10::BFloat16, &vllm::silu_kernel<c10::BFloat16>, (bool)1>(T1 *, const T1 *, int)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4698,
+      "total_ms": 674.488137
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_112x128_64x7_2x1_v_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 30016,
+      "total_ms": 645.379228
+    },
+    {
+      "location": "interstice",
+      "name": "ncclDevKernel_AllReduce_Sum_u32_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)",
+      "coarse": "NON_MOE",
+      "group": "collective",
+      "rule_index": 25,
+      "count": 2300,
+      "total_ms": 595.214745
+    },
+    {
+      "location": "step",
+      "name": "void at::native::sbtopk::gatherTopK<c10::BFloat16, unsigned int, (int)2, (bool)0>(at::cuda::detail::TensorInfo<const T1, T2>, T2, T2, bool, T2, T2, at::cuda::detail::TensorInfo<T1, T2>, T2, at::cuda::detail::TensorInfo<long, T2>, T2, T1 *)",
+      "coarse": "OTHER_MOE",
+      "group": "moe_routing",
+      "rule_index": 13,
+      "count": 114912,
+      "total_ms": 568.691034
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_112x128_64x7_4x2_v_bz_TNN",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 28944,
+      "total_ms": 546.022132
+    },
+    {
+      "location": "step",
+      "name": "void cutlass::device_kernel<flash::enable_sm90_or_later<flash::FlashAttnFwdSm90<flash::CollectiveMainloopFwdSm90<(int)2, cute::tuple<cute::C<(int)1>, cute::C<(int)1>, cute::C<(int)1>>, cute::tuple<cute::C<(int)128>, cute::C<(int)128>, cute::C<(int)128>>, (int)128, cutlass::bfloat16_t, float, cutlass::arch::Sm90, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)1, (bool)1, (bool)0, cutlass::bfloat16_t, (int)1>, flash::CollectiveEpilogueFwd<cute::tuple<cute::C<(int)128>, cute::C<(int)128>, cute::C<(int)128>>, cute::tuple<cute::C<(int)1>, cute::C<(int)1>, cute::C<(int)1>>, cutlass::bfloat16_t, cutlass::arch::Sm90, (int)256, (bool)1, (bool)1, (bool)1, (bool)0, (int)1>, flash::VarlenDynamicPersistentTileScheduler<(int)128, (int)256, (int)128, (bool)1, (bool)1, (bool)1>>>>(T1::Params)",
+      "coarse": "NON_MOE",
+      "group": "attention",
+      "rule_index": 18,
+      "count": 5460,
+      "total_ms": 503.111166
+    },
+    {
+      "location": "step",
+      "name": "memcpy",
+      "coarse": "NON_MOE",
+      "group": "memcpy_other",
+      "rule_index": 16,
+      "count": 230040,
+      "total_ms": 418.258394
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_96x64_64x10_2x4_v_bz_TNN",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 29052,
+      "total_ms": 399.522626
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_96x64_64x10_2x4_v_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 31088,
+      "total_ms": 336.664642
+    },
+    {
+      "location": "step",
+      "name": "void cutlass::device_kernel<flash::FlashAttnFwdCombine<cute::tuple<cute::C<(int)8>, cute::C<(int)128>>, (int)5, (int)256, (int)1, (bool)0, (bool)1, cutlass::bfloat16_t, float, cutlass::arch::Sm90>>(T1::Params)",
+      "coarse": "NON_MOE",
+      "group": "attention",
+      "rule_index": 18,
+      "count": 59640,
+      "total_ms": 272.431543
+    },
+    {
+      "location": "step",
+      "name": "void vllm::reshape_and_cache_flash_kernel<__nv_bfloat16, __nv_bfloat16, (vllm::Fp8KVCacheDataType)0>(const T1 *, const T1 *, T2 *, T2 *, const long *, long, long, long, long, long, int, int, int, const float *, const float *)",
+      "coarse": "NON_MOE",
+      "group": "attention",
+      "rule_index": 18,
+      "count": 59640,
+      "total_ms": 252.542277
+    },
+    {
+      "location": "combine",
+      "name": "void at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::native::<unnamed>::silu_kernel(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 6)]::operator ()() const::[lambda(c10::BFloat16) (instance 1)]>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 11,
+      "count": 57456,
+      "total_ms": 224.439237
+    },
+    {
+      "location": "combine",
+      "name": "void at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::MulFunctor<float>>>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 11,
+      "count": 57456,
+      "total_ms": 211.09125
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_64x8_64x16_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 14442,
+      "total_ms": 206.94406
+    },
+    {
+      "location": "step",
+      "name": "triton_poi_fused_add_cat_index_select_mul_split_split_with_sizes_sub_unsqueeze_view_2",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 55380,
+      "total_ms": 199.80823
+    },
+    {
+      "location": "interstice",
+      "name": "void deep_ep::legacy::internode_ll::dispatch<(bool)0, (bool)0, (int)2048>(void *, void *, int *, long *, int *, int *, int *, long *, void *, int *, void *, const void *, const long *, int *, int *, int *, int, int, int, int, int, int, int, int, int, bool, int)",
+      "coarse": "COMM",
+      "group": "comm_dispatch",
+      "rule_index": 2,
+      "count": 9396,
+      "total_ms": 189.115012
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_8x64_64x16_4x2_v_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 30024,
+      "total_ms": 184.526279
+    },
+    {
+      "location": "step",
+      "name": "triton_red_fused__to_copy_add_mean_mul_pow_rsqrt_1",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 57510,
+      "total_ms": 183.115807
+    },
+    {
+      "location": "interstice",
+      "name": "void deep_ep::legacy::internode_ll::combine<(bool)0, (int)2048, (int)11, (int)4>(void *, void *, int *, void *, const void *, const long *, const float *, const int *, const long *, int *, long *, int *, int, int *, int, int, int, int, int, int, int, int, int, int, bool)",
+      "coarse": "COMM",
+      "group": "comm_combine",
+      "rule_index": 1,
+      "count": 9396,
+      "total_ms": 175.087033
+    },
+    {
+      "location": "step",
+      "name": "triton_red_fused__to_copy_add_mean_moe_forward_shared_mul_pow_rsqrt_0",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 57510,
+      "total_ms": 157.178447
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_320x128_64x3_1x2_h_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 521,
+      "total_ms": 148.409162
+    },
+    {
+      "location": "step",
+      "name": "triton_red_fused__softmax_exp_max_prepare_softmax_online_sub_view_0",
+      "coarse": "OTHER_MOE",
+      "group": "moe_routing",
+      "rule_index": 13,
+      "count": 57510,
+      "total_ms": 146.231967
+    },
+    {
+      "location": "step",
+      "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 57510,
+      "total_ms": 138.844955
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x8_64x16_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 9744,
+      "total_ms": 122.311064
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)]::operator ()() const::[lambda(float) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 2130,
+      "total_ms": 110.187236
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x8_64x16_1x4_h_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 16740,
+      "total_ms": 102.614308
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<float, at::native::ArgMaxOps<float>, unsigned int, long, (int)4, (int)4>>(T3)",
+      "coarse": "NON_MOE",
+      "group": "sampler",
+      "rule_index": 26,
+      "count": 2130,
+      "total_ms": 100.434995
+    },
+    {
+      "location": "step",
+      "name": "triton_poi_fused__softmax__to_copy_bitwise_not_exp_expand_masked_fill_scatter_sub_unsqueeze_view_1",
+      "coarse": "OTHER_MOE",
+      "group": "moe_routing",
+      "rule_index": 13,
+      "count": 57510,
+      "total_ms": 97.158477
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 9396,
+      "total_ms": 93.831783
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x24_64x16_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 7168,
+      "total_ms": 92.862474
+    },
+    {
+      "location": "step",
+      "name": "triton_poi_fused__to_copy_3",
+      "coarse": "OTHER_MOE",
+      "group": "moe_routing",
+      "rule_index": 13,
+      "count": 57510,
+      "total_ms": 89.757477
+    },
+    {
+      "location": "step",
+      "name": "triton_poi_fused__to_copy_2",
+      "coarse": "OTHER_MOE",
+      "group": "moe_routing",
+      "rule_index": 13,
+      "count": 57510,
+      "total_ms": 87.716273
+    },
+    {
+      "location": "step",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 57510,
+      "total_ms": 86.144989
+    },
+    {
+      "location": "interstice",
+      "name": "memcpy",
+      "coarse": "NON_MOE",
+      "group": "memcpy_other",
+      "rule_index": 24,
+      "count": 60046,
+      "total_ms": 83.601814
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x16_64x16_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 4592,
+      "total_ms": 80.095786
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x8_64x16_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 4698,
+      "total_ms": 71.601284
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x16_64x16_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 4428,
+      "total_ms": 68.699407
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x128_64x5_1x2_h_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1076,
+      "total_ms": 65.925756
+    },
+    {
+      "location": "interstice",
+      "name": "void cutlass::device_kernel<flash::enable_sm90_or_later<flash::FlashAttnFwdSm90<flash::CollectiveMainloopFwdSm90<(int)2, cute::tuple<cute::C<(int)1>, cute::C<(int)1>, cute::C<(int)1>>, cute::tuple<cute::C<(int)64>, cute::C<(int)128>, cute::C<(int)128>>, (int)128, cutlass::bfloat16_t, float, cutlass::arch::Sm90, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)1, (bool)1, (bool)0, cutlass::bfloat16_t, (int)1>, flash::CollectiveEpilogueFwd<cute::tuple<cute::C<(int)64>, cute::C<(int)128>, cute::C<(int)128>>, cute::tuple<cute::C<(int)1>, cute::C<(int)1>, cute::C<(int)1>>, cutlass::bfloat16_t, cutlass::arch::Sm90, (int)128, (bool)1, (bool)1, (bool)1, (bool)0, (int)1>, flash::VarlenDynamicPersistentTileScheduler<(int)64, (int)128, (int)128, (bool)1, (bool)1, (bool)1>>>>(T1::Params)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 27,
+      "count": 4872,
+      "total_ms": 55.852888
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x24_64x16_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 3456,
+      "total_ms": 54.381071
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_64x8_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4872,
+      "total_ms": 53.719873
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_512x8_64x3_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 231,
+      "total_ms": 53.098147
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x8_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 4698,
+      "total_ms": 46.409657
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x16_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 4428,
+      "total_ms": 45.075803
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x32_64x16_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 2808,
+      "total_ms": 42.174808
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::sbtopk::gatherTopK<c10::BFloat16, unsigned int, (int)1, (bool)0>(at::cuda::detail::TensorInfo<const T1, T2>, T2, T2, bool, T2, T2, at::cuda::detail::TensorInfo<T1, T2>, T2, at::cuda::detail::TensorInfo<long, T2>, T2, T1 *)",
+      "coarse": "DUMMY_MOE",
+      "group": "dummy_moe",
+      "rule_index": 23,
+      "count": 9396,
+      "total_ms": 41.457365
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_512x16_64x3_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 173,
+      "total_ms": 40.376045
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x32_64x16_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2240,
+      "total_ms": 39.929185
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x8_64x16_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 4592,
+      "total_ms": 38.455662
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x24_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 3456,
+      "total_ms": 35.902315
+    },
+    {
+      "location": "combine",
+      "name": "void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16, float, __nv_bfloat16, (bool)0, float, __nv_bfloat16, __nv_bfloat16, (bool)1, (bool)0, (bool)0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 14742,
+      "total_ms": 33.855384
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x40_64x16_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2128,
+      "total_ms": 33.018444
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x40_64x16_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 2052,
+      "total_ms": 31.028165
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_512x24_64x3_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 126,
+      "total_ms": 29.823656
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x64_64x13_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 1944,
+      "total_ms": 28.73169
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x48_64x15_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 1944,
+      "total_ms": 28.257959
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x48_64x15_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2016,
+      "total_ms": 27.784746
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x56_64x14_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1692,
+      "total_ms": 27.570682
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x8_64x16_1x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 4698,
+      "total_ms": 27.439203
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_64x8_64x16_1x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4698,
+      "total_ms": 27.298324
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x32_64x16_4x2_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 2376,
+      "total_ms": 27.198223
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x8_64x16_1x2_h_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 4428,
+      "total_ms": 25.731274
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x56_64x14_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 1620,
+      "total_ms": 25.284913
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x208_64x4_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 91,
+      "total_ms": 25.154226
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x24_64x16_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2688,
+      "total_ms": 22.843249
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x32_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 2160,
+      "total_ms": 22.717072
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x32_64x16_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2464,
+      "total_ms": 20.848106
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x48_64x15_4x2_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 1728,
+      "total_ms": 20.581755
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x192_64x4_2x1_v_bz_coopB_TNN",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 76,
+      "total_ms": 20.52405
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_72x64_64x12_4x1_v_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1120,
+      "total_ms": 19.98297
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_512x32_64x3_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 83,
+      "total_ms": 19.795276
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x16_64x16_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2240,
+      "total_ms": 18.931852
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x176_64x4_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 71,
+      "total_ms": 18.857372
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 8958,
+      "total_ms": 18.339154
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x72_64x12_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 1188,
+      "total_ms": 17.924394
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x72_64x12_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1252,
+      "total_ms": 17.862142
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x80_64x11_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1008,
+      "total_ms": 17.195992
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_320x128_64x3_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 67,
+      "total_ms": 16.9699
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x24_64x16_4x2_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 1512,
+      "total_ms": 16.844133
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x88_64x11_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 896,
+      "total_ms": 16.459463
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x112_64x5_1x2_h_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 59,
+      "total_ms": 15.585663
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_512x40_64x3_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 64,
+      "total_ms": 15.355969
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x88_64x11_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 864,
+      "total_ms": 14.471323
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<bool, at::native::func_wrapper_t<bool, at::native::and_kernel_cuda(at::TensorIterator &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 12)]::operator ()() const::[lambda(bool, bool) (instance 1)]>, unsigned int, bool, (int)4, (int)4>>(T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4600,
+      "total_ms": 14.45943
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x80_64x11_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 864,
+      "total_ms": 14.358779
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_512x48_64x3_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 59,
+      "total_ms": 14.207695
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x104_64x7_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 672,
+      "total_ms": 13.860109
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x48_64x15_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1568,
+      "total_ms": 13.381592
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x40_64x16_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1568,
+      "total_ms": 13.360285
+    },
+    {
+      "location": "interstice",
+      "name": "void vllm::reshape_and_cache_flash_kernel<__nv_bfloat16, __nv_bfloat16, (vllm::Fp8KVCacheDataType)0>(const T1 *, const T1 *, T2 *, T2 *, const long *, long, long, long, long, long, int, int, int, const float *, const float *)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 27,
+      "count": 4872,
+      "total_ms": 12.915618
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x96_64x10_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 672,
+      "total_ms": 12.34878
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_512x56_64x2_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 50,
+      "total_ms": 11.980395
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_128x104_64x7_4x2_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 648,
+      "total_ms": 11.945483
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_32x64_64x16_4x1_v_bz_TNN",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 1080,
+      "total_ms": 11.797547
+    },
+    {
+      "location": "interstice",
+      "name": "triton_red_fused__to_copy_add_mean_mul_pow_rsqrt_1",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4698,
+      "total_ms": 11.71459
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_48x64_64x15_4x2_v_bz_TNN",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 972,
+      "total_ms": 11.703666
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x96_64x7_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 560,
+      "total_ms": 11.203867
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x96_64x10_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 648,
+      "total_ms": 10.879932
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::<unnamed>::silu_kernel(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 6)]::operator ()() const::[lambda(c10::BFloat16) (instance 1)], std::array<char *, (unsigned long)2>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4698,
+      "total_ms": 10.655056
+    },
+    {
+      "location": "interstice",
+      "name": "void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16, float, __nv_bfloat16, (bool)0, float, __nv_bfloat16, __nv_bfloat16, (bool)1, (bool)0, (bool)0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4872,
+      "total_ms": 10.61785
+    },
+    {
+      "location": "interstice",
+      "name": "triton_red_fused__softmax_exp_max_prepare_softmax_online_sub_view_0",
+      "coarse": "DUMMY_MOE",
+      "group": "dummy_moe",
+      "rule_index": 23,
+      "count": 4698,
+      "total_ms": 10.553236
+    },
+    {
+      "location": "interstice",
+      "name": "triton_red_fused__to_copy_add_mean_moe_forward_shared_mul_pow_rsqrt_0",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4698,
+      "total_ms": 10.500199
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x120_64x9_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 560,
+      "total_ms": 10.480585
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x112_64x9_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 560,
+      "total_ms": 10.369164
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x104_64x10_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 560,
+      "total_ms": 10.334661
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_320x64_64x4_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 41,
+      "total_ms": 10.010938
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_8x64_64x16_4x1_v_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1620,
+      "total_ms": 9.855257
+    },
+    {
+      "location": "interstice",
+      "name": "triton_poi_fused_add_cat_index_select_mul_split_split_with_sizes_sub_unsqueeze_view_2",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4524,
+      "total_ms": 9.827839
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_128x96_64x7_4x2_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 540,
+      "total_ms": 9.756861
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_256x112_64x4_4x2_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 36,
+      "total_ms": 9.732998
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x56_64x14_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1120,
+      "total_ms": 9.51207
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_256x8_64x6_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 174,
+      "total_ms": 9.373584
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_256x8_64x6_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 174,
+      "total_ms": 9.277066
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_512x80_64x2_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 38,
+      "total_ms": 9.228817
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x120_64x9_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 540,
+      "total_ms": 9.20923
+    },
+    {
+      "location": "step",
+      "name": "triton_poi_fused_mul_silu_slice_1",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 2130,
+      "total_ms": 9.199693
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x112_64x9_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 540,
+      "total_ms": 9.192485
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_512x72_64x2_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 38,
+      "total_ms": 9.168857
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x104_64x10_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 540,
+      "total_ms": 9.142777
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x88_64x6_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 36,
+      "total_ms": 8.887614
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x144_64x5_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 34,
+      "total_ms": 8.828841
+    },
+    {
+      "location": "interstice",
+      "name": "void cutlass::device_kernel<flash::FlashAttnFwdCombine<cute::tuple<cute::C<(int)8>, cute::C<(int)128>>, (int)5, (int)256, (int)1, (bool)0, (bool)1, cutlass::bfloat16_t, float, cutlass::arch::Sm90>>(T1::Params)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 27,
+      "count": 4872,
+      "total_ms": 8.779405
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x96_64x5_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 35,
+      "total_ms": 8.742477
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x80_64x8_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 448,
+      "total_ms": 8.639813
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x160_64x4_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 33,
+      "total_ms": 8.613436
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x16_64x8_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 164,
+      "total_ms": 8.579812
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x72_64x8_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 448,
+      "total_ms": 8.512279
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x136_64x8_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 448,
+      "total_ms": 8.476186
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_256x136_64x4_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 33,
+      "total_ms": 8.395467
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x64_64x8_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 448,
+      "total_ms": 8.359357
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x104_64x5_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 33,
+      "total_ms": 8.312365
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_256x152_64x4_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 32,
+      "total_ms": 8.262967
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native::index_kernel_impl<at::native::OpaqueType<(int)4>>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>)::[lambda(char *, const char *, long) (instance 1)]>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>, const T1 &, bool)::[lambda(int) (instance 1)]>(long, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 2130,
+      "total_ms": 8.244842
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x112_64x5_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 32,
+      "total_ms": 8.105348
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::MulFunctor<float>>, std::array<char *, (unsigned long)3>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4698,
+      "total_ms": 8.065653
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::AUnaryFunctor<int, int, bool, at::native::<unnamed>::CompareEqFunctor<int>>, std::array<char *, (unsigned long)2>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4600,
+      "total_ms": 7.818236
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_128x80_64x8_4x2_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 432,
+      "total_ms": 7.611863
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x40_64x16_4x2_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 648,
+      "total_ms": 7.583776
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_128x72_64x8_4x2_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 432,
+      "total_ms": 7.554781
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x136_64x8_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 432,
+      "total_ms": 7.479863
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_112x64_64x9_4x2_v_bz_TNN",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 432,
+      "total_ms": 7.360792
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<int, at::native::func_wrapper_t<int, at::native::MaxNanFunctor<int>>, unsigned int, int, (int)4, (int)4>>(T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 2300,
+      "total_ms": 7.341104
+    },
+    {
+      "location": "interstice",
+      "name": "triton_poi_fused__softmax__to_copy_bitwise_not_exp_expand_masked_fill_scatter_sub_unsqueeze_view_1",
+      "coarse": "DUMMY_MOE",
+      "group": "dummy_moe",
+      "rule_index": 23,
+      "count": 4698,
+      "total_ms": 7.154374
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x112_64x7_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 336,
+      "total_ms": 7.013199
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x80_64x11_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 784,
+      "total_ms": 6.780494
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x24_64x7_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 128,
+      "total_ms": 6.690649
+    },
+    {
+      "location": "step",
+      "name": "triton_red_fused__to_copy_add_embedding_mean_mul_pow_rsqrt_0",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 2130,
+      "total_ms": 6.663761
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x88_64x7_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 336,
+      "total_ms": 6.621341
+    },
+    {
+      "location": "step",
+      "name": "triton_red_fused__to_copy_add_mean_mul_pow_rsqrt_2",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 2130,
+      "total_ms": 6.596725
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x168_64x7_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 336,
+      "total_ms": 6.596603
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x56_64x14_4x2_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 540,
+      "total_ms": 6.582021
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x152_64x7_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 336,
+      "total_ms": 6.511846
+    },
+    {
+      "location": "step",
+      "name": "triton_poi_fused_add_cat_index_select_mul_split_split_with_sizes_sub_unsqueeze_view_1",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 2130,
+      "total_ms": 6.465389
+    },
+    {
+      "location": "interstice",
+      "name": "triton_poi_fused__to_copy_2",
+      "coarse": "DUMMY_MOE",
+      "group": "dummy_moe",
+      "rule_index": 23,
+      "count": 4698,
+      "total_ms": 6.351499
+    },
+    {
+      "location": "interstice",
+      "name": "triton_poi_fused__to_copy_3",
+      "coarse": "DUMMY_MOE",
+      "group": "dummy_moe",
+      "rule_index": 23,
+      "count": 4698,
+      "total_ms": 6.333323
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_128x32_64x10_4x2_h_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 432,
+      "total_ms": 6.080073
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_128x112_64x7_4x2_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 324,
+      "total_ms": 6.062054
+    },
+    {
+      "location": "step",
+      "name": "triton_poi_fused_add_cat_index_select_mul_split_split_with_sizes_sub_unsqueeze_view_3",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 2130,
+      "total_ms": 5.997642
+    },
+    {
+      "location": "interstice",
+      "name": "flash::prepare_varlen_num_blocks_kernel(int, int, int, const int *, const int *, const int *, const int *, const int *, const int *, int, int, int, int, int, cutlass::FastDivmod, cutlass::FastDivmod, int *, int *, bool)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 27,
+      "count": 2300,
+      "total_ms": 5.971938
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_128x88_64x7_4x2_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 324,
+      "total_ms": 5.806507
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x168_64x7_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 324,
+      "total_ms": 5.758904
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x152_64x7_4x1_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 324,
+      "total_ms": 5.730603
+    },
+    {
+      "location": "step",
+      "name": "triton_red_fused__to_copy_add_mean_mul_pow_rsqrt_0",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 2130,
+      "total_ms": 5.631388
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x64_64x13_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 580,
+      "total_ms": 5.529402
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x8_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 174,
+      "total_ms": 4.880252
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::<unnamed>::where_kernel_impl(at::TensorIterator &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 7)]::operator ()() const::[lambda(bool, int, int) (instance 1)], std::array<char *, (unsigned long)4>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 2130,
+      "total_ms": 4.794904
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 3)]::operator ()() const::[lambda(int) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 2130,
+      "total_ms": 4.711799
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x112_64x9_4x2_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 324,
+      "total_ms": 4.710579
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x16_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 164,
+      "total_ms": 4.662234
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_gather_kernel<(int)16, long>(char *, char *, T2 *, int, long, long, long, long, bool)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 2116,
+      "total_ms": 4.662104
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<int>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 2848,
+      "total_ms": 4.353673
+    },
+    {
+      "location": "combine",
+      "name": "nvjet_tst_64x80_64x11_4x2_v_bz_TNT",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 10,
+      "count": 324,
+      "total_ms": 4.236235
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x32_64x7_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 80,
+      "total_ms": 4.17602
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_256x112_64x4_4x2_h_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 14,
+      "total_ms": 3.789395
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_48x64_64x15_4x2_v_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 448,
+      "total_ms": 3.717299
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x24_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 128,
+      "total_ms": 3.700364
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::unrolled_elementwise_kernel<at::native::CUDAFunctorOnSelf_add<int>, std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithoutCast, at::native::memory::StoreWithoutCast>(int, T1, T2, T4, T5, T6, T7)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 2126,
+      "total_ms": 3.106337
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x104_64x10_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 336,
+      "total_ms": 3.093512
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x88_64x11_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 336,
+      "total_ms": 2.978067
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x40_64x7_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 56,
+      "total_ms": 2.948677
+    },
+    {
+      "location": "step",
+      "name": "void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16, float, __nv_bfloat16, (bool)0, float, __nv_bfloat16, __nv_bfloat16, (bool)1, (bool)0, (bool)0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1006,
+      "total_ms": 2.674371
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x56_64x6_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 48,
+      "total_ms": 2.548061
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_128x232_64x4_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 9,
+      "total_ms": 2.52457
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_128x216_64x4_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 9,
+      "total_ms": 2.482532
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x32_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 80,
+      "total_ms": 2.337469
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x64_64x6_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 40,
+      "total_ms": 2.125842
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x48_64x7_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 40,
+      "total_ms": 2.111095
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x128_64x5_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 36,
+      "total_ms": 1.990202
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x144_64x5_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 32,
+      "total_ms": 1.788343
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x88_64x6_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 32,
+      "total_ms": 1.726257
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x80_64x6_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 32,
+      "total_ms": 1.724886
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_128x224_64x4_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 6,
+      "total_ms": 1.667855
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x40_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 56,
+      "total_ms": 1.650546
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x160_64x4_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 28,
+      "total_ms": 1.5797
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x56_64x14_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 48,
+      "total_ms": 1.446254
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x208_64x4_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 24,
+      "total_ms": 1.394957
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::unrolled_elementwise_kernel<at::native::FillFunctor<int>, std::array<char *, (unsigned long)1>, (int)4, TrivialOffsetCalculator<(int)0, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithoutCast, at::native::memory::StoreWithoutCast>(int, T1, T2, T4, T5, T6, T7)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 1066,
+      "total_ms": 1.380074
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x176_64x4_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 24,
+      "total_ms": 1.356979
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x96_64x5_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 24,
+      "total_ms": 1.316818
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x72_64x6_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 24,
+      "total_ms": 1.282346
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x64_64x13_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 40,
+      "total_ms": 1.214193
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x48_64x15_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 40,
+      "total_ms": 1.197072
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x192_64x4_2x1_v_bz_coopB_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 20,
+      "total_ms": 1.13963
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x104_64x5_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 20,
+      "total_ms": 1.097877
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x112_64x5_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 20,
+      "total_ms": 1.0948
+    },
+    {
+      "location": "interstice",
+      "name": "memset",
+      "coarse": "NON_MOE",
+      "group": "memcpy_other",
+      "rule_index": 24,
+      "count": 1268,
+      "total_ms": 1.078763
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::FillFunctor<int>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 686,
+      "total_ms": 1.002384
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x88_64x11_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 32,
+      "total_ms": 0.994955
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x80_64x11_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 32,
+      "total_ms": 0.989803
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::unrolled_elementwise_kernel<at::native::FillFunctor<long>, std::array<char *, (unsigned long)1>, (int)4, TrivialOffsetCalculator<(int)0, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithoutCast, at::native::memory::StoreWithoutCast>(int, T1, T2, T4, T5, T6, T7)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 700,
+      "total_ms": 0.90721
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native::index_kernel_impl<at::native::OpaqueType<(int)2>>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>)::[lambda(char *, const char *, long) (instance 1)]>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>, const T1 &, bool)::[lambda(int) (instance 1)]>(long, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 188,
+      "total_ms": 0.846156
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::FillFunctor<long>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 534,
+      "total_ms": 0.781062
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x96_64x10_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 24,
+      "total_ms": 0.745129
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x72_64x12_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 24,
+      "total_ms": 0.737196
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x120_64x9_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 20,
+      "total_ms": 0.642569
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x112_64x9_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 20,
+      "total_ms": 0.633192
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x104_64x10_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 20,
+      "total_ms": 0.628679
+    },
+    {
+      "location": "interstice",
+      "name": "triton_red_fused__to_copy_add_embedding_mean_mul_pow_rsqrt_0",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 174,
+      "total_ms": 0.5586
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x80_64x8_4x2_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 16,
+      "total_ms": 0.539204
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x144_64x8_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 16,
+      "total_ms": 0.527139
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x136_64x8_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 16,
+      "total_ms": 0.526405
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_96x64_64x10_4x2_v_bz_splitK_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 16,
+      "total_ms": 0.518053
+    },
+    {
+      "location": "step",
+      "name": "void at::native::sbtopk::gatherTopK<c10::BFloat16, unsigned int, (int)1, (bool)0>(at::cuda::detail::TensorInfo<const T1, T2>, T2, T2, bool, T2, T2, at::cuda::detail::TensorInfo<T1, T2>, T2, at::cuda::detail::TensorInfo<long, T2>, T2, T1 *)",
+      "coarse": "OTHER_MOE",
+      "group": "moe_routing",
+      "rule_index": 13,
+      "count": 108,
+      "total_ms": 0.47562
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_192x112_64x5_1x2_h_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 8,
+      "total_ms": 0.474112
+    },
+    {
+      "location": "interstice",
+      "name": "triton_red_fused__to_copy_add_mean_mul_pow_rsqrt_2",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 174,
+      "total_ms": 0.445159
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x208_64x6_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 12,
+      "total_ms": 0.43277
+    },
+    {
+      "location": "interstice",
+      "name": "triton_red_fused__to_copy_add_mean_mul_pow_rsqrt_0",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 174,
+      "total_ms": 0.431523
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x176_64x7_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 12,
+      "total_ms": 0.41527
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x152_64x7_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 12,
+      "total_ms": 0.404549
+    },
+    {
+      "location": "interstice",
+      "name": "triton_poi_fused_add_cat_index_select_mul_split_split_with_sizes_sub_unsqueeze_view_1",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 174,
+      "total_ms": 0.39169
+    },
+    {
+      "location": "interstice",
+      "name": "triton_poi_fused_add_cat_index_select_mul_split_split_with_sizes_sub_unsqueeze_view_3",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 174,
+      "total_ms": 0.382663
+    },
+    {
+      "location": "interstice",
+      "name": "triton_poi_fused_mul_silu_slice_1",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 174,
+      "total_ms": 0.317092
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x80_64x8_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 4,
+      "total_ms": 0.142688
+    },
+    {
+      "location": "combine",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::<unnamed>::silu_kernel(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 6)]::operator ()() const::[lambda(c10::BFloat16) (instance 1)], std::array<char *, (unsigned long)2>>(int, T2, T3)",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 11,
+      "count": 54,
+      "total_ms": 0.122465
+    },
+    {
+      "location": "combine",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::MulFunctor<float>>, std::array<char *, (unsigned long)3>>(int, T2, T3)",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert",
+      "rule_index": 11,
+      "count": 54,
+      "total_ms": 0.092385
+    }
+  ],
+  "diagnostics": {
+    "by_node": {
+      "node00-ranks000-003": {
+        "instrumentation": {
+          "pid527283.tid527283": {
+            "steps": 534,
+            "sidecar_stage_copy_ms_per_step": 0.0,
+            "sidecar_share_of_step_wall": 0.0,
+            "profiler_overhead_in_trace_fraction": 0.000311315742346725,
+            "profiler_overhead_ms_in_window": 20.625412,
+            "profiler_overhead_events": 46
+          },
+          "pid527292.tid527292": {
+            "steps": 532,
+            "sidecar_stage_copy_ms_per_step": 0.0,
+            "sidecar_share_of_step_wall": 0.0,
+            "profiler_overhead_in_trace_fraction": 0.0002722144508799606,
+            "profiler_overhead_ms_in_window": 18.024574,
+            "profiler_overhead_events": 38
+          },
+          "pid527297.tid527297": {
+            "steps": 532,
+            "sidecar_stage_copy_ms_per_step": 0.0,
+            "sidecar_share_of_step_wall": 0.0,
+            "profiler_overhead_in_trace_fraction": 0.00019746303435307354,
+            "profiler_overhead_ms_in_window": 13.074914,
+            "profiler_overhead_events": 37
+          },
+          "pid527313.tid527313": {
+            "steps": 532,
+            "sidecar_stage_copy_ms_per_step": 0.0,
+            "sidecar_share_of_step_wall": 0.0,
+            "profiler_overhead_in_trace_fraction": 0.0002079323556022274,
+            "profiler_overhead_ms_in_window": 13.768136,
+            "profiler_overhead_events": 37
+          }
+        },
+        "sqlite_path": "/home/yizhan/vllm-moe-routing/experiments/full-results/profiling-ll/laser-load/deepseek-gsm8k-deepep-ll-n1x4-dp4-bpr256-m16/replay_base_r/trace.node00-ranks000-003.replay-base-r.20260908T111541.411661Z.pid527152.sqlite",
+        "total_gpu_op_ms": 299531.408789,
+        "attributed_ms": 256031.670356,
+        "unattributed_fraction": 0.14522596681552913,
+        "dropped_no_api_ops": 0,
+        "dropped_no_api_ms": 0.0,
+        "skipped_other_thread_ops": 0,
+        "skipped_other_thread_ms": 0.0,
+        "rule_fallback_ops": 0,
+        "rule_fallback_ms": 0.0,
+        "rule_default_ops": 166394,
+        "rule_default_ms": 2952.251126,
+        "rule_default_top": [
+          {
+            "location": "compute",
+            "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+            "count": 57510,
+            "total_ms": 1082.956231
+          },
+          {
+            "location": "interstice",
+            "name": "void vllm::act_and_mul_kernel<c10::BFloat16, &vllm::silu_kernel<c10::BFloat16>, (bool)1>(T1 *, const T1 *, int)",
+            "count": 4698,
+            "total_ms": 674.488137
+          },
+          {
+            "location": "interstice",
+            "name": "nvjet_tst_64x8_64x16_4x1_v_bz_TNT",
+            "count": 14442,
+            "total_ms": 206.94406
+          },
+          {
+            "location": "interstice",
+            "name": "nvjet_tst_320x128_64x3_1x2_h_bz_coopB_TNT",
+            "count": 521,
+            "total_ms": 148.409162
+          },
+          {
+            "location": "interstice",
+            "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)]::operator ()() const::[lambda(float) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+            "count": 2130,
+            "total_ms": 110.187236
+          },
+          {
+            "location": "interstice",
+            "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+            "count": 9396,
+            "total_ms": 93.831783
+          },
+          {
+            "location": "interstice",
+            "name": "nvjet_tst_64x8_64x16_4x1_v_bz_splitK_TNT",
+            "count": 4872,
+            "total_ms": 53.719873
+          },
+          {
+            "location": "interstice",
+            "name": "nvjet_tst_512x8_64x3_2x1_v_bz_TNT",
+            "count": 231,
+            "total_ms": 53.098147
+          },
+          {
+            "location": "interstice",
+            "name": "nvjet_tst_512x16_64x3_2x1_v_bz_TNT",
+            "count": 173,
+            "total_ms": 40.376045
+          },
+          {
+            "location": "interstice",
+            "name": "nvjet_tst_512x24_64x3_2x1_v_bz_TNT",
+            "count": 126,
+            "total_ms": 29.823656
+          }
+        ],
+        "graph_ops": 2013520,
+        "graph_ops_labelled": 767232,
+        "graph_label_coverage": 0.38104016846120226,
+        "step_window_overlaps": {
+          "pid527283.tid527283": 0,
+          "pid527292.tid527292": 0,
+          "pid527297.tid527297": 0,
+          "pid527313.tid527313": 0
+        },
+        "assertion_errors": []
+      }
+    }
+  },
+  "diagnostics_by_node": {
+    "node00-ranks000-003": {
+      "instrumentation": {
+        "pid527283.tid527283": {
+          "steps": 534,
+          "sidecar_stage_copy_ms_per_step": 0.0,
+          "sidecar_share_of_step_wall": 0.0,
+          "profiler_overhead_in_trace_fraction": 0.000311315742346725,
+          "profiler_overhead_ms_in_window": 20.625412,
+          "profiler_overhead_events": 46
+        },
+        "pid527292.tid527292": {
+          "steps": 532,
+          "sidecar_stage_copy_ms_per_step": 0.0,
+          "sidecar_share_of_step_wall": 0.0,
+          "profiler_overhead_in_trace_fraction": 0.0002722144508799606,
+          "profiler_overhead_ms_in_window": 18.024574,
+          "profiler_overhead_events": 38
+        },
+        "pid527297.tid527297": {
+          "steps": 532,
+          "sidecar_stage_copy_ms_per_step": 0.0,
+          "sidecar_share_of_step_wall": 0.0,
+          "profiler_overhead_in_trace_fraction": 0.00019746303435307354,
+          "profiler_overhead_ms_in_window": 13.074914,
+          "profiler_overhead_events": 37
+        },
+        "pid527313.tid527313": {
+          "steps": 532,
+          "sidecar_stage_copy_ms_per_step": 0.0,
+          "sidecar_share_of_step_wall": 0.0,
+          "profiler_overhead_in_trace_fraction": 0.0002079323556022274,
+          "profiler_overhead_ms_in_window": 13.768136,
+          "profiler_overhead_events": 37
+        }
+      },
+      "sqlite_path": "/home/yizhan/vllm-moe-routing/experiments/full-results/profiling-ll/laser-load/deepseek-gsm8k-deepep-ll-n1x4-dp4-bpr256-m16/replay_base_r/trace.node00-ranks000-003.replay-base-r.20260908T111541.411661Z.pid527152.sqlite",
+      "total_gpu_op_ms": 299531.408789,
+      "attributed_ms": 256031.670356,
+      "unattributed_fraction": 0.14522596681552913,
+      "dropped_no_api_ops": 0,
+      "dropped_no_api_ms": 0.0,
+      "skipped_other_thread_ops": 0,
+      "skipped_other_thread_ms": 0.0,
+      "rule_fallback_ops": 0,
+      "rule_fallback_ms": 0.0,
+      "rule_default_ops": 166394,
+      "rule_default_ms": 2952.251126,
+      "rule_default_top": [
+        {
+          "location": "compute",
+          "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+          "count": 57510,
+          "total_ms": 1082.956231
+        },
+        {
+          "location": "interstice",
+          "name": "void vllm::act_and_mul_kernel<c10::BFloat16, &vllm::silu_kernel<c10::BFloat16>, (bool)1>(T1 *, const T1 *, int)",
+          "count": 4698,
+          "total_ms": 674.488137
+        },
+        {
+          "location": "interstice",
+          "name": "nvjet_tst_64x8_64x16_4x1_v_bz_TNT",
+          "count": 14442,
+          "total_ms": 206.94406
+        },
+        {
+          "location": "interstice",
+          "name": "nvjet_tst_320x128_64x3_1x2_h_bz_coopB_TNT",
+          "count": 521,
+          "total_ms": 148.409162
+        },
+        {
+          "location": "interstice",
+          "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)]::operator ()() const::[lambda(float) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+          "count": 2130,
+          "total_ms": 110.187236
+        },
+        {
+          "location": "interstice",
+          "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+          "count": 9396,
+          "total_ms": 93.831783
+        },
+        {
+          "location": "interstice",
+          "name": "nvjet_tst_64x8_64x16_4x1_v_bz_splitK_TNT",
+          "count": 4872,
+          "total_ms": 53.719873
+        },
+        {
+          "location": "interstice",
+          "name": "nvjet_tst_512x8_64x3_2x1_v_bz_TNT",
+          "count": 231,
+          "total_ms": 53.098147
+        },
+        {
+          "location": "interstice",
+          "name": "nvjet_tst_512x16_64x3_2x1_v_bz_TNT",
+          "count": 173,
+          "total_ms": 40.376045
+        },
+        {
+          "location": "interstice",
+          "name": "nvjet_tst_512x24_64x3_2x1_v_bz_TNT",
+          "count": 126,
+          "total_ms": 29.823656
+        }
+      ],
+      "graph_ops": 2013520,
+      "graph_ops_labelled": 767232,
+      "graph_label_coverage": 0.38104016846120226,
+      "step_window_overlaps": {
+        "pid527283.tid527283": 0,
+        "pid527292.tid527292": 0,
+        "pid527297.tid527297": 0,
+        "pid527313.tid527313": 0
+      },
+      "assertion_errors": []
+    }
+  }
+}

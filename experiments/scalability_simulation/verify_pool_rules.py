@@ -26,7 +26,12 @@ sys.path.insert(0, str(REPO))
 
 import kernel_replay_core as core  # noqa: E402
 from kernel_driver import run_laser_routing, trace_scoring_func  # noqa: E402
-from simulate_from_scores import MODEL_SPECS, ScoreTrace, native_topk_ids  # noqa: E402
+from simulate_from_scores import (  # noqa: E402
+    DEFAULT_TRACES,
+    MODEL_SPECS,
+    ScoreTrace,
+    native_topk_ids,
+)
 
 # One entry per lm-eval arm, named after its results directory so the cut here
 # and the accuracy there refer to the same configuration. This is the source for
@@ -66,7 +71,7 @@ ARMS = {
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--trace-dir", type=Path, default=HERE / "score_traces" / "humaneval"
+        "--trace-dir", type=Path, default=DEFAULT_TRACES
     )
     parser.add_argument("--phase", choices=("prefill", "decode", "all"),
                         default="prefill",

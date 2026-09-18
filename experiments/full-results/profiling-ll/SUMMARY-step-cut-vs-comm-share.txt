@@ -1,0 +1,23 @@
+Step cut vs comm share -- gsm8k, largest m, DP4+EP deepep_low_latency, t_fix 0.3
+all deltas as % of the top-k baseline decode step; cleanest direction per cell
+
+cell                   gate    comm share |  comm cut  routing     pred  obs step |  captured    disp    comb
+comm/mixtral-bs256     ok           68.7% |   -17.42%   +0.59%  -16.83%   -16.55% |    -25.3%  -27.0%  -24.4%
+comm/mixtral-bs512     ok           71.1% |   -18.25%   +0.33%  -17.91%   -17.74% |    -25.7%  -27.8%  -24.5%
+load/mixtral-bs256     ok           68.8% |    -3.30%   +0.97%   -2.33%    -1.99% |     -4.8%   -2.2%   -6.2%
+load/mixtral-bs512     ok           71.0% |    -3.09%   +0.56%   -2.53%    -2.33% |     -4.3%   -2.3%   -5.5%
+                       (mixtral: 8/top-2 experts)
+comm/deepseek-bs256    ok           62.8% |   -11.86%   +0.65%  -11.21%   -11.08% |    -18.9%  -23.1%  -16.6%
+comm/deepseek-bs512    benign       64.2% |   -12.18%   +0.40%  -11.78%   -11.86% |    -19.0%  -20.4%  -18.1%
+load/deepseek-bs256    ok           60.2% |    -1.65%   +0.82%   -0.83%    -0.82% |     -2.7%   +0.2%   -4.4%
+load/deepseek-bs512    ok           62.1% |    -1.90%   +0.44%   -1.47%    -1.45% |     -3.1%   -0.5%   -4.6%
+                       (deepseek: 64/top-6 experts)
+comm/qwen-bs256        ok           73.6% |   -13.66%   +0.78%  -12.88%   -12.33% |    -18.6%  -21.5%  -17.1%
+comm/qwen-bs512        ok           75.9% |   -14.88%   +0.45%  -14.43%   -14.32% |    -19.6%  -22.3%  -18.2%
+load/qwen-bs256        ok           73.6% |    -7.53%   +1.92%   -5.61%    -5.02% |    -10.2%   -1.3%  -14.8%
+load/qwen-bs512        ok           75.9% |    -8.01%   +1.11%   -6.91%    -6.79% |    -10.6%   -2.0%  -15.1%
+                       (qwen: 128/top-8 experts)
+
+  comm share = comm_only / step_wall in the top-k baseline
+  captured   = comm cut as % of the baseline's OWN comm time
+  pred       = comm cut + routing; compare to obs step

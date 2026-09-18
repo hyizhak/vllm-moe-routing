@@ -33,7 +33,12 @@ sys.path.insert(0, str(REPO))
 
 import kernel_replay_core as core  # noqa: E402
 from kernel_driver import run_laser_routing, trace_scoring_func  # noqa: E402
-from simulate_from_scores import MODEL_SPECS, ScoreTrace, native_topk_ids  # noqa: E402
+from simulate_from_scores import (  # noqa: E402
+    DEFAULT_TRACES,
+    MODEL_SPECS,
+    ScoreTrace,
+    native_topk_ids,
+)
 
 NODE_COUNTS = (2, 4, 8)
 GPUS_PER_NODE = (2, 4, 8, 16)
@@ -44,7 +49,7 @@ POOL_SWEEP_M = (8, 12, 16, 22, 26, 30)
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--trace-dir", type=Path, default=HERE / "score_traces" / "humaneval"
+        "--trace-dir", type=Path, default=DEFAULT_TRACES
     )
     parser.add_argument(
         "--out-dir", type=Path, default=HERE / "results" / "hier_locality_scaling"

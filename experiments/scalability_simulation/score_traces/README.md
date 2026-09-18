@@ -13,6 +13,15 @@ the profiling-ll-pb-ep8sim runs, rebuilt from the deterministic builder in
 run_controlled_ab.py and verified against the hashes recorded in their
 `worker_meta.rank*.json`).
 
+**`humaneval-bs256` is the simulator default** (`simulate_from_scores.DEFAULT_TRACES`,
+which every sweep's `--trace-dir` now defaults to). It is the serving-matched
+population: routing statistics are properties of the row population, and this is
+the population the serving-side figures are measured against. `humaneval` is
+still available as `PREFILL_TRACES` and via `--trace-dir` — reports whose numbers
+were published on it say so. The `kernel_optimization/` benchmarks are
+deliberately *not* repointed: their microsecond figures are only comparable
+against the capture they were measured on.
+
 Each capture directory holds:
 
 - `manifest.json` — model, dataset, prompt count, seed, capture scope.

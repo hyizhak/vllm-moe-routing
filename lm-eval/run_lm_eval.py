@@ -449,6 +449,15 @@ def run_evaluation(config_path="eval_config.yaml"):
 
             try:
                 # Run evaluation for a single task
+                # log_samples may be a bool (all tasks) or a list of task
+                # names. Per-task is the useful form: whole-run sample logging
+                # writes MMLU's ~14k prompt/response pairs into every result
+                # file, which is hundreds of MB we do not need.
+                _ls = eval_cfg.get("log_samples", False)
+                log_samples = (
+                    task_name in _ls if isinstance(_ls, (list, tuple, set))
+                    else bool(_ls)
+                )
                 results = simple_evaluate(
                     model=lm_instance,
                     tasks=[task_name],
@@ -457,7 +466,7 @@ def run_evaluation(config_path="eval_config.yaml"):
                     num_fewshot=eval_cfg.get("num_fewshot"),
                     apply_chat_template=apply_chat_template,
                     system_instruction=sys_prompt,
-                    log_samples=eval_cfg.get("log_samples", False),
+                    log_samples=log_samples,
                     confirm_run_unsafe_code=eval_cfg.get("confirm_run_unsafe_code", True),
                 )
 

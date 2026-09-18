@@ -54,8 +54,13 @@ C_TOPK = "#BBBBBB"
 C_LOAD = "#009E73"
 C_RULE = "#4A4A4A"
 
-RANKS = (2, 4, 8, 16)
-MODELS = ("deepseek", "qwen")
+# Mixtral stops at 8 ranks: with 8 routed experts, wider EP leaves ranks
+# without an expert to own.
+MODEL_RANKS = {
+    "deepseek": (2, 4, 8, 16),
+    "qwen": (2, 4, 8, 16),
+    "mixtral": (2, 4, 8),
+}
 
 
 def load_series() -> dict[tuple[str, str], dict[int, float]]:
@@ -90,11 +95,13 @@ def main() -> None:
         "axes.labelsize": 15,
     })
     series = load_series()
-    for model in MODELS:
-        topk = [series[(model, "topk")][r] for r in RANKS]
-        pb = [series[(model, "pb-only")][r] for r in RANKS]
+    for model, ranks in MODEL_RANKS.items():
+        if (model, "topk") not in series:
+            continue
+        topk = [series[(model, "topk")][r] for r in ranks]
+        pb = [series[(model, "pb-only")][r] for r in ranks]
         fig, ax = plt.subplots(figsize=(5.4, 5.4), layout="constrained")
-        xs = range(len(RANKS))
+        xs = range(len(ranks))
         width = 0.36
         bars_topk = ax.bar([x - width / 2 - 0.02 for x in xs], topk, width,
                            color=C_TOPK, label="TopK")
@@ -105,7 +112,7 @@ def main() -> None:
                          color=C_RULE)
         ax.axhline(1.0, color=C_RULE, linestyle=":", linewidth=1.2)
         ax.set_xticks(list(xs))
-        ax.set_xticklabels([str(r) for r in RANKS])
+        ax.set_xticklabels([str(r) for r in ranks])
         ax.set_xlabel("EP ranks")
         ax.set_ylabel("$I_\\mathrm{agg}$ (max / mean rank load)")
         ax.set_ylim(0.5, 2.0)
