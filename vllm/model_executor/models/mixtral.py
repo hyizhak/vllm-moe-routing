@@ -43,6 +43,8 @@ from vllm.distributed import (
 from vllm.model_executor.layers.fused_moe import FusedMoE, LaserMoE, LaserConfig
 from vllm.model_executor.layers.fused_moe.laser_model_config import (
     laser_config_for_layer, parse_laser_configs)
+from vllm.model_executor.layers.fused_moe.baseline_routing import (
+    resolve_baseline_routing)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
@@ -130,6 +132,17 @@ class MixtralMoE(nn.Module):
         )
 
         self.laser_config = laser_config
+        # Research baselines (Ada-K / SERE) plug in as custom routing; the
+        # resolver enforces mutual exclusion with LASER and EPLB.
+        baseline_router, top_k = resolve_baseline_routing(
+            prefix=prefix,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            top_k=top_k,
+            renormalize=True,
+            laser_active=bool(self.laser_config),
+            enable_eplb=self.enable_eplb,
+        )
 
         if self.laser_config:
             self.experts = LaserMoE(
@@ -149,6 +162,10 @@ class MixtralMoE(nn.Module):
                 laser_config=self.laser_config,
             )
         else:
+            routing_kwargs = {}
+            if baseline_router is not None:
+                self.baseline_router = baseline_router
+                routing_kwargs["custom_routing_function"] = baseline_router
             self.experts = FusedMoE(
                 num_experts=num_experts,
                 top_k=top_k,
@@ -163,6 +180,7 @@ class MixtralMoE(nn.Module):
                 prefix=f"{prefix}.experts",
                 enable_eplb=self.enable_eplb,
                 num_redundant_experts=self.n_redundant_experts,
+                **routing_kwargs,
             )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:

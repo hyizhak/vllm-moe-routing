@@ -33,6 +33,8 @@ from vllm.distributed import (
 from vllm.distributed.utils import split_tensor_along_last_dim
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoE
+from vllm.model_executor.layers.fused_moe.baseline_routing import (
+    resolve_baseline_routing)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
@@ -89,6 +91,19 @@ class OlmoeMoE(nn.Module):
             hidden_size, num_experts, bias=False, quant_config=None
         )
 
+        # Research baselines (Ada-K / SERE) plug in as custom routing.
+        routing_kwargs = {}
+        baseline_router, top_k = resolve_baseline_routing(
+            prefix=prefix,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            top_k=top_k,
+            renormalize=False,
+        )
+        if baseline_router is not None:
+            self.baseline_router = baseline_router
+            routing_kwargs["custom_routing_function"] = baseline_router
+
         self.experts = FusedMoE(
             num_experts=num_experts,
             top_k=top_k,
@@ -99,6 +114,7 @@ class OlmoeMoE(nn.Module):
             quant_config=quant_config,
             tp_size=tp_size,
             prefix=f"{prefix}.experts",
+            **routing_kwargs,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:

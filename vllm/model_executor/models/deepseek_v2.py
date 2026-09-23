@@ -53,6 +53,8 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import SharedFusedMoE, SharedLaserMoE, LaserConfig
 from vllm.model_executor.layers.fused_moe.laser_model_config import (
     laser_config_for_layer, parse_laser_configs)
+from vllm.model_executor.layers.fused_moe.baseline_routing import (
+    resolve_baseline_routing)
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -353,6 +355,14 @@ class DeepseekV2MoE(nn.Module):
         self.laser_config = laser_config
 
         if self.laser_config:
+            resolve_baseline_routing(
+                prefix=prefix,
+                num_experts=config.n_routed_experts,
+                hidden_size=config.hidden_size,
+                top_k=config.num_experts_per_tok,
+                renormalize=config.norm_topk_prob,
+                laser_active=True,
+            )
             if os.environ.get("VLLM_DEEPSEEK_GROUPED_TOPK"):
                 logger.warning_once(
                     "VLLM_DEEPSEEK_GROUPED_TOPK is ignored on the LASER arm; "
@@ -417,11 +427,38 @@ class DeepseekV2MoE(nn.Module):
                     "Imposing grouped top-k via VLLM_DEEPSEEK_GROUPED_TOPK: "
                     f"n_group={num_expert_group} topk_group={topk_group}"
                 )
+            moe_top_k = config.num_experts_per_tok
+            use_grouped_topk = (
+                num_expert_group > 1
+                or os.environ.get("VLLM_DEEPSEEK_FORCE_GROUPED_TOPK") == "1"
+            )
+            routing_kwargs = {}
+            # Research baselines (Ada-K / SERE) over a plain softmax router
+            # (deepseek-moe V1, V2-Lite); grouped / noaux-tc gates are out of
+            # scope for both papers.
+            baseline_router, moe_top_k = resolve_baseline_routing(
+                prefix=prefix,
+                num_experts=config.n_routed_experts,
+                hidden_size=config.hidden_size,
+                top_k=config.num_experts_per_tok,
+                renormalize=config.norm_topk_prob,
+                laser_active=False,
+                enable_eplb=self.enable_eplb,
+            )
+            if baseline_router is not None:
+                if (num_expert_group > 1 or e_score_correction_bias is not None
+                        or getattr(config, "scoring_func", "softmax") != "softmax"):
+                    raise NotImplementedError(
+                        "Ada-K/SERE routing needs a softmax router without "
+                        "expert groups or score-correction bias")
+                self.baseline_router = baseline_router
+                use_grouped_topk = False
+                routing_kwargs["custom_routing_function"] = baseline_router
             self.experts = DeepseekSharedFusedMoE(
                 shared_experts=self.shared_experts,
                 gate=self.gate,
                 num_experts=config.n_routed_experts,
-                top_k=config.num_experts_per_tok,
+                top_k=moe_top_k,
                 hidden_size=config.hidden_size,
                 intermediate_size=config.moe_intermediate_size,
                 reduce_results=False,
@@ -436,8 +473,7 @@ class DeepseekV2MoE(nn.Module):
                 # VLLM_DEEPSEEK_GROUPED_TOPK="<n_group>,<topk_group>" imposes
                 # real groups on a group-less checkpoint
                 # (see _grouped_topk_override).
-                use_grouped_topk=num_expert_group > 1
-                or os.environ.get("VLLM_DEEPSEEK_FORCE_GROUPED_TOPK") == "1",
+                use_grouped_topk=use_grouped_topk,
                 num_expert_group=num_expert_group,
                 topk_group=topk_group,
                 prefix=f"{prefix}.experts",
@@ -454,6 +490,7 @@ class DeepseekV2MoE(nn.Module):
                 n_shared_experts=config.n_shared_experts
                 if self.is_fusion_moe_shared_experts_enabled
                 else None,
+                **routing_kwargs,
             )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:

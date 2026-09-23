@@ -1,0 +1,28 @@
+# Mixtral-8x7B-Instruct (FP8 checkpoint served by vLLM): 32 MoE layers, 8 experts, top-2.
+# The HF side decompresses the compressed-tensors FP8 weights to bf16 (~93 GB),
+# so the model is split across both GPUs.
+model:
+  name_or_path: neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8
+  dtype: bfloat16
+  device_map: auto
+  decompress_quantized: true
+  attn_implementation: sdpa
+data:
+  num_samples: 10000
+  max_length: 2048
+  loss_on: all
+warm_start:
+  mode: p
+  p: null
+  batch_size: 64
+  micro_batch_size: 8
+ppo:
+  batch_size: 64
+  micro_batch_size: 8
+  ppo_epochs: 2
+  clip_eps: 0.2
+  gamma: 1.0
+  reg_coef: 3.0e-3
+  buffer_device: cpu
+  save_every: 20     # checkpoint the ppo/ dir every 20 batches
+output_dir: baselines/ada_k/runs/mixtral_8x7b

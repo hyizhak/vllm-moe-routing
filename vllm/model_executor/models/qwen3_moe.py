@@ -45,6 +45,8 @@ from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fused_moe import FusedMoE, LaserMoE, LaserConfig
 from vllm.model_executor.layers.fused_moe.laser_model_config import (
     laser_config_for_layer, parse_laser_configs)
+from vllm.model_executor.layers.fused_moe.baseline_routing import (
+    resolve_baseline_routing)
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -164,6 +166,17 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         )
 
         self.laser_config = laser_config
+        # Research baselines (Ada-K / SERE) plug in as custom routing; the
+        # resolver enforces mutual exclusion with LASER and EPLB.
+        baseline_router, moe_top_k = resolve_baseline_routing(
+            prefix=prefix,
+            num_experts=self.n_routed_experts,
+            hidden_size=config.hidden_size,
+            top_k=config.num_experts_per_tok,
+            renormalize=config.norm_topk_prob,
+            laser_active=bool(self.laser_config),
+            enable_eplb=self.enable_eplb,
+        )
 
         if self.laser_config:
             self.experts = LaserMoE(
@@ -182,9 +195,13 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
                 laser_config=self.laser_config,
             )
         else:
+            routing_kwargs = {}
+            if baseline_router is not None:
+                self.baseline_router = baseline_router
+                routing_kwargs["custom_routing_function"] = baseline_router
             self.experts = FusedMoE(
                 num_experts=self.n_routed_experts,
-                top_k=config.num_experts_per_tok,
+                top_k=moe_top_k,
                 hidden_size=config.hidden_size,
                 intermediate_size=config.moe_intermediate_size,
                 reduce_results=True,
@@ -195,6 +212,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
                 num_redundant_experts=self.n_redundant_experts,
                 is_sequence_parallel=self.is_sequence_parallel,
                 routing_method_type=RoutingMethodType.Renormalize,
+                **routing_kwargs,
             )
 
         self.gate = ReplicatedLinear(

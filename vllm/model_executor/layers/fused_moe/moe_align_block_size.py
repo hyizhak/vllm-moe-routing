@@ -7,6 +7,46 @@ from vllm import _custom_ops as ops
 from vllm.triton_utils import triton
 from vllm.utils.math_utils import round_up
 
+# Routers that emit fewer than ``top_k`` assignments per token (the Ada-K
+# baseline) mark unused slots with expert id -1. The alignment kernel skips
+# negative ids, which leaves those slots' rows of the intermediate caches
+# uninitialised before ``moe_sum``. When enabled, such slots are instead
+# assigned to a virtual expert whose blocks the fused GEMM kernels zero-fill
+# (the same mechanism EP uses for experts that live on other ranks).
+_ROUTE_INVALID_SLOTS_TO_VIRTUAL_EXPERT = False
+_IDENTITY_EXPERT_MAPS: dict[tuple[int, torch.device], torch.Tensor] = {}
+
+
+def set_invalid_topk_slot_handling(enabled: bool) -> None:
+    """Toggle zero-filled handling of ``topk_ids == -1`` slots (process-wide)."""
+    global _ROUTE_INVALID_SLOTS_TO_VIRTUAL_EXPERT
+    _ROUTE_INVALID_SLOTS_TO_VIRTUAL_EXPERT = bool(enabled)
+
+
+def invalid_topk_slot_handling_enabled() -> bool:
+    return _ROUTE_INVALID_SLOTS_TO_VIRTUAL_EXPERT
+
+
+def route_invalid_slots_to_virtual_expert(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    expert_map: torch.Tensor | None,
+) -> tuple[torch.Tensor, int, torch.Tensor]:
+    """Remap ``-1`` slots onto expert ``num_experts`` and extend ``expert_map``
+    so that virtual expert maps to -1 (a zero-writing block)."""
+    virtual = num_experts
+    topk_ids = torch.where(topk_ids < 0, torch.full_like(topk_ids, virtual), topk_ids)
+    if expert_map is None:
+        key = (num_experts, topk_ids.device)
+        expert_map = _IDENTITY_EXPERT_MAPS.get(key)
+        if expert_map is None:
+            expert_map = torch.arange(
+                num_experts, dtype=torch.int32, device=topk_ids.device
+            )
+            _IDENTITY_EXPERT_MAPS[key] = expert_map
+    expert_map = torch.cat([expert_map, expert_map.new_full((1,), -1)])
+    return topk_ids, num_experts + 1, expert_map
+
 
 def moe_align_block_size(
     topk_ids: torch.Tensor,
@@ -64,6 +104,10 @@ def moe_align_block_size(
     - The padding ensures that the total number of tokens is now divisible
         by block_size for proper block matrix operations.
     """
+    if _ROUTE_INVALID_SLOTS_TO_VIRTUAL_EXPERT:
+        topk_ids, num_experts, expert_map = route_invalid_slots_to_virtual_expert(
+            topk_ids, num_experts, expert_map
+        )
     max_num_tokens_padded = topk_ids.numel() + num_experts * (block_size - 1)
     if pad_sorted_ids:
         max_num_tokens_padded = round_up(max_num_tokens_padded, block_size)

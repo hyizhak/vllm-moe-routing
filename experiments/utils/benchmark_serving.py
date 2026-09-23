@@ -958,7 +958,7 @@ async def benchmark(
     )
 
     steady = compute_steady_state_metrics(outputs, benchmark_start_time)
-    if steady:
+    if steady and "steady_window_s" in steady:
         print(
             "{:<40} {:<10.2f}".format(
                 "Steady-state window (s):", steady["steady_window_s"]
@@ -969,6 +969,14 @@ async def benchmark(
                 "Steady output throughput (tok/s):",
                 steady["steady_output_throughput"],
             )
+        )
+    elif steady:
+        # compute_steady_state_metrics found no plateau (the ramp consumed
+        # the whole send window) and returned only the validity flag plus its
+        # warning; report that instead of crashing the whole sweep.
+        print(
+            "Steady-state window: none -- "
+            + (steady.get("steady_state_warning") or "ramp-dominated run")
         )
     else:
         print("Steady-state window: unavailable (no per-request start times)")

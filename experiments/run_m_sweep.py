@@ -326,6 +326,72 @@ def topk_m_choices(args: argparse.Namespace, m_values: list[int]) -> int:
     return args.topk_m_value if args.topk_m_value is not None else m_values[0]
 
 
+# additional_config keys understood by
+# vllm/model_executor/layers/fused_moe/baseline_routing.py; a baseline arm
+# carries exactly one of them.
+BASELINE_CONFIG_KEYS = ("ada_k", "sere", "capacity_aware")
+
+
+def sanitize_baseline_tag(text: str) -> str:
+    """Arm-directory infix of a baseline arm: lower-case ``[a-z0-9._]``.
+
+    Hyphens are rewritten on purpose: summarize_serving_metrics.ARM_RE
+    splits ``<model>-baseline-<tag>-<parallelism>-results`` on them, and
+    the parallelism label itself contains hyphens (``dpep2-deepep-ht``).
+    """
+    cleaned = "".join(
+        ch.lower() if (ch.isalnum() or ch in "._") else "_" for ch in text
+    ).strip("._")
+    if not cleaned:
+        raise ValueError(f"--baseline-arm: empty tag from {text!r}")
+    return cleaned
+
+
+def parse_baseline_arms(
+    args: argparse.Namespace,
+) -> list[tuple[str, dict[str, Any]]]:
+    """``--baseline-arm TAG JSON`` -> [(tag, additional_config), ...].
+
+    Validates that each JSON block names exactly one baseline and makes
+    checkpoint paths absolute, because ``vllm serve`` runs with the repo
+    root as its working directory while this script runs from
+    ``experiments/``.
+    """
+    arms: list[tuple[str, dict[str, Any]]] = []
+    seen: set[str] = set()
+    for raw_tag, raw_json in args.baseline_arm or []:
+        try:
+            config = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"--baseline-arm {raw_tag}: JSON is invalid: {exc}"
+            ) from exc
+        if not isinstance(config, dict) or not config:
+            raise ValueError(
+                f"--baseline-arm {raw_tag}: JSON must be a non-empty object"
+            )
+        keys = sorted(config)
+        if len(keys) != 1 or keys[0] not in BASELINE_CONFIG_KEYS:
+            raise ValueError(
+                f"--baseline-arm {raw_tag}: the JSON must hold exactly one "
+                f"of {', '.join(BASELINE_CONFIG_KEYS)}, got {keys}"
+            )
+        block = config[keys[0]]
+        if isinstance(block, dict):
+            for path_key in ("allocator_path", "similarity_path"):
+                value = block.get(path_key)
+                if isinstance(value, str) and value:
+                    expanded = os.path.expanduser(value)
+                    if not os.path.isabs(expanded):
+                        block[path_key] = str((Path.cwd() / expanded).resolve())
+        tag = sanitize_baseline_tag(raw_tag)
+        if tag in seen:
+            raise ValueError(f"--baseline-arm: duplicate tag {tag!r}")
+        seen.add(tag)
+        arms.append((tag, config))
+    return arms
+
+
 def make_run_sweep_config(
     template: dict[str, Any],
     served_model_name: str,
@@ -457,6 +523,7 @@ def _serve_common_args(
     served_model_name: str,
     laser_config: dict[str, Any] | None,
     tuner_config: dict[str, Any] | None,
+    additional_config: dict[str, Any] | None = None,
 ) -> list[str]:
     """``vllm serve`` args shared by the head and every headless worker.
 
@@ -473,7 +540,13 @@ def _serve_common_args(
         "--data-parallel-size",
         str(args.data_parallel_size),
     ]
-    if laser_config is not None:
+    if additional_config is not None:
+        # Published-baseline arm (Ada-K / SERE / Capacity-Aware): the
+        # additional_config block is passed through verbatim. The model
+        # files resolve it via resolve_baseline_routing, which is mutually
+        # exclusive with laser_configs, so no LASER block is attached.
+        cmd += ["--additional-config", json.dumps(additional_config)]
+    elif laser_config is not None:
         additional: dict[str, Any] = {"laser_configs": laser_config}
         if tuner_config is not None:
             additional["laser_tuner"] = tuner_config
@@ -514,6 +587,7 @@ def build_server_cmd(
     served_model_name: str,
     laser_config: dict[str, Any] | None,
     tuner_config: dict[str, Any] | None = None,
+    additional_config: dict[str, Any] | None = None,
 ) -> list[str]:
     """Head-node ``vllm serve`` command (the process that hosts the API server).
 
@@ -522,7 +596,12 @@ def build_server_cmd(
     the headless worker node(s) over ``--data-parallel-address``/rpc-port.
     """
     cmd = _serve_common_args(
-        args, model_path, served_model_name, laser_config, tuner_config
+        args,
+        model_path,
+        served_model_name,
+        laser_config,
+        tuner_config,
+        additional_config,
     )
     cmd += ["--port", str(args.port)]
     if args.host:
@@ -542,6 +621,7 @@ def build_worker_cmd(
     served_model_name: str,
     laser_config: dict[str, Any] | None,
     tuner_config: dict[str, Any] | None = None,
+    additional_config: dict[str, Any] | None = None,
 ) -> list[str]:
     """Headless ``vllm serve`` command for one additional node.
 
@@ -553,7 +633,12 @@ def build_worker_cmd(
     """
     prefix = shlex.split(_dp_worker_prefixes(args)[worker_index])
     cmd = _serve_common_args(
-        args, model_path, served_model_name, laser_config, tuner_config
+        args,
+        model_path,
+        served_model_name,
+        laser_config,
+        tuner_config,
+        additional_config,
     )
     start_rank = (worker_index + 1) * args.data_parallel_size_local
     cmd.append("--headless")
@@ -865,9 +950,15 @@ def start_server(
     laser_config: dict[str, Any] | None,
     log_path: Path,
     tuner_config: dict[str, Any] | None = None,
+    additional_config: dict[str, Any] | None = None,
 ) -> tuple[subprocess.Popen, Any, list[tuple[subprocess.Popen, Any]]]:
     cmd = build_server_cmd(
-        args, model_path, served_model_name, laser_config, tuner_config
+        args,
+        model_path,
+        served_model_name,
+        laser_config,
+        tuner_config,
+        additional_config,
     )
     cmd = wrap_with_nsys(args, cmd, log_path)
     log_f = log_path.open("w", encoding="utf-8")
@@ -917,6 +1008,7 @@ def start_server(
             served_model_name,
             laser_config,
             tuner_config,
+            additional_config,
         )
         launch_prefix_len = len(
             shlex.split(_dp_worker_prefixes(args)[worker_index])
@@ -1502,6 +1594,26 @@ def parse_args() -> argparse.Namespace:
         help="Measured duration in seconds for each finite-QPS run. Defaults to the template or 60.",
     )
     parser.add_argument(
+        "--baseline-arm",
+        nargs=2,
+        action="append",
+        default=None,
+        metavar=("TAG", "JSON"),
+        help=(
+            "Add a published-baseline arm (Ada-K / SERE / Capacity-Aware). "
+            "TAG names the arm directory "
+            "(<model>-baseline-<tag>-<parallelism>-results; use "
+            "[a-z0-9._], hyphens are rewritten) and JSON is the vllm "
+            "additional_config block holding exactly one of the keys "
+            "ada_k, sere, capacity_aware, e.g. "
+            "'{\"capacity_aware\": {\"capacity_factor\": 1.5}}'. Relative "
+            "allocator_path / similarity_path values are resolved against "
+            "the current directory. Repeatable. Baseline arms run after "
+            "the vanilla arm and before the LASER m arms; with "
+            "--vanilla-only they are the only non-vanilla arms."
+        ),
+    )
+    parser.add_argument(
         "--include-vanilla",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -1609,6 +1721,7 @@ def main() -> None:
     args = parse_args()
     args.m_values = parse_int_items(args.m_values)
     args.arrival_rates = parse_float_items(args.arrival_rates)
+    baseline_arms = parse_baseline_arms(args)
     apply_oracle_overrides(args)
     # Ordinal 3-tier node-aware comm cost (local<intra-node<inter-node),
     # or None to keep the default binary local/remote cost.
@@ -1660,10 +1773,13 @@ def main() -> None:
         raise ValueError("--tuner-interval-steps must be >= 1")
     if args.tuner_warmup_steps < 0:
         raise ValueError("--tuner-warmup-steps must be >= 0")
-    if args.vanilla_only and not (args.include_vanilla or args.include_topk):
+    if args.vanilla_only and not (
+        args.include_vanilla or args.include_topk or args.baseline_arm
+    ):
         raise ValueError(
             "--vanilla-only skips every LASER m variant, so it needs "
-            "--include-vanilla (or --include-topk) to run anything."
+            "--include-vanilla, --include-topk or --baseline-arm to run "
+            "anything."
         )
     if args.mode in POST_BALANCE_MODES and not args.enable_expert_parallel:
         print(
@@ -1725,6 +1841,7 @@ def main() -> None:
             cfg_stem: str,
             laser_config: dict[str, Any] | None,
             tuner_config: dict[str, Any] | None = None,
+            additional_config: dict[str, Any] | None = None,
         ) -> None:
             result_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1750,6 +1867,7 @@ def main() -> None:
                     served_model_name,
                     laser_config,
                     tuner_config,
+                    additional_config,
                 )
                 print(
                     "server_cmd: "
@@ -1769,6 +1887,7 @@ def main() -> None:
                         served_model_name,
                         laser_config,
                         tuner_config,
+                        additional_config,
                     )
                     print(
                         f"worker_cmd[{worker_index}]: "
@@ -1787,7 +1906,9 @@ def main() -> None:
                         )
                     )
                 print(yaml.safe_dump(cfg, sort_keys=False).strip())
-                if laser_config is None:
+                if additional_config is not None:
+                    print(json.dumps(additional_config, indent=2))
+                elif laser_config is None:
                     print("additional_config: <none>")
                 else:
                     additional: dict[str, Any] = {"laser_configs": laser_config}
@@ -1811,6 +1932,7 @@ def main() -> None:
                         laser_config,
                         log_path,
                         tuner_config,
+                        additional_config,
                     )
                     try:
                         wait_for_server(
@@ -1910,6 +2032,23 @@ def main() -> None:
         if args.only_vanilla:
             return
 
+        # Published-baseline arms (Ada-K / SERE / Capacity-Aware). They
+        # replace LASER's additional_config wholesale, share the vanilla
+        # server flags, and are name-keyed like every other arm so a rerun
+        # into the same root is additive (run_sweep skips existing JSONs).
+        for baseline_tag, baseline_additional_config in baseline_arms:
+            baseline_result_dir = result_root / (
+                f"{model_tag}-baseline-{baseline_tag}-"
+                f"{parallelism_label(args)}-results"
+            )
+            run_setting(
+                setting_label=f"baseline:{baseline_tag}",
+                result_dir=baseline_result_dir,
+                cfg_stem=f"combos_baseline_{baseline_tag}",
+                laser_config=None,
+                additional_config=baseline_additional_config,
+            )
+
         if args.include_topk:
             m_choices = topk_m_choices(args, m_values)
             topk_result_dir = result_root / (
@@ -1969,7 +2108,11 @@ def main() -> None:
                 tuner_config=tuner_config,
             )
 
-        if args.summarize_wins and not args.dry_run and not args.vanilla_only:
+        if (
+            args.summarize_wins
+            and not args.dry_run
+            and (not args.vanilla_only or baseline_arms)
+        ):
             run_metrics_summary(args)
 
 

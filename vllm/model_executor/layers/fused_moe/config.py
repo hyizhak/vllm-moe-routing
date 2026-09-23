@@ -1266,6 +1266,7 @@ COMM_COST_TIER_NAMES = ("local", "intra_node", "inter_node")
 LASER_COMM_TIER_SEPARATION = 8.0
 
 
+
 def normalize_comm_cost_tiers(
     tiers,
     origin: str,

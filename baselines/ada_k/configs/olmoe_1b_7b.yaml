@@ -1,0 +1,25 @@
+# OLMoE-1B-7B-0924-Instruct: 16 MoE layers, 64 experts, top-8, norm_topk_prob=false.
+# Small enough to validate the full pipeline on one GPU; not in the paper.
+model:
+  name_or_path: allenai/OLMoE-1B-7B-0924-Instruct
+  dtype: bfloat16
+  device_map: cuda:0
+  attn_implementation: sdpa
+data:
+  num_samples: 10000
+  max_length: 2048
+  loss_on: all
+warm_start:
+  mode: p              # P-Warm (paper default); "k" = K-Warm, "none" = random init
+  p: null              # null -> Eq. (13) selection over p_grid; paper Table 11 reports 0.3
+  batch_size: 64
+  micro_batch_size: 8
+ppo:
+  batch_size: 64
+  micro_batch_size: 8
+  ppo_epochs: 2
+  clip_eps: 0.2        # not given in the paper; standard PPO value
+  gamma: 1.0           # not given in the paper; 1.0 = undiscounted across layers
+  reg_coef: 3.0e-3     # lambda, paper section 4.1
+  buffer_device: cuda:0
+output_dir: baselines/ada_k/runs/olmoe_1b_7b

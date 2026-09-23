@@ -67,10 +67,24 @@ MIXTRAL_POST_BALANCE_COLORS = {
     8: "#9677B7",
 }
 
+# Fixed hues for arms that are NOT a LASER d variant, so the same method is
+# the same colour in every figure that draws it. The two LASER variants take
+# LASER_COMM_COLOR / LASER_LOAD_COLOR above (one family, two shades); these
+# are Okabe-Ito picks that stay clear of that family and of the navy baseline.
+PUBLISHED_BASELINE_COLORS = {
+    "ada_k": "#CC79A7",          # reddish purple
+    "capacity_aware": "#009E73",  # bluish green
+    "sere": "#56B4E9",           # sky blue (not plotted yet)
+}
+
 PLOT_FIGSIZE = (6, 6)
 LEGEND_PLOT_FIGSIZE = (13.3, 1.0)
-QWEN_LEGEND_PLOT_FIGSIZE = (13.3, 1.8)
-QWEN_LEGEND_NCOL = 4
+# A legend too wide for one row wraps onto a taller canvas at a slightly
+# smaller size. Which legends wrap follows the ENTRY COUNT, not the model, so
+# two models with the same number of arms get identical legends.
+LEGEND_WRAPPED_PLOT_FIGSIZE = (13.3, 1.8)
+LEGEND_WRAP_NCOL = 4
+LEGEND_MAX_SINGLE_ROW_ENTRIES = 5
 
 MV_MARKERS = ["s", "^", "v", "D", "P", "X"]
 MV_LINESTYLES = ["--", "-.", ":"]
@@ -85,7 +99,7 @@ SCORE_LINEWIDTH = 1.5
 LEGEND_MARKERSIZE = 11
 LEGEND_LINEWIDTH = 2.8
 LEGEND_FONTSIZE = 15.75
-QWEN_LEGEND_FONTSIZE = 14.56
+LEGEND_WRAPPED_FONTSIZE = 14.56
 LEGEND_COLUMNSPACING = 1.0
 LEGEND_HANDLELENGTH = 2.0
 LEGEND_HANDLETEXTPAD = 0.5
@@ -172,12 +186,22 @@ def set_plot_style(
     return sns
 
 
-def legend_fontsize_for_model(model: str | None) -> float:
-    return QWEN_LEGEND_FONTSIZE if model == "qwen" else LEGEND_FONTSIZE
+def legend_layout(n_entries: int) -> tuple[tuple[float, float], int, float]:
+    """Canvas size, column count, and font size for an ``n_entries`` legend.
 
-
-def legend_fontsize_for_path(path: str | Path) -> float:
-    return QWEN_LEGEND_FONTSIZE if "qwen" in str(path).lower() else LEGEND_FONTSIZE
+    Keyed on the entry count alone: every model with the same number of arms
+    gets the same legend. Only a legend with more entries than fit across the
+    fixed canvas width wraps to two rows and drops a font step.
+    """
+    if n_entries < 1:
+        raise ValueError(f"Legend needs at least one entry, got {n_entries}")
+    if n_entries > LEGEND_MAX_SINGLE_ROW_ENTRIES:
+        return (
+            LEGEND_WRAPPED_PLOT_FIGSIZE,
+            LEGEND_WRAP_NCOL,
+            LEGEND_WRAPPED_FONTSIZE,
+        )
+    return LEGEND_PLOT_FIGSIZE, n_entries, LEGEND_FONTSIZE
 
 
 def routing_variant_colors(
@@ -216,9 +240,15 @@ def row_major_legend_items(items: list[Any], ncol: int) -> list[Any]:
     ]
 
 
-def create_legend_canvas(plt: Any, font_size: float | None = None):
+def create_legend_canvas(
+    plt: Any,
+    font_size: float | None = None,
+    figsize: tuple[float, float] | None = None,
+):
     plt.rcParams["legend.fontsize"] = LEGEND_FONTSIZE if font_size is None else font_size
-    fig, ax = plt.subplots(1, 1, figsize=LEGEND_PLOT_FIGSIZE)
+    fig, ax = plt.subplots(
+        1, 1, figsize=LEGEND_PLOT_FIGSIZE if figsize is None else figsize
+    )
     fig.subplots_adjust(left=0.0, right=1.0, bottom=0.0, top=1.0)
     ax.axis("off")
     return fig, ax
