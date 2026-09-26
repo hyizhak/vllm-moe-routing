@@ -1,0 +1,2370 @@
+{
+  "rules": [
+    {
+      "index": 0,
+      "locations": [
+        "combine",
+        "compute",
+        "dispatch",
+        "interstice",
+        "step"
+      ],
+      "pattern": "deep_ep::.*layout::",
+      "coarse": "OTHER_MOE",
+      "group": "moe_layout"
+    },
+    {
+      "index": 1,
+      "locations": [
+        "combine",
+        "compute",
+        "dispatch",
+        "interstice",
+        "step"
+      ],
+      "pattern": "deep_ep::.*combine",
+      "coarse": "COMM",
+      "group": "comm_combine"
+    },
+    {
+      "index": 2,
+      "locations": [
+        "combine",
+        "compute",
+        "dispatch",
+        "interstice",
+        "step"
+      ],
+      "pattern": "deep_ep::",
+      "coarse": "COMM",
+      "group": "comm_dispatch"
+    },
+    {
+      "index": 3,
+      "locations": [
+        "compute"
+      ],
+      "pattern": "fused_moe_kernel|deep_gemm|DeepGemm|fp8_gemm|grouped_gemm|group_gemm|moe_wna16|marlin_moe|cutlass_moe|batched_.*gemm|batched_triton_kernel|expert_triton_kernel",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "expert_gemm"
+    },
+    {
+      "index": 4,
+      "locations": [
+        "compute"
+      ],
+      "pattern": "act_and_mul|silu|gelu|swiglu",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "expert_activation"
+    },
+    {
+      "index": 5,
+      "locations": [
+        "compute"
+      ],
+      "pattern": "vllm::moe::|moe_align|count_and_sort_expert|expert_first_token",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_compute"
+    },
+    {
+      "index": 6,
+      "locations": [
+        "compute"
+      ],
+      "pattern": "^mem(cpy|set)$",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_compute"
+    },
+    {
+      "index": 7,
+      "locations": [
+        "compute"
+      ],
+      "pattern": ".",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "expert_other"
+    },
+    {
+      "index": 8,
+      "locations": [
+        "dispatch"
+      ],
+      "pattern": "^mem(cpy|set)$",
+      "coarse": "OTHER_MOE",
+      "group": "sidecar_stage_copy"
+    },
+    {
+      "index": 9,
+      "locations": [
+        "dispatch"
+      ],
+      "pattern": ".",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_dispatch"
+    },
+    {
+      "index": 10,
+      "locations": [
+        "combine"
+      ],
+      "pattern": "cutlass|cublas|gemm|gemv|splitKreduce|nvjet|wgrad",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert"
+    },
+    {
+      "index": 11,
+      "locations": [
+        "combine"
+      ],
+      "pattern": "elementwise|silu|gelu|Functor|vectorized",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "shared_expert"
+    },
+    {
+      "index": 12,
+      "locations": [
+        "combine"
+      ],
+      "pattern": ".",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_combine"
+    },
+    {
+      "index": 13,
+      "locations": [
+        "step"
+      ],
+      "pattern": "sbtopk|gatherTopK|laserRouting|grouped_topk|topk_softmax|moe_topk|fused__softmax|masked_fill_scatter|triton_poi_fused__to_copy_\\d+$|fused_renormalize|sigmoid.*rout|rout.*sigmoid",
+      "coarse": "OTHER_MOE",
+      "group": "moe_routing"
+    },
+    {
+      "index": 14,
+      "locations": [
+        "step"
+      ],
+      "pattern": "fused_moe_kernel|deep_gemm|DeepGemm|fp8_gemm|grouped_gemm|group_gemm|moe_wna16|marlin_moe|cutlass_moe|batched_.*gemm|batched_triton_kernel|expert_triton_kernel",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_step"
+    },
+    {
+      "index": 15,
+      "locations": [
+        "step"
+      ],
+      "pattern": "vllm::moe::|moe_align|count_and_sort_expert|expert_first_token",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_step"
+    },
+    {
+      "index": 16,
+      "locations": [
+        "step"
+      ],
+      "pattern": "^mem(cpy|set)$",
+      "coarse": "NON_MOE",
+      "group": "memcpy_other"
+    },
+    {
+      "index": 17,
+      "locations": [
+        "step"
+      ],
+      "pattern": "^nccl",
+      "coarse": "NON_MOE",
+      "group": "collective"
+    },
+    {
+      "index": 18,
+      "locations": [
+        "step"
+      ],
+      "pattern": "flash|fmha|attention|paged_attn|reshape_and_cache|concat_and_cache|rotary_embedding|cache_kernel|mla_|cascade",
+      "coarse": "NON_MOE",
+      "group": "attention"
+    },
+    {
+      "index": 19,
+      "locations": [
+        "step"
+      ],
+      "pattern": "cutlass|cublas|gemm|gemv|splitKreduce|nvjet|wgrad",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm"
+    },
+    {
+      "index": 20,
+      "locations": [
+        "step"
+      ],
+      "pattern": "elementwise|rsqrt|norm|reduce_kernel|Functor|triton_|fill|copy|gather|scatter|index|cat|where|CompareEq|embedding",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise"
+    },
+    {
+      "index": 21,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": "fused_moe_kernel|deep_gemm|DeepGemm|fp8_gemm|grouped_gemm|group_gemm|moe_wna16|marlin_moe|cutlass_moe|batched_.*gemm|batched_triton_kernel|expert_triton_kernel",
+      "coarse": "DUMMY_MOE",
+      "group": "dummy_moe"
+    },
+    {
+      "index": 22,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": "vllm::moe::|moe_align|count_and_sort_expert|expert_first_token",
+      "coarse": "DUMMY_MOE",
+      "group": "dummy_moe"
+    },
+    {
+      "index": 23,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": "sbtopk|gatherTopK|laserRouting|grouped_topk|topk_softmax|moe_topk|fused__softmax|masked_fill_scatter|triton_poi_fused__to_copy_\\d+$|fused_renormalize|sigmoid.*rout|rout.*sigmoid",
+      "coarse": "DUMMY_MOE",
+      "group": "dummy_moe"
+    },
+    {
+      "index": 24,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": "^mem(cpy|set)$",
+      "coarse": "NON_MOE",
+      "group": "memcpy_other"
+    },
+    {
+      "index": 25,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": "^nccl",
+      "coarse": "NON_MOE",
+      "group": "collective"
+    },
+    {
+      "index": 26,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": "ArgMax|argmax|multinomial|gumbel|sampling|radixSort|sortKeyValue|DeviceRadixSort|DeviceSegmentedRadixSort",
+      "coarse": "NON_MOE",
+      "group": "sampler"
+    },
+    {
+      "index": 27,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": "flash|fmha|attention|paged_attn|reshape_and_cache|concat_and_cache|rotary_embedding|cache_kernel|mla_|cascade",
+      "coarse": "NON_MOE",
+      "group": "interstice_other"
+    },
+    {
+      "index": 28,
+      "locations": [
+        "interstice"
+      ],
+      "pattern": ".",
+      "coarse": "NON_MOE",
+      "group": "interstice_other"
+    }
+  ],
+  "observed": [
+    {
+      "location": "compute",
+      "name": "batched_triton_kernel",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "expert_gemm",
+      "rule_index": 3,
+      "count": 443904,
+      "total_ms": 214570.19656399998
+    },
+    {
+      "location": "combine",
+      "name": "void deep_ep::legacy::internode_ll::combine<(bool)0, (int)2048, (int)16, (int)4>(void *, void *, int *, void *, const void *, const long *, const float *, const int *, const long *, int *, long *, int *, int, int *, int, int, int, int, int, int, int, int, int, int, bool)",
+      "coarse": "COMM",
+      "group": "comm_combine",
+      "rule_index": 1,
+      "count": 443904,
+      "total_ms": 133487.621994
+    },
+    {
+      "location": "compute",
+      "name": "void vllm::act_and_mul_kernel<c10::BFloat16, &vllm::silu_kernel<c10::BFloat16>, (bool)1>(T1 *, const T1 *, int)",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "expert_activation",
+      "rule_index": 4,
+      "count": 221952,
+      "total_ms": 55004.456584
+    },
+    {
+      "location": "dispatch",
+      "name": "void deep_ep::legacy::internode_ll::dispatch<(bool)0, (bool)0, (int)2048>(void *, void *, int *, long *, int *, int *, int *, long *, void *, int *, void *, const void *, const long *, int *, int *, int *, int, int, int, int, int, int, int, int, int, bool, int)",
+      "coarse": "COMM",
+      "group": "comm_dispatch",
+      "rule_index": 2,
+      "count": 443904,
+      "total_ms": 41232.932392
+    },
+    {
+      "location": "step",
+      "name": "void cutlass::device_kernel<flash::enable_sm90_or_later<flash::FlashAttnFwdSm90<flash::CollectiveMainloopFwdSm90<(int)2, cute::tuple<cute::C<(int)1>, cute::C<(int)1>, cute::C<(int)1>>, cute::tuple<cute::C<(int)128>, cute::C<(int)128>, cute::C<(int)128>>, (int)128, cutlass::bfloat16_t, float, cutlass::arch::Sm90, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)1, (bool)1, (bool)0, cutlass::bfloat16_t, (int)8>, flash::CollectiveEpilogueFwd<cute::tuple<cute::C<(int)128>, cute::C<(int)128>, cute::C<(int)128>>, cute::tuple<cute::C<(int)1>, cute::C<(int)1>, cute::C<(int)1>>, cutlass::bfloat16_t, cutlass::arch::Sm90, (int)256, (bool)1, (bool)1, (bool)1, (bool)0, (int)8>, flash::VarlenDynamicPersistentTileScheduler<(int)128, (int)256, (int)128, (bool)1, (bool)1, (bool)1>>>>(T1::Params)",
+      "coarse": "NON_MOE",
+      "group": "attention",
+      "rule_index": 18,
+      "count": 67008,
+      "total_ms": 6967.115352
+    },
+    {
+      "location": "compute",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+      "coarse": "EXPERT_COMPUTE",
+      "group": "expert_other",
+      "rule_index": 7,
+      "count": 221952,
+      "total_ms": 6802.153515
+    },
+    {
+      "location": "step",
+      "name": "void cutlass::device_kernel<flash::enable_sm90_or_later<flash::FlashAttnFwdSm90<flash::CollectiveMainloopFwdSm90<(int)2, cute::tuple<cute::C<(int)1>, cute::C<(int)1>, cute::C<(int)1>>, cute::tuple<cute::C<(int)64>, cute::C<(int)128>, cute::C<(int)128>>, (int)128, cutlass::bfloat16_t, float, cutlass::arch::Sm90, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)1, (bool)1, (bool)0, cutlass::bfloat16_t, (int)8>, flash::CollectiveEpilogueFwd<cute::tuple<cute::C<(int)64>, cute::C<(int)128>, cute::C<(int)128>>, cute::tuple<cute::C<(int)1>, cute::C<(int)1>, cute::C<(int)1>>, cutlass::bfloat16_t, cutlass::arch::Sm90, (int)128, (bool)1, (bool)1, (bool)1, (bool)0, (int)8>, flash::VarlenDynamicPersistentTileScheduler<(int)64, (int)128, (int)128, (bool)1, (bool)1, (bool)1>>>>(T1::Params)",
+      "coarse": "NON_MOE",
+      "group": "attention",
+      "rule_index": 18,
+      "count": 89472,
+      "total_ms": 3642.236726
+    },
+    {
+      "location": "step",
+      "name": "void cutlass::device_kernel<flash::enable_sm90_or_later<flash::FlashAttnFwdSm90<flash::CollectiveMainloopFwdSm90<(int)2, cute::tuple<cute::C<(int)1>, cute::C<(int)1>, cute::C<(int)1>>, cute::tuple<cute::C<(int)128>, cute::C<(int)128>, cute::C<(int)128>>, (int)128, cutlass::bfloat16_t, float, cutlass::arch::Sm90, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)1, (bool)0, (bool)0, cutlass::bfloat16_t, (int)8>, flash::CollectiveEpilogueFwd<cute::tuple<cute::C<(int)128>, cute::C<(int)128>, cute::C<(int)128>>, cute::tuple<cute::C<(int)1>, cute::C<(int)1>, cute::C<(int)1>>, cutlass::bfloat16_t, cutlass::arch::Sm90, (int)256, (bool)1, (bool)1, (bool)0, (bool)0, (int)8>, flash::VarlenDynamicPersistentTileScheduler<(int)128, (int)256, (int)128, (bool)0, (bool)1, (bool)1>>>>(T1::Params)",
+      "coarse": "NON_MOE",
+      "group": "attention",
+      "rule_index": 18,
+      "count": 57024,
+      "total_ms": 3019.46518
+    },
+    {
+      "location": "interstice",
+      "name": "void vllm::act_and_mul_kernel<c10::BFloat16, &vllm::silu_kernel<c10::BFloat16>, (bool)1>(T1 *, const T1 *, int)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 11520,
+      "total_ms": 2853.489098
+    },
+    {
+      "location": "interstice",
+      "name": "void deep_ep::legacy::internode_ll::combine<(bool)0, (int)2048, (int)16, (int)4>(void *, void *, int *, void *, const void *, const long *, const float *, const int *, const long *, int *, long *, int *, int, int *, int, int, int, int, int, int, int, int, int, int, bool)",
+      "coarse": "COMM",
+      "group": "comm_combine",
+      "rule_index": 1,
+      "count": 23040,
+      "total_ms": 2848.351525
+    },
+    {
+      "location": "step",
+      "name": "void vllm::rms_norm_kernel<c10::BFloat16, (int)8, (int)3>(T1 *, const T1 *, long, long, long, long, long, const T1 *, float, int, int)",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 443904,
+      "total_ms": 2604.190115
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_168x128_64x5_1x2_h_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 123312,
+      "total_ms": 2191.3690779999997
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x64_64x8_1x2_h_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 123264,
+      "total_ms": 2047.9680520000002
+    },
+    {
+      "location": "interstice",
+      "name": "batched_triton_kernel",
+      "coarse": "DUMMY_MOE",
+      "group": "dummy_moe",
+      "rule_index": 21,
+      "count": 23040,
+      "total_ms": 1884.088972
+    },
+    {
+      "location": "interstice",
+      "name": "ncclDevKernel_AllReduce_Sum_u32_TREE_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)",
+      "coarse": "NON_MOE",
+      "group": "collective",
+      "rule_index": 25,
+      "count": 4856,
+      "total_ms": 1717.6580359999998
+    },
+    {
+      "location": "dispatch",
+      "name": "memcpy",
+      "coarse": "OTHER_MOE",
+      "group": "sidecar_stage_copy",
+      "rule_index": 8,
+      "count": 665856,
+      "total_ms": 1439.231412
+    },
+    {
+      "location": "step",
+      "name": "std::enable_if<T2>(int)0&&vllm::_typeConvert<T1>::exists, void>::type vllm::fused_add_rms_norm_kernel<c10::BFloat16, (int)8>(T1 *, long, T1 *, const T1 *, float, int, int)",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 443904,
+      "total_ms": 1408.9825
+    },
+    {
+      "location": "step",
+      "name": "void cutlass::device_kernel<flash::FlashAttnFwdCombine<cute::tuple<cute::C<(int)8>, cute::C<(int)128>>, (int)5, (int)256, (int)1, (bool)0, (bool)1, cutlass::bfloat16_t, float, cutlass::arch::Sm90>>(T1::Params)",
+      "coarse": "NON_MOE",
+      "group": "attention",
+      "rule_index": 18,
+      "count": 156480,
+      "total_ms": 1253.595393
+    },
+    {
+      "location": "step",
+      "name": "void vllm::rotary_embedding_kernel<c10::BFloat16, (bool)1>(const long *, T1 *, T1 *, const T1 *, int, long, long, long, int, int, int)",
+      "coarse": "NON_MOE",
+      "group": "attention",
+      "rule_index": 18,
+      "count": 221952,
+      "total_ms": 1119.469256
+    },
+    {
+      "location": "step",
+      "name": "void vllm::moe::topkGatingSoftmax<(int)8, (int)128, (int)4, (int)16, (int)32, long, __nv_bfloat16>(const T7 *, const bool *, float *, int, T6 *, int *, int, int, int, bool)",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_step",
+      "rule_index": 15,
+      "count": 221952,
+      "total_ms": 1112.436966
+    },
+    {
+      "location": "dispatch",
+      "name": "void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<int, at::native::func_wrapper_t<int, at::native::sum_functor<int, int, int>::operator ()(at::TensorIterator &)::[lambda(int, int) (instance 1)]>, unsigned int, int, (int)4, (int)4>>(T3)",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_dispatch",
+      "rule_index": 9,
+      "count": 221760,
+      "total_ms": 956.909024
+    },
+    {
+      "location": "step",
+      "name": "memcpy",
+      "coarse": "NON_MOE",
+      "group": "memcpy_other",
+      "rule_index": 16,
+      "count": 665856,
+      "total_ms": 888.0927690000001
+    },
+    {
+      "location": "dispatch",
+      "name": "void at::native::_scatter_gather_elementwise_kernel<(int)128, (int)8, void at::native::_cuda_scatter_gather_internal_kernel<(bool)1, int, long>::operator ()<at::native::ReduceAdd>(at::TensorIterator &, long, long, long, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_dispatch",
+      "rule_index": 9,
+      "count": 221952,
+      "total_ms": 882.809079
+    },
+    {
+      "location": "step",
+      "name": "void vllm::reshape_and_cache_flash_kernel<__nv_bfloat16, __nv_bfloat16, (vllm::Fp8KVCacheDataType)0>(const T1 *, const T1 *, T2 *, T2 *, const long *, long, long, long, long, long, int, int, int, const float *, const float *)",
+      "coarse": "NON_MOE",
+      "group": "attention",
+      "rule_index": 18,
+      "count": 221952,
+      "total_ms": 800.4079810000001
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x24_64x16_2x4_h_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 123264,
+      "total_ms": 685.2315140000001
+    },
+    {
+      "location": "interstice",
+      "name": "void deep_ep::legacy::internode_ll::dispatch<(bool)0, (bool)0, (int)2048>(void *, void *, int *, long *, int *, int *, int *, long *, void *, int *, void *, const void *, const long *, int *, int *, int *, int, int, int, int, int, int, int, int, int, bool, int)",
+      "coarse": "COMM",
+      "group": "comm_dispatch",
+      "rule_index": 2,
+      "count": 23040,
+      "total_ms": 679.868558
+    },
+    {
+      "location": "dispatch",
+      "name": "void at::native::_scatter_gather_elementwise_kernel<(int)128, (int)8, void at::native::_cuda_scatter_fill_internal_kernel<at::native::OpaqueType<(int)4>, long>::operator ()<at::native::TensorAssign>(at::TensorIterator &, at::native::OpaqueType<(int)4>, long, long, long, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_dispatch",
+      "rule_index": 9,
+      "count": 221952,
+      "total_ms": 673.486386
+    },
+    {
+      "location": "dispatch",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<int>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_dispatch",
+      "rule_index": 9,
+      "count": 665856,
+      "total_ms": 540.5297439999999
+    },
+    {
+      "location": "dispatch",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::BUnaryFunctor<long, long, long, at::native::binary_internal::div_floor_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long, long) (instance 1)]>, std::array<char *, (unsigned long)2>>(int, T2, T3)",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_dispatch",
+      "rule_index": 9,
+      "count": 221952,
+      "total_ms": 469.792712
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)]::operator ()() const::[lambda(float) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4624,
+      "total_ms": 458.199391
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 34560,
+      "total_ms": 368.948093
+    },
+    {
+      "location": "dispatch",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::<unnamed>::where_kernel_impl(at::TensorIterator &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 8)]::operator ()() const::[lambda(bool, long, long) (instance 1)], std::array<char *, (unsigned long)4>>(int, T2, T3)",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_dispatch",
+      "rule_index": 9,
+      "count": 221952,
+      "total_ms": 301.309532
+    },
+    {
+      "location": "step",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 221952,
+      "total_ms": 286.999502
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<float, at::native::ArgMaxOps<float>, unsigned int, long, (int)4, (int)4>>(T3)",
+      "coarse": "NON_MOE",
+      "group": "sampler",
+      "rule_index": 26,
+      "count": 4624,
+      "total_ms": 265.622478
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x8_64x16_2x4_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 49248,
+      "total_ms": 263.716294
+    },
+    {
+      "location": "dispatch",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, void at::native::compare_scalar_kernel<long>(at::TensorIteratorBase &, at::native::<unnamed>::OpType, T1)::[lambda(long) (instance 1)], std::array<char *, (unsigned long)2>>(int, T2, T3)",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_dispatch",
+      "rule_index": 9,
+      "count": 221952,
+      "total_ms": 237.531883
+    },
+    {
+      "location": "interstice",
+      "name": "memcpy",
+      "coarse": "NON_MOE",
+      "group": "memcpy_other",
+      "rule_index": 24,
+      "count": 152094,
+      "total_ms": 218.43630100000001
+    },
+    {
+      "location": "step",
+      "name": "void cutlass::device_kernel<flash::enable_sm90_or_later<flash::FlashAttnFwdSm90<flash::CollectiveMainloopFwdSm90<(int)2, cute::tuple<cute::C<(int)1>, cute::C<(int)1>, cute::C<(int)1>>, cute::tuple<cute::C<(int)64>, cute::C<(int)128>, cute::C<(int)128>>, (int)128, cutlass::bfloat16_t, float, cutlass::arch::Sm90, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)1, (bool)0, (bool)0, cutlass::bfloat16_t, (int)8>, flash::CollectiveEpilogueFwd<cute::tuple<cute::C<(int)64>, cute::C<(int)128>, cute::C<(int)128>>, cute::tuple<cute::C<(int)1>, cute::C<(int)1>, cute::C<(int)1>>, cutlass::bfloat16_t, cutlass::arch::Sm90, (int)128, (bool)1, (bool)1, (bool)0, (bool)0, (int)8>, flash::VarlenDynamicPersistentTileScheduler<(int)64, (int)128, (int)128, (bool)0, (bool)1, (bool)1>>>>(T1::Params)",
+      "coarse": "NON_MOE",
+      "group": "attention",
+      "rule_index": 18,
+      "count": 8448,
+      "total_ms": 209.866512
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x8_64x16_2x4_h_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 36720,
+      "total_ms": 198.879262
+    },
+    {
+      "location": "dispatch",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::FillFunctor<long>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_dispatch",
+      "rule_index": 9,
+      "count": 221952,
+      "total_ms": 184.86371200000002
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_80x64_64x11_1x2_h_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 14496,
+      "total_ms": 130.52454
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x208_64x4_1x2_h_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 365,
+      "total_ms": 126.279361
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x176_64x4_1x2_h_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 369,
+      "total_ms": 110.127281
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x32_64x16_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 11760,
+      "total_ms": 108.54132899999999
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_80x128_64x8_2x1_v_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 8496,
+      "total_ms": 104.620098
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_64x8_64x16_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 11520,
+      "total_ms": 104.26600400000001
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x192_64x4_1x2_h_bz_coopB_TNN",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 316,
+      "total_ms": 100.75551999999999
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x72_64x12_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 9840,
+      "total_ms": 95.68894
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_64x8_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 11520,
+      "total_ms": 91.56895800000001
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_128x216_64x4_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 266,
+      "total_ms": 86.41122899999999
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x80_64x11_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 8976,
+      "total_ms": 85.28562500000001
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x48_64x15_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 8352,
+      "total_ms": 78.801642
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x64_64x13_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 7056,
+      "total_ms": 73.030748
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x64_64x8_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 6624,
+      "total_ms": 71.204739
+    },
+    {
+      "location": "step",
+      "name": "void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16, float, __nv_bfloat16, (bool)0, float, __nv_bfloat16, __nv_bfloat16, (bool)1, (bool)0, (bool)0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 32496,
+      "total_ms": 67.315206
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x72_64x8_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 5952,
+      "total_ms": 65.977487
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x88_64x11_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 6768,
+      "total_ms": 61.903061
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x56_64x14_1x2_h_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 7584,
+      "total_ms": 61.101558000000004
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x48_64x9_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 5856,
+      "total_ms": 60.051694999999995
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_64x8_64x16_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 11520,
+      "total_ms": 57.190993
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x40_64x16_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 6000,
+      "total_ms": 55.055731
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x96_64x7_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 4560,
+      "total_ms": 54.446791000000005
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x40_64x16_1x2_h_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 4944,
+      "total_ms": 54.323964000000004
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x24_64x16_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 5904,
+      "total_ms": 53.037195
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x56_64x9_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 4992,
+      "total_ms": 52.74594
+    },
+    {
+      "location": "interstice",
+      "name": "std::enable_if<T2>(int)0&&vllm::_typeConvert<T1>::exists, void>::type vllm::fused_add_rms_norm_kernel<c10::BFloat16, (int)8>(T1 *, long, T1 *, const T1 *, float, int, int)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 23040,
+      "total_ms": 49.723504000000005
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_56x64_64x14_4x1_v_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 5952,
+      "total_ms": 48.662411
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_8x64_64x16_4x2_h_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 8592,
+      "total_ms": 48.550145
+    },
+    {
+      "location": "step",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<int>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 65472,
+      "total_ms": 48.484606
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x72_64x12_1x2_h_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 3936,
+      "total_ms": 47.823750000000004
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x80_64x11_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 3648,
+      "total_ms": 47.560459
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_256x160_64x4_1x2_h_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 168,
+      "total_ms": 45.502923
+    },
+    {
+      "location": "interstice",
+      "name": "void vllm::rms_norm_kernel<c10::BFloat16, (int)8, (int)3>(T1 *, const T1 *, long, long, long, long, long, const T1 *, float, int, int)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 23040,
+      "total_ms": 44.077867
+    },
+    {
+      "location": "interstice",
+      "name": "void vllm::moe::topkGatingSoftmax<(int)8, (int)128, (int)4, (int)16, (int)32, long, __nv_bfloat16>(const T7 *, const bool *, float *, int, T6 *, int *, int, int, int, bool)",
+      "coarse": "DUMMY_MOE",
+      "group": "dummy_moe",
+      "rule_index": 22,
+      "count": 11520,
+      "total_ms": 43.552001
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x192_64x4_2x1_v_bz_coopB_TNN",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 191,
+      "total_ms": 42.735751
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::reduce_kernel<(int)128, (int)4, at::native::ReduceOp<int, at::native::func_wrapper_t<int, at::native::sum_functor<int, int, int>::operator ()(at::TensorIterator &)::[lambda(int, int) (instance 1)]>, unsigned int, int, (int)4, (int)4>>(T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 11520,
+      "total_ms": 42.300307000000004
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_128x224_64x4_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 116,
+      "total_ms": 42.199615
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x96_64x10_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 4608,
+      "total_ms": 41.282013
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x104_64x7_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 3216,
+      "total_ms": 39.773565000000005
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x40_64x16_1x2_h_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 4656,
+      "total_ms": 37.501411000000004
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x208_64x4_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 169,
+      "total_ms": 37.367643
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x64_64x13_1x2_h_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 3168,
+      "total_ms": 37.230443
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_256x144_64x4_1x2_h_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 138,
+      "total_ms": 34.357811
+    },
+    {
+      "location": "interstice",
+      "name": "void vllm::rotary_embedding_kernel<c10::BFloat16, (bool)1>(const long *, T1 *, T1 *, const T1 *, int, long, long, long, int, int, int)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 27,
+      "count": 11520,
+      "total_ms": 34.173593
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_256x152_64x4_1x2_h_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 127,
+      "total_ms": 32.975609999999996
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_32x64_64x16_2x1_v_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2976,
+      "total_ms": 32.91895
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_256x136_64x4_1x2_h_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 128,
+      "total_ms": 30.525177999999997
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<int>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 39416,
+      "total_ms": 30.325732
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x56_64x14_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2544,
+      "total_ms": 25.171725000000002
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x32_64x16_1x2_h_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2976,
+      "total_ms": 23.467508000000002
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x144_64x5_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 105,
+      "total_ms": 23.292389999999997
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x152_64x7_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2208,
+      "total_ms": 23.136711
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x56_64x14_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2784,
+      "total_ms": 22.19387
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_384x88_64x3_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 130,
+      "total_ms": 21.223535
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_384x80_64x3_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 129,
+      "total_ms": 20.859917
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_384x96_64x3_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 116,
+      "total_ms": 20.249186
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x56_64x14_1x2_h_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1728,
+      "total_ms": 20.067694
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x40_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2496,
+      "total_ms": 20.051406
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x48_64x15_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2496,
+      "total_ms": 19.969144999999997
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<bool, at::native::func_wrapper_t<bool, at::native::and_kernel_cuda(at::TensorIterator &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 12)]::operator ()() const::[lambda(bool, bool) (instance 1)]>, unsigned int, bool, (int)4, (int)4>>(T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 9712,
+      "total_ms": 19.103822
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x32_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2400,
+      "total_ms": 19.006383999999997
+    },
+    {
+      "location": "interstice",
+      "name": "void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16, float, __nv_bfloat16, (bool)0, float, __nv_bfloat16, __nv_bfloat16, (bool)1, (bool)0, (bool)0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 11520,
+      "total_ms": 18.944308
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_384x104_64x3_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 111,
+      "total_ms": 18.477902
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x88_64x7_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1584,
+      "total_ms": 18.261966
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x8_64x16_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2112,
+      "total_ms": 17.755609999999997
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 9488,
+      "total_ms": 17.409713
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x112_64x5_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 103,
+      "total_ms": 16.986612
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::_scatter_gather_elementwise_kernel<(int)128, (int)8, void at::native::_cuda_scatter_gather_internal_kernel<(bool)1, int, long>::operator ()<at::native::ReduceAdd>(at::TensorIterator &, long, long, long, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 11520,
+      "total_ms": 16.732249
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_384x72_64x3_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 101,
+      "total_ms": 16.234415
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_128x248_64x4_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 71,
+      "total_ms": 15.895503000000001
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x8_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2112,
+      "total_ms": 15.759639
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x24_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 2016,
+      "total_ms": 15.708853000000001
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_128x120_64x6_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 96,
+      "total_ms": 15.704523000000002
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x16_64x16_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1920,
+      "total_ms": 15.69715
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::BUnaryFunctor<long, long, long, at::native::binary_internal::div_floor_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long, long) (instance 1)]>, std::array<char *, (unsigned long)2>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 11520,
+      "total_ms": 15.691026
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x128_64x5_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 92,
+      "total_ms": 15.524299
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_256x128_64x4_1x2_h_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 67,
+      "total_ms": 15.255790000000001
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::_scatter_gather_elementwise_kernel<(int)128, (int)8, void at::native::_cuda_scatter_fill_internal_kernel<at::native::OpaqueType<(int)4>, long>::operator ()<at::native::TensorAssign>(at::TensorIterator &, at::native::OpaqueType<(int)4>, long, long, long, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 11520,
+      "total_ms": 15.176206
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_128x232_64x4_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 70,
+      "total_ms": 15.008299000000001
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native::index_kernel_impl<at::native::OpaqueType<(int)4>>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>)::[lambda(char *, const char *, long) (instance 1)]>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>, const T1 &, bool)::[lambda(int) (instance 1)]>(long, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4624,
+      "total_ms": 14.995598000000001
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x176_64x4_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 80,
+      "total_ms": 14.666707
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::<unnamed>::where_kernel_impl(at::TensorIterator &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 8)]::operator ()() const::[lambda(bool, long, long) (instance 1)], std::array<char *, (unsigned long)4>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 11520,
+      "total_ms": 14.665434000000001
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_128x136_64x6_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 88,
+      "total_ms": 14.639377
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x16_64x16_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1920,
+      "total_ms": 14.539286
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_384x64_64x3_2x1_v_bz_coopB_TNN",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 90,
+      "total_ms": 14.354316
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_192x160_64x4_2x1_v_bz_coopB_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 80,
+      "total_ms": 14.246482
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_128x152_64x6_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 79,
+      "total_ms": 13.369586
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_256x120_64x4_1x2_h_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 59,
+      "total_ms": 12.90261
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_256x112_64x4_1x2_h_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 60,
+      "total_ms": 12.612242
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, void at::native::compare_scalar_kernel<long>(at::TensorIteratorBase &, at::native::<unnamed>::OpType, T1)::[lambda(long) (instance 1)], std::array<char *, (unsigned long)2>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 11520,
+      "total_ms": 12.545328999999999
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_384x56_64x3_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 76,
+      "total_ms": 12.07788
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_384x40_64x3_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 71,
+      "total_ms": 11.137813999999999
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x32_64x16_1x2_h_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1056,
+      "total_ms": 11.075665
+    },
+    {
+      "location": "step",
+      "name": "void vllm::rms_norm_kernel<c10::BFloat16, (int)8, (int)2>(T1 *, const T1 *, long, long, long, long, long, const T1 *, float, int, int)",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 4624,
+      "total_ms": 11.031217
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_128x168_64x5_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 62,
+      "total_ms": 10.733398999999999
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_384x48_64x3_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 68,
+      "total_ms": 10.711093
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_384x32_64x4_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 68,
+      "total_ms": 10.639375000000001
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x8_64x16_2x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1920,
+      "total_ms": 9.809467
+    },
+    {
+      "location": "step",
+      "name": "void at::native::vectorized_gather_kernel<(int)16, long>(char *, char *, T2 *, int, long, long, long, long, bool)",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 4540,
+      "total_ms": 9.754933000000001
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::AUnaryFunctor<int, int, bool, at::native::<unnamed>::CompareEqFunctor<int>>, std::array<char *, (unsigned long)2>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 9712,
+      "total_ms": 9.710522000000001
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_384x8_64x4_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 63,
+      "total_ms": 9.558873
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::FillFunctor<long>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 12549,
+      "total_ms": 9.541974
+    },
+    {
+      "location": "step",
+      "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 4624,
+      "total_ms": 9.500566
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_384x24_64x4_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 58,
+      "total_ms": 9.020178
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x8_64x16_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 1776,
+      "total_ms": 8.814361
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x80_64x8_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 768,
+      "total_ms": 8.664986
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_384x16_64x4_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 55,
+      "total_ms": 8.458037000000001
+    },
+    {
+      "location": "interstice",
+      "name": "flash::prepare_varlen_num_blocks_kernel(int, int, int, const int *, const int *, const int *, const int *, const int *, const int *, int, int, int, int, int, cutlass::FastDivmod, cutlass::FastDivmod, int *, int *, bool)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 27,
+      "count": 4616,
+      "total_ms": 8.274936
+    },
+    {
+      "location": "interstice",
+      "name": "memset",
+      "coarse": "NON_MOE",
+      "group": "memcpy_other",
+      "rule_index": 24,
+      "count": 9248,
+      "total_ms": 7.973077
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x64_64x13_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 624,
+      "total_ms": 7.547321
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_gather_kernel<(int)16, long>(char *, char *, T2 *, int, long, long, long, long, bool)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4615,
+      "total_ms": 7.372023
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 3)]::operator ()() const::[lambda(int) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4624,
+      "total_ms": 6.723352
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::<unnamed>::where_kernel_impl(at::TensorIterator &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 7)]::operator ()() const::[lambda(bool, int, int) (instance 1)], std::array<char *, (unsigned long)4>>(int, T2, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4624,
+      "total_ms": 6.595067
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x112_64x7_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 432,
+      "total_ms": 5.551769
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x104_64x10_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 624,
+      "total_ms": 5.487992
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x80_64x8_4x2_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 432,
+      "total_ms": 4.653855999999999
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x80_64x11_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 576,
+      "total_ms": 4.478046
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::unrolled_elementwise_kernel<at::native::CUDAFunctorOnSelf_add<int>, std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithoutCast, at::native::memory::StoreWithoutCast>(int, T1, T2, T4, T5, T6, T7)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 4616,
+      "total_ms": 3.9294029999999998
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x64_64x13_4x1_v_bz_splitK_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 480,
+      "total_ms": 3.7700120000000004
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_128x160_64x5_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 13,
+      "total_ms": 3.632122
+    },
+    {
+      "location": "interstice",
+      "name": "nvjet_tst_128x240_64x4_2x1_v_bz_coopA_TNT",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 10,
+      "total_ms": 2.209213
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x72_64x12_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 192,
+      "total_ms": 2.1592320000000003
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_8x64_64x16_4x1_v_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 384,
+      "total_ms": 2.0385590000000002
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x144_64x8_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 96,
+      "total_ms": 1.499645
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x144_64x6_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 96,
+      "total_ms": 1.480861
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x128_64x6_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 96,
+      "total_ms": 1.371969
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x96_64x10_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 96,
+      "total_ms": 1.230369
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native::index_kernel_impl<at::native::OpaqueType<(int)2>>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>)::[lambda(char *, const char *, long) (instance 1)]>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>, const T1 &, bool)::[lambda(int) (instance 1)]>(long, T3)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 249,
+      "total_ms": 0.774913
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_128x152_64x6_4x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 48,
+      "total_ms": 0.771104
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::unrolled_elementwise_kernel<at::native::FillFunctor<long>, std::array<char *, (unsigned long)1>, (int)4, TrivialOffsetCalculator<(int)0, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithoutCast, at::native::memory::StoreWithoutCast>(int, T1, T2, T4, T5, T6, T7)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 1019,
+      "total_ms": 0.744448
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x128_64x8_2x1_v_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 48,
+      "total_ms": 0.701344
+    },
+    {
+      "location": "dispatch",
+      "name": "void at::native::reduce_kernel<(int)128, (int)4, at::native::ReduceOp<int, at::native::func_wrapper_t<int, at::native::sum_functor<int, int, int>::operator ()(at::TensorIterator &)::[lambda(int, int) (instance 1)]>, unsigned int, int, (int)4, (int)4>>(T3)",
+      "coarse": "OTHER_MOE",
+      "group": "moe_glue_dispatch",
+      "rule_index": 9,
+      "count": 192,
+      "total_ms": 0.692129
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_64x112_64x9_2x1_v_bz_TNT",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 48,
+      "total_ms": 0.688416
+    },
+    {
+      "location": "step",
+      "name": "void at::native::<unnamed>::indexSelectSmallIndex<c10::BFloat16, long, unsigned int, (int)2, (int)2, (int)-2>(at::cuda::detail::TensorInfo<T1, T3>, at::cuda::detail::TensorInfo<const T1, T3>, at::cuda::detail::TensorInfo<const T2, T3>, int, int, T3, long)",
+      "coarse": "NON_MOE",
+      "group": "norm_elementwise",
+      "rule_index": 20,
+      "count": 84,
+      "total_ms": 0.5192
+    },
+    {
+      "location": "interstice",
+      "name": "void vllm::rms_norm_kernel<c10::BFloat16, (int)8, (int)2>(T1 *, const T1 *, long, long, long, long, long, const T1 *, float, int, int)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 240,
+      "total_ms": 0.46713499999999997
+    },
+    {
+      "location": "interstice",
+      "name": "void at::native::<unnamed>::indexSelectSmallIndex<c10::BFloat16, long, unsigned int, (int)2, (int)2, (int)-2>(at::cuda::detail::TensorInfo<T1, T3>, at::cuda::detail::TensorInfo<const T1, T3>, at::cuda::detail::TensorInfo<const T2, T3>, int, int, T3, long)",
+      "coarse": "NON_MOE",
+      "group": "interstice_other",
+      "rule_index": 28,
+      "count": 240,
+      "total_ms": 0.444383
+    },
+    {
+      "location": "step",
+      "name": "nvjet_tst_8x64_64x16_2x1_v_bz_TNN",
+      "coarse": "NON_MOE",
+      "group": "dense_gemm",
+      "rule_index": 19,
+      "count": 48,
+      "total_ms": 0.271904
+    }
+  ],
+  "diagnostics": {
+    "by_node": {
+      "node00-ranks000-003": {
+        "instrumentation": {
+          "pid687360.tid687360": {
+            "steps": 574,
+            "sidecar_stage_copy_ms_per_step": 0.30457729965156793,
+            "sidecar_share_of_step_wall": 0.002714266455417067,
+            "profiler_overhead_in_trace_fraction": 8.40158154479578e-05,
+            "profiler_overhead_ms_in_window": 5.620271,
+            "profiler_overhead_events": 73
+          },
+          "pid687361.tid687361": {
+            "steps": 577,
+            "sidecar_stage_copy_ms_per_step": 0.3189726239168111,
+            "sidecar_share_of_step_wall": 0.0028505135655789524,
+            "profiler_overhead_in_trace_fraction": 0.00020309233871691203,
+            "profiler_overhead_ms_in_window": 13.619677,
+            "profiler_overhead_events": 73
+          },
+          "pid687362.tid687362": {
+            "steps": 575,
+            "sidecar_stage_copy_ms_per_step": 0.31566541913043483,
+            "sidecar_share_of_step_wall": 0.0028172493362666746,
+            "profiler_overhead_in_trace_fraction": 0.00017687852703825716,
+            "profiler_overhead_ms_in_window": 11.842246,
+            "profiler_overhead_events": 74
+          },
+          "pid687363.tid687363": {
+            "steps": 577,
+            "sidecar_stage_copy_ms_per_step": 0.3053521386481802,
+            "sidecar_share_of_step_wall": 0.0027294776517450274,
+            "profiler_overhead_in_trace_fraction": 7.200671752885567e-05,
+            "profiler_overhead_ms_in_window": 4.828782,
+            "profiler_overhead_events": 73
+          }
+        },
+        "sqlite_path": "/n/netscratch/yu_lab/Lab/hyizhan/profiling/prof-pbcomm-eager-qwen-humaneval-bpr512/controlled-profiling/laser-comm/qwen-humaneval-deepep-ll-n2x4-dp8-bpr512-m22/replay_base_r/trace.node00-ranks000-003.replay-base-r.20260926T073149.033225Z.pid687180.sqlite",
+        "total_gpu_op_ms": 250708.587308,
+        "attributed_ms": 250455.255929,
+        "unattributed_fraction": 0.0010104615151804827,
+        "dropped_no_api_ops": 0,
+        "dropped_no_api_ms": 0.0,
+        "skipped_other_thread_ops": 0,
+        "skipped_other_thread_ms": 0.0,
+        "rule_fallback_ops": 0,
+        "rule_fallback_ms": 0.0,
+        "rule_default_ops": 1386611,
+        "rule_default_ms": 8349.631215,
+        "rule_default_top": [
+          {
+            "location": "compute",
+            "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+            "count": 110544,
+            "total_ms": 3388.685523
+          },
+          {
+            "location": "interstice",
+            "name": "void vllm::act_and_mul_kernel<c10::BFloat16, &vllm::silu_kernel<c10::BFloat16>, (bool)1>(T1 *, const T1 *, int)",
+            "count": 6192,
+            "total_ms": 1534.746408
+          },
+          {
+            "location": "dispatch",
+            "name": "void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<int, at::native::func_wrapper_t<int, at::native::sum_functor<int, int, int>::operator ()(at::TensorIterator &)::[lambda(int, int) (instance 1)]>, unsigned int, int, (int)4, (int)4>>(T3)",
+            "count": 110448,
+            "total_ms": 475.340173
+          },
+          {
+            "location": "dispatch",
+            "name": "void at::native::_scatter_gather_elementwise_kernel<(int)128, (int)8, void at::native::_cuda_scatter_gather_internal_kernel<(bool)1, int, long>::operator ()<at::native::ReduceAdd>(at::TensorIterator &, long, long, long, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+            "count": 110544,
+            "total_ms": 448.795678
+          },
+          {
+            "location": "dispatch",
+            "name": "void at::native::_scatter_gather_elementwise_kernel<(int)128, (int)8, void at::native::_cuda_scatter_fill_internal_kernel<at::native::OpaqueType<(int)4>, long>::operator ()<at::native::TensorAssign>(at::TensorIterator &, at::native::OpaqueType<(int)4>, long, long, long, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+            "count": 110544,
+            "total_ms": 339.548505
+          },
+          {
+            "location": "dispatch",
+            "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<int>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+            "count": 331632,
+            "total_ms": 270.373104
+          },
+          {
+            "location": "dispatch",
+            "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::BUnaryFunctor<long, long, long, at::native::binary_internal::div_floor_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long, long) (instance 1)]>, std::array<char *, (unsigned long)2>>(int, T2, T3)",
+            "count": 110544,
+            "total_ms": 236.250721
+          },
+          {
+            "location": "interstice",
+            "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)]::operator ()() const::[lambda(float) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+            "count": 2303,
+            "total_ms": 229.027826
+          },
+          {
+            "location": "interstice",
+            "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+            "count": 18576,
+            "total_ms": 198.340388
+          },
+          {
+            "location": "dispatch",
+            "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::<unnamed>::where_kernel_impl(at::TensorIterator &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 8)]::operator ()() const::[lambda(bool, long, long) (instance 1)], std::array<char *, (unsigned long)4>>(int, T2, T3)",
+            "count": 110544,
+            "total_ms": 151.142626
+          }
+        ],
+        "graph_ops": 0,
+        "graph_ops_labelled": 0,
+        "graph_label_coverage": 1.0,
+        "graph_moe_ops": 0,
+        "graph_moe_ops_unlabelled": 0,
+        "graph_moe_stranded_fraction": 0.0,
+        "step_window_overlaps": {
+          "pid687360.tid687360": 0,
+          "pid687361.tid687361": 0,
+          "pid687362.tid687362": 0,
+          "pid687363.tid687363": 0
+        },
+        "assertion_errors": []
+      },
+      "node01-ranks004-007": {
+        "instrumentation": {
+          "pid1197963.tid1197963": {
+            "steps": 576,
+            "sidecar_stage_copy_ms_per_step": 0.31727227430555555,
+            "sidecar_share_of_step_wall": 0.002836359041254509,
+            "profiler_overhead_in_trace_fraction": 8.633136248394702e-05,
+            "profiler_overhead_ms_in_window": 5.784729,
+            "profiler_overhead_events": 73
+          },
+          "pid1197964.tid1197964": {
+            "steps": 583,
+            "sidecar_stage_copy_ms_per_step": 0.30563871355060035,
+            "sidecar_share_of_step_wall": 0.002749328609293986,
+            "profiler_overhead_in_trace_fraction": 8.178194361026865e-05,
+            "profiler_overhead_ms_in_window": 5.511214,
+            "profiler_overhead_events": 74
+          },
+          "pid1197965.tid1197965": {
+            "steps": 582,
+            "sidecar_stage_copy_ms_per_step": 0.3169446288659794,
+            "sidecar_share_of_step_wall": 0.0028488756001365406,
+            "profiler_overhead_in_trace_fraction": 8.871085341451718e-05,
+            "profiler_overhead_ms_in_window": 5.973584,
+            "profiler_overhead_events": 73
+          },
+          "pid1197966.tid1197966": {
+            "steps": 580,
+            "sidecar_stage_copy_ms_per_step": 0.3056259724137931,
+            "sidecar_share_of_step_wall": 0.002742022152639963,
+            "profiler_overhead_in_trace_fraction": 0.0001680982515782214,
+            "profiler_overhead_ms_in_window": 11.300945,
+            "profiler_overhead_events": 74
+          }
+        },
+        "sqlite_path": "/n/netscratch/yu_lab/Lab/hyizhan/profiling/prof-pbcomm-eager-qwen-humaneval-bpr512/controlled-profiling/laser-comm/qwen-humaneval-deepep-ll-n2x4-dp8-bpr512-m22/replay_base_r/trace.node01-ranks004-007.replay-base-r.20260926T073149.033225Z.pid687180.sqlite",
+        "total_gpu_op_ms": 250462.193549,
+        "attributed_ms": 250264.962894,
+        "unattributed_fraction": 0.0007874667717521772,
+        "dropped_no_api_ops": 0,
+        "dropped_no_api_ms": 0.0,
+        "skipped_other_thread_ops": 0,
+        "skipped_other_thread_ms": 0.0,
+        "rule_fallback_ops": 0,
+        "rule_fallback_ms": 0.0,
+        "rule_default_ops": 1377197,
+        "rule_default_ms": 8081.02295,
+        "rule_default_top": [
+          {
+            "location": "compute",
+            "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+            "count": 111408,
+            "total_ms": 3413.467992
+          },
+          {
+            "location": "interstice",
+            "name": "void vllm::act_and_mul_kernel<c10::BFloat16, &vllm::silu_kernel<c10::BFloat16>, (bool)1>(T1 *, const T1 *, int)",
+            "count": 5328,
+            "total_ms": 1318.74269
+          },
+          {
+            "location": "dispatch",
+            "name": "void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<int, at::native::func_wrapper_t<int, at::native::sum_functor<int, int, int>::operator ()(at::TensorIterator &)::[lambda(int, int) (instance 1)]>, unsigned int, int, (int)4, (int)4>>(T3)",
+            "count": 111312,
+            "total_ms": 481.568851
+          },
+          {
+            "location": "dispatch",
+            "name": "void at::native::_scatter_gather_elementwise_kernel<(int)128, (int)8, void at::native::_cuda_scatter_gather_internal_kernel<(bool)1, int, long>::operator ()<at::native::ReduceAdd>(at::TensorIterator &, long, long, long, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+            "count": 111408,
+            "total_ms": 434.013401
+          },
+          {
+            "location": "dispatch",
+            "name": "void at::native::_scatter_gather_elementwise_kernel<(int)128, (int)8, void at::native::_cuda_scatter_fill_internal_kernel<at::native::OpaqueType<(int)4>, long>::operator ()<at::native::TensorAssign>(at::TensorIterator &, at::native::OpaqueType<(int)4>, long, long, long, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+            "count": 111408,
+            "total_ms": 333.937881
+          },
+          {
+            "location": "dispatch",
+            "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<int>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+            "count": 334224,
+            "total_ms": 270.15664
+          },
+          {
+            "location": "dispatch",
+            "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::BUnaryFunctor<long, long, long, at::native::binary_internal::div_floor_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long, long) (instance 1)]>, std::array<char *, (unsigned long)2>>(int, T2, T3)",
+            "count": 111408,
+            "total_ms": 233.541991
+          },
+          {
+            "location": "interstice",
+            "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)]::operator ()() const::[lambda(float) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+            "count": 2321,
+            "total_ms": 229.171565
+          },
+          {
+            "location": "interstice",
+            "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+            "count": 15984,
+            "total_ms": 170.607705
+          },
+          {
+            "location": "dispatch",
+            "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::<unnamed>::where_kernel_impl(at::TensorIterator &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 8)]::operator ()() const::[lambda(bool, long, long) (instance 1)], std::array<char *, (unsigned long)4>>(int, T2, T3)",
+            "count": 111408,
+            "total_ms": 150.166906
+          }
+        ],
+        "graph_ops": 0,
+        "graph_ops_labelled": 0,
+        "graph_label_coverage": 1.0,
+        "graph_moe_ops": 0,
+        "graph_moe_ops_unlabelled": 0,
+        "graph_moe_stranded_fraction": 0.0,
+        "step_window_overlaps": {
+          "pid1197963.tid1197963": 0,
+          "pid1197964.tid1197964": 0,
+          "pid1197965.tid1197965": 0,
+          "pid1197966.tid1197966": 0
+        },
+        "assertion_errors": []
+      }
+    }
+  },
+  "diagnostics_by_node": {
+    "node00-ranks000-003": {
+      "instrumentation": {
+        "pid687360.tid687360": {
+          "steps": 574,
+          "sidecar_stage_copy_ms_per_step": 0.30457729965156793,
+          "sidecar_share_of_step_wall": 0.002714266455417067,
+          "profiler_overhead_in_trace_fraction": 8.40158154479578e-05,
+          "profiler_overhead_ms_in_window": 5.620271,
+          "profiler_overhead_events": 73
+        },
+        "pid687361.tid687361": {
+          "steps": 577,
+          "sidecar_stage_copy_ms_per_step": 0.3189726239168111,
+          "sidecar_share_of_step_wall": 0.0028505135655789524,
+          "profiler_overhead_in_trace_fraction": 0.00020309233871691203,
+          "profiler_overhead_ms_in_window": 13.619677,
+          "profiler_overhead_events": 73
+        },
+        "pid687362.tid687362": {
+          "steps": 575,
+          "sidecar_stage_copy_ms_per_step": 0.31566541913043483,
+          "sidecar_share_of_step_wall": 0.0028172493362666746,
+          "profiler_overhead_in_trace_fraction": 0.00017687852703825716,
+          "profiler_overhead_ms_in_window": 11.842246,
+          "profiler_overhead_events": 74
+        },
+        "pid687363.tid687363": {
+          "steps": 577,
+          "sidecar_stage_copy_ms_per_step": 0.3053521386481802,
+          "sidecar_share_of_step_wall": 0.0027294776517450274,
+          "profiler_overhead_in_trace_fraction": 7.200671752885567e-05,
+          "profiler_overhead_ms_in_window": 4.828782,
+          "profiler_overhead_events": 73
+        }
+      },
+      "sqlite_path": "/n/netscratch/yu_lab/Lab/hyizhan/profiling/prof-pbcomm-eager-qwen-humaneval-bpr512/controlled-profiling/laser-comm/qwen-humaneval-deepep-ll-n2x4-dp8-bpr512-m22/replay_base_r/trace.node00-ranks000-003.replay-base-r.20260926T073149.033225Z.pid687180.sqlite",
+      "total_gpu_op_ms": 250708.587308,
+      "attributed_ms": 250455.255929,
+      "unattributed_fraction": 0.0010104615151804827,
+      "dropped_no_api_ops": 0,
+      "dropped_no_api_ms": 0.0,
+      "skipped_other_thread_ops": 0,
+      "skipped_other_thread_ms": 0.0,
+      "rule_fallback_ops": 0,
+      "rule_fallback_ms": 0.0,
+      "rule_default_ops": 1386611,
+      "rule_default_ms": 8349.631215,
+      "rule_default_top": [
+        {
+          "location": "compute",
+          "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+          "count": 110544,
+          "total_ms": 3388.685523
+        },
+        {
+          "location": "interstice",
+          "name": "void vllm::act_and_mul_kernel<c10::BFloat16, &vllm::silu_kernel<c10::BFloat16>, (bool)1>(T1 *, const T1 *, int)",
+          "count": 6192,
+          "total_ms": 1534.746408
+        },
+        {
+          "location": "dispatch",
+          "name": "void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<int, at::native::func_wrapper_t<int, at::native::sum_functor<int, int, int>::operator ()(at::TensorIterator &)::[lambda(int, int) (instance 1)]>, unsigned int, int, (int)4, (int)4>>(T3)",
+          "count": 110448,
+          "total_ms": 475.340173
+        },
+        {
+          "location": "dispatch",
+          "name": "void at::native::_scatter_gather_elementwise_kernel<(int)128, (int)8, void at::native::_cuda_scatter_gather_internal_kernel<(bool)1, int, long>::operator ()<at::native::ReduceAdd>(at::TensorIterator &, long, long, long, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+          "count": 110544,
+          "total_ms": 448.795678
+        },
+        {
+          "location": "dispatch",
+          "name": "void at::native::_scatter_gather_elementwise_kernel<(int)128, (int)8, void at::native::_cuda_scatter_fill_internal_kernel<at::native::OpaqueType<(int)4>, long>::operator ()<at::native::TensorAssign>(at::TensorIterator &, at::native::OpaqueType<(int)4>, long, long, long, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+          "count": 110544,
+          "total_ms": 339.548505
+        },
+        {
+          "location": "dispatch",
+          "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<int>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+          "count": 331632,
+          "total_ms": 270.373104
+        },
+        {
+          "location": "dispatch",
+          "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::BUnaryFunctor<long, long, long, at::native::binary_internal::div_floor_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long, long) (instance 1)]>, std::array<char *, (unsigned long)2>>(int, T2, T3)",
+          "count": 110544,
+          "total_ms": 236.250721
+        },
+        {
+          "location": "interstice",
+          "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)]::operator ()() const::[lambda(float) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+          "count": 2303,
+          "total_ms": 229.027826
+        },
+        {
+          "location": "interstice",
+          "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+          "count": 18576,
+          "total_ms": 198.340388
+        },
+        {
+          "location": "dispatch",
+          "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::<unnamed>::where_kernel_impl(at::TensorIterator &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 8)]::operator ()() const::[lambda(bool, long, long) (instance 1)], std::array<char *, (unsigned long)4>>(int, T2, T3)",
+          "count": 110544,
+          "total_ms": 151.142626
+        }
+      ],
+      "graph_ops": 0,
+      "graph_ops_labelled": 0,
+      "graph_label_coverage": 1.0,
+      "graph_moe_ops": 0,
+      "graph_moe_ops_unlabelled": 0,
+      "graph_moe_stranded_fraction": 0.0,
+      "step_window_overlaps": {
+        "pid687360.tid687360": 0,
+        "pid687361.tid687361": 0,
+        "pid687362.tid687362": 0,
+        "pid687363.tid687363": 0
+      },
+      "assertion_errors": []
+    },
+    "node01-ranks004-007": {
+      "instrumentation": {
+        "pid1197963.tid1197963": {
+          "steps": 576,
+          "sidecar_stage_copy_ms_per_step": 0.31727227430555555,
+          "sidecar_share_of_step_wall": 0.002836359041254509,
+          "profiler_overhead_in_trace_fraction": 8.633136248394702e-05,
+          "profiler_overhead_ms_in_window": 5.784729,
+          "profiler_overhead_events": 73
+        },
+        "pid1197964.tid1197964": {
+          "steps": 583,
+          "sidecar_stage_copy_ms_per_step": 0.30563871355060035,
+          "sidecar_share_of_step_wall": 0.002749328609293986,
+          "profiler_overhead_in_trace_fraction": 8.178194361026865e-05,
+          "profiler_overhead_ms_in_window": 5.511214,
+          "profiler_overhead_events": 74
+        },
+        "pid1197965.tid1197965": {
+          "steps": 582,
+          "sidecar_stage_copy_ms_per_step": 0.3169446288659794,
+          "sidecar_share_of_step_wall": 0.0028488756001365406,
+          "profiler_overhead_in_trace_fraction": 8.871085341451718e-05,
+          "profiler_overhead_ms_in_window": 5.973584,
+          "profiler_overhead_events": 73
+        },
+        "pid1197966.tid1197966": {
+          "steps": 580,
+          "sidecar_stage_copy_ms_per_step": 0.3056259724137931,
+          "sidecar_share_of_step_wall": 0.002742022152639963,
+          "profiler_overhead_in_trace_fraction": 0.0001680982515782214,
+          "profiler_overhead_ms_in_window": 11.300945,
+          "profiler_overhead_events": 74
+        }
+      },
+      "sqlite_path": "/n/netscratch/yu_lab/Lab/hyizhan/profiling/prof-pbcomm-eager-qwen-humaneval-bpr512/controlled-profiling/laser-comm/qwen-humaneval-deepep-ll-n2x4-dp8-bpr512-m22/replay_base_r/trace.node01-ranks004-007.replay-base-r.20260926T073149.033225Z.pid687180.sqlite",
+      "total_gpu_op_ms": 250462.193549,
+      "attributed_ms": 250264.962894,
+      "unattributed_fraction": 0.0007874667717521772,
+      "dropped_no_api_ops": 0,
+      "dropped_no_api_ms": 0.0,
+      "skipped_other_thread_ops": 0,
+      "skipped_other_thread_ms": 0.0,
+      "rule_fallback_ops": 0,
+      "rule_fallback_ms": 0.0,
+      "rule_default_ops": 1377197,
+      "rule_default_ms": 8081.02295,
+      "rule_default_top": [
+        {
+          "location": "compute",
+          "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+          "count": 111408,
+          "total_ms": 3413.467992
+        },
+        {
+          "location": "interstice",
+          "name": "void vllm::act_and_mul_kernel<c10::BFloat16, &vllm::silu_kernel<c10::BFloat16>, (bool)1>(T1 *, const T1 *, int)",
+          "count": 5328,
+          "total_ms": 1318.74269
+        },
+        {
+          "location": "dispatch",
+          "name": "void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<int, at::native::func_wrapper_t<int, at::native::sum_functor<int, int, int>::operator ()(at::TensorIterator &)::[lambda(int, int) (instance 1)]>, unsigned int, int, (int)4, (int)4>>(T3)",
+          "count": 111312,
+          "total_ms": 481.568851
+        },
+        {
+          "location": "dispatch",
+          "name": "void at::native::_scatter_gather_elementwise_kernel<(int)128, (int)8, void at::native::_cuda_scatter_gather_internal_kernel<(bool)1, int, long>::operator ()<at::native::ReduceAdd>(at::TensorIterator &, long, long, long, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+          "count": 111408,
+          "total_ms": 434.013401
+        },
+        {
+          "location": "dispatch",
+          "name": "void at::native::_scatter_gather_elementwise_kernel<(int)128, (int)8, void at::native::_cuda_scatter_fill_internal_kernel<at::native::OpaqueType<(int)4>, long>::operator ()<at::native::TensorAssign>(at::TensorIterator &, at::native::OpaqueType<(int)4>, long, long, long, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+          "count": 111408,
+          "total_ms": 333.937881
+        },
+        {
+          "location": "dispatch",
+          "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<int>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+          "count": 334224,
+          "total_ms": 270.15664
+        },
+        {
+          "location": "dispatch",
+          "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::BUnaryFunctor<long, long, long, at::native::binary_internal::div_floor_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long, long) (instance 1)]>, std::array<char *, (unsigned long)2>>(int, T2, T3)",
+          "count": 111408,
+          "total_ms": 233.541991
+        },
+        {
+          "location": "interstice",
+          "name": "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)]::operator ()() const::[lambda(float) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+          "count": 2321,
+          "total_ms": 229.171565
+        },
+        {
+          "location": "interstice",
+          "name": "void at::native::vectorized_elementwise_kernel<(int)8, at::native::FillFunctor<c10::BFloat16>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
+          "count": 15984,
+          "total_ms": 170.607705
+        },
+        {
+          "location": "dispatch",
+          "name": "void at::native::vectorized_elementwise_kernel<(int)2, at::native::<unnamed>::where_kernel_impl(at::TensorIterator &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 8)]::operator ()() const::[lambda(bool, long, long) (instance 1)], std::array<char *, (unsigned long)4>>(int, T2, T3)",
+          "count": 111408,
+          "total_ms": 150.166906
+        }
+      ],
+      "graph_ops": 0,
+      "graph_ops_labelled": 0,
+      "graph_label_coverage": 1.0,
+      "graph_moe_ops": 0,
+      "graph_moe_ops_unlabelled": 0,
+      "graph_moe_stranded_fraction": 0.0,
+      "step_window_overlaps": {
+        "pid1197963.tid1197963": 0,
+        "pid1197964.tid1197964": 0,
+        "pid1197965.tid1197965": 0,
+        "pid1197966.tid1197966": 0
+      },
+      "assertion_errors": []
+    }
+  }
+}
