@@ -155,6 +155,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
+from vllm.v1.worker.step_token_logger import maybe_create_step_token_logger
 from vllm.v1.worker.ubatch_utils import (
     UBatchSlice,
     UBatchSlices,
@@ -279,6 +280,11 @@ class GPUModelRunner(
         self.lora_config = vllm_config.lora_config
         self.load_config = vllm_config.load_config
         self.parallel_config = vllm_config.parallel_config
+        # Per-step real-vs-DP-padded token accounting; None unless
+        # VLLM_LASER_STEP_TOKENS_DIR is set.  See step_token_logger.py.
+        self.step_token_logger = maybe_create_step_token_logger(
+            self.parallel_config.data_parallel_rank
+        )
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
@@ -1342,6 +1348,17 @@ class GPUModelRunner(
             uniform_decode=uniform_decode,
             num_scheduled_tokens_per_request=num_scheduled_tokens,
         )
+
+        if self.step_token_logger is not None:
+            self.step_token_logger.record(
+                num_tokens_unpadded=num_tokens_unpadded,
+                num_tokens_across_dp=num_tokens_across_dp,
+                dp_rank=self.parallel_config.data_parallel_rank,
+                num_scheduled_tokens=num_scheduled_tokens,
+                num_reqs=num_reqs,
+                uniform_decode=uniform_decode,
+                dp_padding_allowed=allow_dp_padding,
+            )
 
         self.seq_lens.np[:num_reqs] = (
             self.input_batch.num_computed_tokens_cpu[:num_reqs] + num_scheduled_tokens

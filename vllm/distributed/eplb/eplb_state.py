@@ -33,6 +33,7 @@ from dataclasses import dataclass
 import torch
 from torch.distributed import ProcessGroup, all_reduce
 
+import vllm.envs as envs
 from vllm.config import ModelConfig, ParallelConfig
 from vllm.distributed.parallel_state import (
     get_ep_group,
@@ -215,8 +216,111 @@ class EplbState:
         This is a constant and is taken from the config.
         """
         self.expert_rearrangement_step_interval: int = 0
+        # Load-driven rearrangements that have COMMITTED a placement. The
+        # profile-run dummy is excluded: it reserves communication memory and
+        # returns before touching the maps (see `rearrange`). Compared against
+        # VLLM_EPLB_MAX_REARRANGEMENTS to support "place once, then freeze".
+        self.rearrangements_committed: int = 0
 
     @staticmethod
+    @staticmethod
+    def _load_oracle_initial_map(
+        num_moe_layers: int,
+        num_physical_experts: int,
+        num_logical_experts: int,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """Per-layer physical->logical map from VLLM_EPLB_INITIAL_MAP, or None.
+
+        EPLB otherwise can only place from load it has already served: the
+        first rearrangement decides on whatever window happened to elapse.
+        This lets a placement computed OFFLINE -- e.g. rank-pinned against
+        demand replayed from a captured score trace -- be installed before
+        the first token, so a run can be measured against a placement that
+        never had to learn anything. Pair it with an eplb step interval
+        larger than the run (or VLLM_EPLB_MAX_REARRANGEMENTS) or the live
+        policy will overwrite it.
+
+        File: .npz or .npy holding an integer array shaped
+        [num_moe_layers, num_physical_experts]. A .npz must carry it under
+        `physical_to_logical_map`; any other arrays (metadata) are ignored.
+        Every logical expert must appear at least once or some expert would
+        have no home, so that is checked rather than trusted.
+        """
+        path = envs.VLLM_EPLB_INITIAL_MAP
+        if not path:
+            return None
+        import numpy as np
+
+        loaded = np.load(path, allow_pickle=False)
+        if hasattr(loaded, "files"):
+            key = "physical_to_logical_map"
+            if key not in loaded.files:
+                raise ValueError(
+                    f"VLLM_EPLB_INITIAL_MAP={path} has no '{key}' array; "
+                    f"found {sorted(loaded.files)}"
+                )
+            arr = loaded[key]
+        else:
+            arr = loaded
+        arr = np.asarray(arr)
+        expected = (num_moe_layers, num_physical_experts)
+        if arr.shape != expected:
+            raise ValueError(
+                f"VLLM_EPLB_INITIAL_MAP={path} has shape {arr.shape}, "
+                f"expected {expected} (num_moe_layers, num_physical_experts)"
+            )
+        if arr.min() < 0 or arr.max() >= num_logical_experts:
+            raise ValueError(
+                f"VLLM_EPLB_INITIAL_MAP={path} holds logical ids outside "
+                f"[0, {num_logical_experts})"
+            )
+        covered = np.unique(arr.reshape(-1))
+        if covered.size != num_logical_experts:
+            missing = sorted(set(range(num_logical_experts)) - set(covered.tolist()))
+            raise ValueError(
+                f"VLLM_EPLB_INITIAL_MAP={path} never places logical experts "
+                f"{missing[:8]}{'...' if len(missing) > 8 else ''}; every "
+                "logical expert needs at least one physical slot"
+            )
+        logger.info(
+            "EPLB initial placement loaded from %s: %d layers x %d physical "
+            "slots. The live policy will overwrite this at the first "
+            "rearrangement unless the step interval outlasts the run.",
+            path,
+            num_moe_layers,
+            num_physical_experts,
+        )
+        return torch.tensor(arr, dtype=torch.long, device=device)
+
+    @staticmethod
+    def _invert_placement(
+        physical_to_logical_map: torch.Tensor,
+        num_logical_experts: int,
+        max_slots_per_logical_expert: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """[L, P] physical->logical  ->  ([L, E, slots] logical->physical,
+        [L, E] replica count). Same construction the flat initial map uses,
+        done per layer so layers may place differently."""
+        num_layers = physical_to_logical_map.shape[0]
+        device = physical_to_logical_map.device
+        logical_to_physical_map = torch.full(
+            (num_layers, num_logical_experts, max_slots_per_logical_expert),
+            -1,
+            device=device,
+            dtype=torch.long,
+        )
+        logical_replica_count = torch.zeros(
+            (num_layers, num_logical_experts), device=device, dtype=torch.long
+        )
+        for layer in range(num_layers):
+            for slot in range(physical_to_logical_map.shape[1]):
+                logical_idx = int(physical_to_logical_map[layer, slot])
+                count = int(logical_replica_count[layer, logical_idx])
+                logical_to_physical_map[layer, logical_idx, count] = slot
+                logical_replica_count[layer, logical_idx] += 1
+        return logical_to_physical_map, logical_replica_count
+
     def build_initial_global_physical_to_logical_map(
         num_routed_experts: int,
         num_redundant_experts: int,
@@ -284,16 +388,6 @@ class EplbState:
         Build the initial EPLB state.
         """
         self.validate_ep_configuration(model)
-        physical_to_logical_map_list = (
-            EplbState.build_initial_global_physical_to_logical_map(
-                model.num_routed_experts,
-                model.num_redundant_experts,
-            )
-        )
-        physical_to_logical_map = torch.tensor(
-            physical_to_logical_map_list,
-            device=self.device,
-        )
         # Assuming 8 GPUs per node, this supports up to
         # (1023 + 1) / 8 = 128 nodes for now.
         # TODO(rui): make this configurable
@@ -303,47 +397,27 @@ class EplbState:
             f"must be less than or equal to {MAX_EXPERT_REDUNDANCY}"
         )
         max_slots_per_logical_expert = MAX_EXPERT_REDUNDANCY + 1
-        logical_to_physical_map = torch.full(
-            (model.num_logical_experts, max_slots_per_logical_expert),
-            -1,
-            device=self.device,
-        )
-        logical_replica_count = torch.zeros(
-            (model.num_logical_experts,),
-            device=self.device,
-            dtype=torch.long,
-        )
 
-        for i in range(model.num_physical_experts):
-            logical_idx = physical_to_logical_map[i]
-            logical_to_physical_map[logical_idx, logical_replica_count[logical_idx]] = i
-            logical_replica_count[logical_idx] += 1
+        physical_to_logical_map = self._load_oracle_initial_map(
+            model.num_moe_layers,
+            model.num_physical_experts,
+            model.num_logical_experts,
+            self.device,
+        )
+        if physical_to_logical_map is None:
+            # Default: one deterministic arrangement, duplicated across layers.
+            physical_to_logical_map = torch.tensor(
+                EplbState.build_initial_global_physical_to_logical_map(
+                    model.num_routed_experts,
+                    model.num_redundant_experts,
+                ),
+                device=self.device,
+            ).unsqueeze(0).expand(model.num_moe_layers, -1).contiguous()
 
-        # Duplicate initial mapping for all layers
-        physical_to_logical_map = (
-            physical_to_logical_map.unsqueeze(0)
-            .expand(
-                model.num_moe_layers,
-                -1,
-            )
-            .contiguous()
-        )
-        logical_to_physical_map = (
-            logical_to_physical_map.unsqueeze(0)
-            .expand(
-                model.num_moe_layers,
-                -1,
-                -1,
-            )
-            .contiguous()
-        )
-        logical_replica_count = (
-            logical_replica_count.unsqueeze(0)
-            .expand(
-                model.num_moe_layers,
-                -1,
-            )
-            .contiguous()
+        logical_to_physical_map, logical_replica_count = self._invert_placement(
+            physical_to_logical_map,
+            model.num_logical_experts,
+            max_slots_per_logical_expert,
         )
 
         expert_load_pass = torch.zeros(
@@ -535,6 +609,22 @@ class EplbState:
         self.expert_rearrangement_step += 1
         if self.expert_rearrangement_step >= self.expert_rearrangement_step_interval:
             self.expert_rearrangement_step = 0
+            max_rearrangements = envs.VLLM_EPLB_MAX_REARRANGEMENTS
+            if max_rearrangements and self.rearrangements_committed >= (
+                max_rearrangements
+            ):
+                # Frozen placement. Every rank reaches this with the same
+                # counter and the same cap, so they all skip the rearrangement
+                # collective together and stay in lockstep.
+                logger.info_once(
+                    "EPLB placement frozen after %d rearrangement(s) "
+                    "(VLLM_EPLB_MAX_REARRANGEMENTS=%d); experts will not move "
+                    "again.",
+                    self.rearrangements_committed,
+                    max_rearrangements,
+                )
+                return
+            self.rearrangements_committed += 1
             self.rearrange()
 
     def rearrange(

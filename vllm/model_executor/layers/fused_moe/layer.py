@@ -2361,7 +2361,9 @@ class LaserRoutingMixin:
     _laser_post_balance_pool_ids_cache = None
     _laser_post_balance_pool_prob_cache = None
     _laser_stats_fanout_cache = None
-    _laser_stats_ones_cache = None
+    # Per-slot validity weights for the routing-stat scatters (1.0 for a real
+    # expert id, 0.0 for a negative sentinel). Replaces the all-ones scratch.
+    _laser_stats_weight_cache = None
     # Class-shared token owner-rank buffer (AGRS per-token locality): all
     # layers of a step share the same DP chunk sizes, so one buffer + one
     # fill serves every layer. Retention mirrors the scratch getters.
@@ -2370,8 +2372,7 @@ class LaserRoutingMixin:
     _laser_retained_owner_ranks_bufs = []
     _laser_stats_ids64_cache = None
     _laser_stats_owner_cache = None
-    # (data_ptr, numel) of the last fully-filled ones scratch, per cache.
-    _laser_stats_ones_filled = (0, 0)
+    # (data_ptr, numel) of the last fully-filled ones scratch.
     _laser_ema_ones_filled = (0, 0)
     # Physical expert -> EP-rank lookup table for the stats fanout.
     _laser_stats_owner_table = None
@@ -3291,15 +3292,29 @@ class LaserRoutingMixin:
                     self.__class__.__name__,
                 )
         if envs.VLLM_LASER_DEBUG_LOCALITY:
+            # cost_sum alone cannot tell two ranks apart: every rank's vector
+            # holds the same multiset of tier values and only differs in WHICH
+            # experts are zero-cost. Log that index set, so a rank routing
+            # against another rank's locality view is visible here instead of
+            # only in a routing-statistics post-mortem.
+            zero_idx = (self.laser_locality_costs == 0).nonzero().flatten()
+            n_local = int(zero_idx.numel())
+            local_lo = int(zero_idx[0].item()) if n_local else -1
+            local_hi = int(zero_idx[-1].item()) if n_local else -1
             logger.info(
-                "[laser-locality] %s enable=%s all2all=%s expert_map=%s "
-                "enabled=%s cost_sum=%.3f tiers=%s",
+                "[laser-locality] %s ep_rank=%s enable=%s all2all=%s "
+                "expert_map=%s enabled=%s cost_sum=%.3f "
+                "zero_cost_experts=[%d..%d] n=%d tiers=%s",
                 getattr(self, "layer_name", self.__class__.__name__),
+                getattr(self, "ep_rank", None),
                 enable_locality,
                 use_all2all_kernels,
                 expert_map is not None,
                 self.laser_locality_enabled,
                 float(self.laser_locality_costs.sum().item()),
+                local_lo,
+                local_hi,
+                n_local,
                 self._laser_comm_tiers,
             )
 
@@ -4324,16 +4339,24 @@ class LaserRoutingMixin:
         baked at capture time inside CUDA graphs (== padded M there), so
         replayed padding rows are included. The stats logger records true
         scheduled-token counts alongside for reference.
+
+        Those replayed rows can carry the -1 invalid marker rather than a
+        written expert id, so every slot is WEIGHTED by its validity instead
+        of being folded into a real expert. The previous
+        `clamp_(0, num_experts - 1)` guard mapped -1 onto expert 0, which does
+        not merely inflate a bin: under capture it made expert 0 hold ~95% of
+        the recorded assignments and collapsed the recorded fan-out to ~1,
+        while eager runs -- where no invalid slot exists -- stayed exact. A
+        zero weight drops the slot the way the DeepEP dispatch sidecar's
+        overflow bucket does, and leaves the contamination VISIBLE: valid
+        assignments per row, `agg_total / routed_tokens`, falls below topk
+        exactly in proportion to the invalid slots.
         """
         rows = self._laser_active_rows(M)
         if rows <= 0:
             return
         num_assignments = rows * topk
         scratch_len = self._laser_scratch_rows(rows, device) * topk
-        # Final ids are valid expert ids on every production path; the
-        # in-place clamp on a persistent scratch is a cheap guard so a
-        # sentinel could never corrupt the scatter, without the two fresh
-        # per-call allocations the .to() + clamp pair used to make.
         safe_ids = self._get_laser_scratch(
             "_laser_stats_ids64_cache",
             (scratch_len,),
@@ -4341,22 +4364,25 @@ class LaserRoutingMixin:
             device=device,
         ).narrow(0, 0, num_assignments)
         safe_ids.copy_(topk_ids[:rows].reshape(-1))
-        safe_ids.clamp_(0, self.global_num_experts - 1)
-        ones_full = self._get_laser_scratch(
-            "_laser_stats_ones_cache",
+        # Per-slot validity weight, built in place on a persistent scratch so
+        # the hot path keeps its no-allocation, no-sync, graph-safe shape:
+        #   copy ids -> clamp to [-1, 0] -> +1  ==>  0.0 for any negative
+        # sentinel, 1.0 for a real expert id. This replaces the all-ones
+        # vector the scatters used to share.
+        weights = self._get_laser_scratch(
+            "_laser_stats_weight_cache",
             (scratch_len,),
             dtype=torch.float64,
             device=device,
-        )
-        # An all-ones scratch never changes; refill only when the underlying
-        # buffer was (re)allocated instead of on every call.
-        ones_key = (ones_full.data_ptr(), ones_full.numel())
-        if self._laser_stats_ones_filled != ones_key:
-            ones_full.fill_(1.0)
-            self._laser_stats_ones_filled = ones_key
-        ones = ones_full.narrow(0, 0, num_assignments)
+        ).narrow(0, 0, num_assignments)
+        weights.copy_(safe_ids)
+        weights.clamp_(-1.0, 0.0)
+        weights.add_(1.0)
+        # Index safety only: wherever this clamp changes a value the weight is
+        # already 0, so the destination bin is irrelevant.
+        safe_ids.clamp_(0, self.global_num_experts - 1)
         counts = self._laser_runtime_buffer("laser_stats_expert_counts", device)
-        counts.scatter_add_(0, safe_ids, ones)
+        counts.scatter_add_(0, safe_ids, weights)
 
         # Token fan-out: distinct EP owner ranks per token. With ep_size == 1
         # every token trivially covers the single rank (fanout == 1). The
@@ -4396,8 +4422,10 @@ class LaserRoutingMixin:
         fan.scatter_add_(
             1,
             owner_ranks.view(rows, topk),
-            ones.view(rows, topk),
+            weights.view(rows, topk),
         )
+        # A rank only counts as covered if a VALID slot landed on it, so a
+        # fully-invalid row contributes fan-out 0 rather than a spurious 1.
         covered = (fan > 0).sum(dim=1, dtype=torch.float64)
         self._laser_runtime_buffer("laser_stats_fanout_sum", device).add_(
             covered.sum()

@@ -1497,6 +1497,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_LASER_PB_VIRTUAL_RANKS": lambda: int(
         os.getenv("VLLM_LASER_PB_VIRTUAL_RANKS", "0")
     ),
+    # Path to a .npz/.npy holding an integer [num_moe_layers,
+    # num_physical_experts] physical->logical map, installed as EPLB's INITIAL
+    # placement in place of the default [0..N-1] + [0..R-1] arrangement. Lets a
+    # placement computed offline (e.g. rank-pinned against demand replayed from
+    # a captured score trace) be in force before the first token, instead of
+    # EPLB only ever placing from load it has already served. Pair it with a
+    # step interval that outlasts the run, or the live policy overwrites it.
+    "VLLM_EPLB_INITIAL_MAP": lambda: os.getenv("VLLM_EPLB_INITIAL_MAP", ""),
+    # Cap on how many load-driven EPLB rearrangements may COMMIT a placement
+    # (the profile-run dummy never commits and is not counted). 0 = unlimited,
+    # the default. 1 gives "place once, then freeze": every rank still gets its
+    # rank_pinned replicas, but the placement is static for the rest of the
+    # run, so a measurement grid sees one unchanging layout. The cap is read
+    # identically on every rank and compared against a counter every rank
+    # increments in lockstep, so ranks skip the rearrangement collective
+    # together.
+    "VLLM_EPLB_MAX_REARRANGEMENTS": lambda: int(
+        os.getenv("VLLM_EPLB_MAX_REARRANGEMENTS", "0")
+    ),
     # Debug/diagnostic toggles: one-time locality-state dump, per-chunk device
     # sync, and finalized-id validation. All add hot-path cost when set.
     "VLLM_LASER_DEBUG_LOCALITY": lambda: os.getenv(
