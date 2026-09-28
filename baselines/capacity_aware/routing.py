@@ -303,8 +303,24 @@ def capacity_aware_route_parts(
         torch.zeros_like(safe_local, dtype=probs.dtype),
     )
     packed = torch.cat([p_top, p_local], dim=1)
+    ids_packed = torch.cat([ids_top, ids_local], dim=1)
+
+    # The released code caps a token at max_experts_per_token experts. The trim
+    # above already guarantees that, but it only MASKS the surplus slots, so the
+    # tensor stays k + m wide. Narrow it here: a dispatch backend sizes its
+    # buffers by the slot count, and DeepEP's low-latency kernel hard-asserts
+    # num_topk <= 11 (internode_ll.cu), which k + m exceeds for any realistic
+    # EP width. Valid slots keep their left-to-right order (top-k first, then
+    # local experts), so the renormalisation sum is bit-identical -- the slots
+    # dropped here all carry weight 0.
+    if max_experts_per_token is not None and max_experts_per_token < packed.shape[1]:
+        valid = (ids_packed != INVALID_EXPERT_ID).to(torch.int8)
+        order = torch.argsort(valid, dim=1, descending=True, stable=True)
+        packed = packed.gather(1, order)[:, :max_experts_per_token]
+        ids_packed = ids_packed.gather(1, order)[:, :max_experts_per_token]
+
     denom = sequential_sum(packed).clamp_min(1e-20) if renormalize else None
-    return packed, denom, torch.cat([ids_top, ids_local], dim=1).to(torch.int32)
+    return packed, denom, ids_packed.to(torch.int32)
 
 
 def capacity_aware_route(

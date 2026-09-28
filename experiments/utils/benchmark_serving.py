@@ -254,6 +254,36 @@ async def get_request(
         await asyncio.sleep(interval)
 
 
+# Every key compute_steady_state_metrics() can report.  The function returns
+# this exact key set on EVERY path, including the ones where no steady state
+# could be measured, so that (a) callers may read any field without guarding on
+# presence and (b) every result JSON carries the same schema regardless of how
+# the run went.  Numeric fields are None when unavailable; steady_state_warning
+# then says why.
+_STEADY_KEYS = (
+    "steady_window_start_s",
+    "steady_window_end_s",
+    "steady_window_s",
+    "steady_window_frac_of_duration",
+    "steady_concurrency_plateau",
+    "steady_concurrency_drift",
+    "steady_output_tokens",
+    "steady_output_throughput",
+    "steady_mean_itl_ms",
+    "steady_median_itl_ms",
+    "steady_p99_itl_ms",
+)
+
+
+def _no_steady_state(warning):
+    """Full-schema result for a run with no measurable steady state."""
+    return {
+        "steady_state_valid": False,
+        "steady_state_warning": warning,
+        **{k: None for k in _STEADY_KEYS},
+    }
+
+
 def compute_steady_state_metrics(outputs, benchmark_start_time):
     """Score the run over its steady-state plateau instead of its whole duration.
 
@@ -276,7 +306,9 @@ def compute_steady_state_metrics(outputs, benchmark_start_time):
     starts to matter.  Token-emission accounting has no length bias; a long
     request simply contributes its tokens to whichever windows they land in.
 
-    Returns {} when there is nothing trustworthy to report.
+    Always returns the same key set (see _STEADY_KEYS); numeric fields are
+    None and steady_state_valid is False when there is nothing trustworthy
+    to report, so callers never have to test for a key's presence.
     """
     spans = []  # (start, end) relative to benchmark start
     emissions = []  # (emission_time, itl_seconds) per generated token
@@ -297,11 +329,17 @@ def compute_steady_state_metrics(outputs, benchmark_start_time):
             t += gap
             emissions.append((t, gap))
     if len(spans) < 2 or not emissions:
-        return {}
+        return _no_steady_state(
+            "no steady state: fewer than 2 requests carried start times, or no "
+            "tokens were generated."
+        )
 
     send_end = max(start for start, _ in spans)
     if send_end <= 0:
-        return {}
+        return _no_steady_state(
+            "no steady state: every request started at or before the benchmark "
+            "start, so there is no send window to measure over."
+        )
 
     # Where does the ramp end?  In an open-loop run with arrival rate r and
     # request latency L, in-flight count is N(t) = r * min(t, L): concurrency
@@ -324,29 +362,35 @@ def compute_steady_state_metrics(outputs, benchmark_start_time):
         if t <= send_end:
             curve.append((t, live))
     if not curve:
-        return {}
+        return _no_steady_state(
+            "no steady state: the in-flight concurrency curve is empty."
+        )
     conc = sorted(c for _, c in curve)
     plateau = conc[min(len(conc) - 1, int(0.95 * len(conc)))]  # p95, not median
 
     window_start, window_end = ramp_end, send_end
     span = window_end - window_start
     if span <= 0:
-        return {
-            "steady_state_valid": False,
-            "steady_state_warning": (
-                f"no steady state at all: the {ramp_end:.1f}s ramp consumed the "
-                f"whole {send_end:.1f}s send window. Lengthen "
-                "--request-duration or shorten the output length."
-            ),
-        }
+        return _no_steady_state(
+            f"no steady state at all: the {ramp_end:.1f}s ramp consumed the "
+            f"whole {send_end:.1f}s send window. Lengthen --request-duration "
+            "or shorten the output length. Usually means the offered rate is "
+            "far past capacity."
+        )
 
     inside = [gap for t, gap in emissions if window_start <= t <= window_end]
     if not inside:
-        return {}
+        return _no_steady_state(
+            f"no steady state: no tokens were emitted inside the "
+            f"{window_start:.1f}s-{window_end:.1f}s window."
+        )
 
     itls_ms = sorted(gap * 1000 for gap in inside if gap is not None)
     if not itls_ms:
-        return {}
+        return _no_steady_state(
+            "no steady state: the window contains only first tokens, so there "
+            "are no inter-token gaps to summarise."
+        )
 
     # Is the plateau actually flat?  Cutting the ramp at the fill time assumes a
     # steady state exists; it does not prove one.  A server that is slowly
@@ -958,7 +1002,11 @@ async def benchmark(
     )
 
     steady = compute_steady_state_metrics(outputs, benchmark_start_time)
-    if steady and "steady_window_s" in steady:
+    # Read through .get(): compute_steady_state_metrics reports the same keys on
+    # every path, but the numeric ones are None whenever no steady state could
+    # be measured -- which is exactly the overload case this block used to crash
+    # on (KeyError: 'steady_window_s') and take the whole sweep down with it.
+    if steady.get("steady_window_s") is not None:
         print(
             "{:<40} {:<10.2f}".format(
                 "Steady-state window (s):", steady["steady_window_s"]
@@ -979,7 +1027,16 @@ async def benchmark(
             + (steady.get("steady_state_warning") or "ramp-dominated run")
         )
     else:
-        print("Steady-state window: unavailable (no per-request start times)")
+        print("{:<40} {:<10}".format("Steady-state window (s):", "unavailable"))
+    # Print the warning rather than only burying it in the JSON. An invalid
+    # steady state means the offered rate is past capacity and the run's
+    # headline numbers are an average over a moving operating point -- the
+    # single most important thing to know while a rate ladder is running.
+    if not steady.get("steady_state_valid"):
+        print(
+            "*** STEADY STATE INVALID: "
+            + (steady.get("steady_state_warning") or "reason unavailable")
+        )
 
     result = {
         **steady,

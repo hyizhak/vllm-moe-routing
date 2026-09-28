@@ -163,6 +163,56 @@ def annotate_result(
     os.replace(tmpfile, outfile)
 
 
+def report_result(outfile, input_len, output_len, arrival_rate) -> None:
+    """Echo the run's headline numbers, reading them back from the result JSON.
+
+    Reports the benchmark's DEFAULT whole-duration metrics. The steady-window
+    figures are still computed and stored in the JSON, but they are a
+    diagnostic note here, not the headline: gating on ``steady_state_valid``
+    threw away most of a ladder (40911898: 22 of 30 points) for concurrency
+    drift that does not bias an A/B comparison, because both arms are driven by
+    the same client at the same rate and drift together.
+
+    Deliberately reads the file rather than parsing the client's stdout: the
+    stdout is captured and dropped on the success path, and the JSON is the
+    artifact every downstream consumer already trusts. Never raises -- a
+    reporting problem must not fail a benchmark that otherwise succeeded.
+    """
+    if not outfile:
+        return
+    try:
+        with open(outfile) as f:
+            d = json.load(f)
+    except Exception as exc:  # noqa: BLE001 - reporting only
+        print(f"[result] could not read {outfile}: {exc}")
+        return
+
+    def fmt(key, spec=".1f"):
+        v = d.get(key)
+        return format(v, spec) if isinstance(v, (int, float)) else "n/a"
+
+    print(
+        f"[result] io=({input_len},{output_len}) ar={arrival_rate}: "
+        f"tput={fmt('output_throughput')} tok/s "
+        f"tpot={fmt('mean_tpot_ms', '.2f')} ms "
+        f"itl_p99={fmt('p99_itl_ms', '.1f')} ms "
+        f"ttft_p50={fmt('median_ttft_ms', '.1f')} ms "
+        f"e2el={fmt('mean_e2el_ms', '.0f')} ms"
+    )
+
+    # Steady window, demoted to a note. Still worth printing: a huge drift with
+    # a tiny window means the ladder has run past capacity, which is a reason to
+    # stop climbing even though it does not invalidate the A/B at this rung.
+    span = d.get("steady_window_s")
+    drift = d.get("steady_concurrency_drift")
+    if span is not None and drift is not None:
+        state = "ok" if d.get("steady_state_valid") else "drifting"
+        print(
+            f"[result]   (steady note: {state}, window={span:.1f}s "
+            f"drift={drift:+.1%})"
+        )
+
+
 def benchmark_max_concurrency_args(concurrency: int | None) -> list[str]:
     """Translate the config's system-wide client concurrency into CLI args."""
     if concurrency is None:
@@ -176,7 +226,7 @@ def benchmark_max_concurrency_args(concurrency: int | None) -> list[str]:
 def run_benchmark(common_args, result_dir, dataset, dataset_path,
                   input_len, output_len, concurrency, num_prompts, arrival_rate=0,
                   warmup_prompts=0, request_duration=None, imbalance=None,
-                  gate=None, bench_retries=0):
+                  gate=None, bench_retries=0, few_shot=0):
     """Run benchmark for a single combination of parameters.
 
     Returns (ok, contaminated): ok mirrors the old bool (exit 0 + JSON
@@ -201,6 +251,11 @@ def run_benchmark(common_args, result_dir, dataset, dataset_path,
         args += ["--hf-output-len", str(output_len)]
         input_len = 0  # HF dataset defines its own input lengths
 
+    if few_shot > 0:
+        # Only the GSM8K/HumanEval samplers understand few_shot; the CLI arg is
+        # inert elsewhere, so guard on >0 rather than on the dataset name.
+        args += ["--few-shot", str(few_shot)]
+
     args += ["--num-prompts", str(num_prompts)]
     args += benchmark_max_concurrency_args(concurrency)
     if arrival_rate > 0:
@@ -219,6 +274,11 @@ def run_benchmark(common_args, result_dir, dataset, dataset_path,
 
     dataset_tag = dataset_path if dataset == "hf" else dataset
     dataset_tag = dataset_tag.replace("/", "_").replace("\\", "_").replace(" ", "_")
+    if few_shot > 0:
+        # An hf dataset reports input_len 0, so the io tag cannot distinguish a
+        # few-shot run from its zero-shot twin -- without this they collide on
+        # the same filename in the same result dir.
+        dataset_tag = f"{dataset_tag}_{few_shot}shot"
     if dataset == "imbalanced-random":
         # Keep runs at different imbalance levels in separate files.
         dataset_tag = f"{dataset_tag}_imb{imbalance}"
@@ -294,6 +354,11 @@ def run_benchmark(common_args, result_dir, dataset, dataset_path,
                 f"[health] WARNING: result remains contaminated after "
                 f"{attempt} retr{'y' if attempt == 1 else 'ies'}: {outfile}"
             )
+        # Surface the headline numbers in the SWEEP log. benchmark_serving
+        # prints them itself, but subprocess.run(capture_output=True) above
+        # swallows the client's stdout on success and only stderr is echoed on
+        # failure -- so without this nothing a human reads sees the result.
+        report_result(outfile, input_len, output_len, arrival_rate)
         print(
             f"Finished io=({input_len},{output_len}), mc={concurrency}, np={num_prompts}, "
             f"ar={arrival_rate}, {dataset_tag}, saved: {outfile}"
@@ -402,6 +467,7 @@ def main():
     arrival_rates = cfg.get("arrival_rate", [0])
     warmup_prompts = cfg.get("warmup_prompts", 0)
     request_duration = cfg.get("request_duration", None)
+    few_shot = int(cfg.get("few_shot", 0) or 0)
     slo = cfg.get("slo") or {}
     save_detailed = bool(cfg.get("save_detailed", False))
     benchmark_extra_args = cfg.get("benchmark_extra_args", [])
@@ -514,11 +580,13 @@ def main():
                             imbalance,
                             gate,
                             bench_retries,
+                            few_shot,
                         )
                         cell = (
                             f"{dataset} ar={arrival_rate} io=({input_len},{output_len}) "
                             f"mc={concurrency} np={num_prompts}"
                             + (f" imb={imbalance}" if imbalance is not None else "")
+                            + (f" {few_shot}shot" if few_shot > 0 else "")
                         )
                         if not ok:
                             failures.append(cell)

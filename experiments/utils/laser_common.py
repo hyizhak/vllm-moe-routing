@@ -46,8 +46,26 @@ DATASET_SPECS: dict[str, dict[str, Any]] = {
 
 BENCHMARK_DATASET_ALIASES = {
     "gsm8k": ["hf", "openai/gsm8k"],
+    "gsm8k-4shot": ["hf", "openai/gsm8k"],
+    "gsm8k-8shot": ["hf", "openai/gsm8k"],
     "humaneval": ["hf", "openai/openai_humaneval"],
     "random": ["random", ""],
+}
+
+# Aliases that are the same HF dataset as their base, differing only in how
+# many solved CoT exemplars get prepended to each prompt. The point is a
+# PREFILL-HEAVY workload on REAL text: every prefill-heavy cell in the campaign
+# so far used --dataset random, so dataset content and input length are
+# confounded there, and these aliases are the arm that separates them.
+#
+# Measured prompt lengths, Mixtral tokenizer over 200 gsm8k test questions:
+#   0-shot  mean 115 tokens  (what every io0x256 cell in the corpus runs)
+#   4-shot  mean 431 tokens  (length-matched to the random io512x128 cell)
+#   8-shot  mean 807 tokens  (p5-p95 774-864; 2 chunked-prefill steps at
+#                             trio 512, so >=1 full 512-token MoE step/request)
+BENCHMARK_DATASET_FEW_SHOT = {
+    "gsm8k-4shot": 4,
+    "gsm8k-8shot": 8,
 }
 
 SCORE_METRIC_KEY = {
@@ -157,6 +175,44 @@ MODEL_ROUTING_CONFIGS = {
         "warmup_steps": 5,
         "I_max": 12.2,
     },
+    "qwen235b": {
+        # Qwen3-235B-A22B-Instruct-2507. Verified from the downloaded
+        # config.json: 94 layers, hidden 4096, moe_intermediate 1536,
+        # 128 experts, top-8, bf16.
+        #
+        # Registered to be run at TP4 x DP2 (not DP8): per-DP-rank decode
+        # batch is decoding_total / DP, so halving DP from 8 to 2 is a 4x
+        # multiplier on the MoE batch, and 22B active (vs 3B for qwen)
+        # slows each decode step so more sequences sit in flight. Together
+        # those are the two levers that move this model into the batch
+        # regime where LASER wins.
+        #
+        # WARNING -- the batched Triton kernel is UNTUNED for this model.
+        # At EP8 the shape is E=16, N=1536; configs/ has E=16,N=768 (which
+        # is Qwen3-30B) and nothing at N=1536, so lookup falls back to the
+        # contiguous config. Both arms are equally untuned so the A/B stays
+        # fair, but absolute numbers are not comparable to the tuned models
+        # and a bad config can swamp a ~5% routing effect. Tune it the way
+        # 77deb53d0 tuned the others before treating results as final.
+        "model_path": "Qwen/Qwen3-235B-A22B-Instruct-2507",
+        "laser_stage_params": {
+            "early": {"epsilon_high": 1, "t_fix": 0.3},
+            "middle": {"epsilon_high": 1, "t_fix": 0.3},
+            "final": {"epsilon_high": 1, "t_fix": 0.3},
+        },
+        "laser_common_params": {
+            "max_candidates": 32,
+            "noise_multiplier": 0.0,
+            "chunk_size": 32,
+        },
+        # Same router geometry as "qwen" (128 experts, top-8), so its m grid
+        # transfers rather than needing a fresh sweep. Inherited, not measured
+        # on this model -- re-check if the RF curve is ever run here.
+        "candidate_m_values": [10, 16, 22],
+        "num_layers": 94,
+        "warmup_steps": 5,
+        "I_max": 12.2,
+    },
     "llama4": {
         "model_path": "nvidia/Llama-4-Scout-17B-16E-Instruct-FP8",
         "laser_stage_params": {
@@ -195,6 +251,7 @@ THROUGHPUT_MODEL_LASER_CM = {
     "mixtral": {"c": 6, "m_list": [3, 4, 5]},
     "deepseek": {"c": 32, "m_list": [10, 16, 22]},
     "qwen": {"c": 32, "m_list": [10, 16, 22]},
+    "qwen235b": {"c": 32, "m_list": [10, 16, 22]},
     "llama4": {"c": 8, "m_list": [2, 3, 4]},
 }
 
@@ -212,6 +269,12 @@ ANALYZE_MODEL_VARIANTS = {
         "laser-32-22",
     ],
     "qwen": [
+        "",
+        "laser-32-10",
+        "laser-32-16",
+        "laser-32-22",
+    ],
+    "qwen235b": [
         "",
         "laser-32-10",
         "laser-32-16",
@@ -494,6 +557,11 @@ def resolve_benchmark_dataset(
     return [dataset, dataset_path or ""]
 
 
+def resolve_dataset_few_shot(dataset: str) -> int:
+    """Exemplar count implied by a dataset alias (0 for the plain aliases)."""
+    return BENCHMARK_DATASET_FEW_SHOT.get(dataset, 0)
+
+
 def sanitize_tag(text: str) -> str:
     cleaned = []
     for ch in text:
@@ -512,6 +580,9 @@ def threshold_tag(value: float) -> str:
 
 
 def normalize_task_key(dataset_key: str) -> str:
+    # A few-shot alias scores against the same lm-eval task as its base: the
+    # exemplars change the prefill, not what is being measured.
+    dataset_key = re.sub(r"-\d+shot$", "", dataset_key)
     if dataset_key == "humaneval" or dataset_key.startswith("humaneval"):
         return "humaneval_instruct"
     return dataset_key

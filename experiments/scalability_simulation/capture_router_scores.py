@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Run vanilla HumanEval inference and capture every MoE router-logit launch."""
+"""Run vanilla inference and capture every MoE router-logit launch.
+
+HumanEval by default; --dataset gsm8k captures the other workload the
+serving grids use. The trace is model-native routing only, so it is
+topology-independent -- one single-GPU capture serves any EP size, which
+is what lets `build_eplb_oracle_map.py` place for 8 ranks from it.
+"""
 
 from __future__ import annotations
 
@@ -12,7 +18,14 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
-DEFAULT_OUT = Path(__file__).resolve().parent / "score_traces" / "humaneval"
+TRACE_ROOT = Path(__file__).resolve().parent / "score_traces"
+# alias -> (hf id, config, split, prompt formatter attribute in dataset_utils,
+#           dataset column holding the question)
+DATASETS = {
+    "humaneval": ("openai/openai_humaneval", None, "test",
+                  "format_humaneval_prompt", "prompt"),
+    "gsm8k": ("openai/gsm8k", "main", "test", "format_gsm8k_prompt", "question"),
+}
 MODEL_PATHS = {
     "mixtral": "neuralmagic/Mixtral-8x7B-Instruct-v0.1-FP8",
     "deepseek": "deepseek-ai/deepseek-moe-16b-chat",
@@ -23,7 +36,13 @@ MODEL_PATHS = {
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=MODEL_PATHS, required=True)
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--dataset", choices=DATASETS, default="humaneval")
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Defaults to score_traces/<dataset>/, matching the shipped layout.",
+    )
     parser.add_argument("--num-prompts", type=int, default=32)
     parser.add_argument("--prompts-json", type=Path, default=None,
                         help="JSON file with {'main': [raw prompt strings]}. "
@@ -46,7 +65,9 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     model_path = MODEL_PATHS[args.model]
-    out_dir = args.output_dir / args.model
+    hf_id, hf_config, hf_split, formatter_name, column = DATASETS[args.dataset]
+    out_root = args.output_dir if args.output_dir else TRACE_ROOT / args.dataset
+    out_dir = out_root / args.model
     out_dir.mkdir(parents=True, exist_ok=True)
     existing = list(out_dir.glob("rank*-pid*.jsonl"))
     existing += list(out_dir.glob("rank*-pid*.f16"))
@@ -66,15 +87,20 @@ def main() -> None:
 
     from datasets import load_dataset
 
-    from experiments.utils.dataset_utils import format_humaneval_prompt
+    from experiments.utils import dataset_utils
     from vllm import LLM, SamplingParams
 
     if args.prompts_json is not None:
         prompts = json.loads(args.prompts_json.read_text(encoding="utf-8"))["main"]
     else:
-        dataset = load_dataset("openai/openai_humaneval", split="test")
+        formatter = getattr(dataset_utils, formatter_name)
+        dataset = (
+            load_dataset(hf_id, hf_config, split=hf_split)
+            if hf_config
+            else load_dataset(hf_id, split=hf_split)
+        )
         prompts = [
-            format_humaneval_prompt(str(row["prompt"]))
+            formatter(str(row[column]))
             for row in dataset.select(range(min(args.num_prompts, len(dataset))))
         ]
 
@@ -114,8 +140,11 @@ def main() -> None:
     manifest = {
         "model": args.model,
         "model_path": model_path,
-        "dataset": (str(args.prompts_json) if args.prompts_json is not None
-                    else "openai/openai_humaneval:test"),
+        "dataset": (
+            str(args.prompts_json)
+            if args.prompts_json is not None
+            else f"{hf_id}:{hf_split}" + (f" ({hf_config})" if hf_config else "")
+        ),
         "num_prompts": len(prompts),
         "max_tokens": args.max_tokens,
         "ignore_eos": args.ignore_eos,

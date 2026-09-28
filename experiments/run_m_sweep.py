@@ -1,4 +1,5 @@
 import argparse
+import http.client
 import json
 import os
 import signal
@@ -20,6 +21,7 @@ from utils.laser_common import (
     build_laser_tuner_config,
     build_server_laser_config,
     resolve_benchmark_dataset,
+    resolve_dataset_few_shot,
     sanitize_tag,
 )
 
@@ -223,6 +225,13 @@ def resolve_model(args: argparse.Namespace) -> tuple[str, str, int, list[int], s
     return model_path, served_model_name, max_candidates, m_values, model_tag
 
 
+def resolve_few_shot(args: argparse.Namespace) -> int:
+    """Explicit --few-shot wins; otherwise take what the alias implies."""
+    if getattr(args, "few_shot", None) is not None:
+        return max(0, int(args.few_shot))
+    return resolve_dataset_few_shot(args.dataset)
+
+
 def resolve_dataset(args: argparse.Namespace) -> list:
     entry = resolve_benchmark_dataset(args.dataset, args.dataset_path)
     if entry and entry[0] == "imbalanced-random":
@@ -405,6 +414,7 @@ def make_run_sweep_config(
     cfg["base_url"] = base_url.rstrip("/")
     cfg["tokenizer"] = tokenizer
     cfg["datasets"] = [dataset_entry]
+    cfg["few_shot"] = resolve_few_shot(args)
 
     for key, value in DEFAULT_WORKLOAD.items():
         cfg.setdefault(key, value)
@@ -550,6 +560,11 @@ def _serve_common_args(
         additional: dict[str, Any] = {"laser_configs": laser_config}
         if tuner_config is not None:
             additional["laser_tuner"] = tuner_config
+        if args.laser_stats_log:
+            additional["laser_stats_log"] = {
+                "path": args.laser_stats_log,
+                "interval_steps": int(args.laser_stats_interval),
+            }
         cmd += ["--additional-config", json.dumps(additional)]
     if args.tensor_parallel_size != 1:
         cmd += ["--tensor-parallel-size", str(args.tensor_parallel_size)]
@@ -932,7 +947,18 @@ def wait_for_server(
                 with urllib.request.urlopen(url, timeout=5) as response:
                     if 200 <= response.status < 500:
                         return
-            except (urllib.error.URLError, TimeoutError):
+            except (OSError, http.client.HTTPException, TimeoutError):
+                # Every transient way a not-yet-ready server can answer:
+                #   URLError/ConnectionRefused  -- nothing listening yet (OSError)
+                #   RemoteDisconnected          -- socket accepted then closed
+                #                                  while the server was binding
+                #                                  (HTTPException, NOT URLError:
+                #                                  letting it escape killed all
+                #                                  four cells of job 42246231 in
+                #                                  34s with empty server logs)
+                # Broad is safe here: the loop still exits on proc.poll() below
+                # and on the deadline, so a genuinely dead server is reported as
+                # "exited early" or times out rather than spinning forever.
                 pass
 
         time.sleep(5)
@@ -1216,12 +1242,26 @@ def parse_args() -> argparse.Namespace:
         "--dataset",
         required=True,
         help=(
-            "Dataset alias/name. Known aliases: gsm8k, humaneval, random, "
-            "imbalanced-random. HF ids like openai/gsm8k are treated as "
-            "--dataset hf."
+            "Dataset alias/name. Known aliases: gsm8k, gsm8k-8shot, humaneval, "
+            "random, imbalanced-random. HF ids like openai/gsm8k are treated "
+            "as --dataset hf."
         ),
     )
     parser.add_argument("--dataset-path", default=None)
+    parser.add_argument(
+        "--few-shot",
+        type=int,
+        default=None,
+        help=(
+            "Prepend this many solved exemplars to each prompt (GSM8K: up to "
+            "8 CoT exemplars; mean prompt 115 tokens at 0, 431 at 4, 807 at "
+            "8. HumanEval: up to 4). Defaults to whatever the dataset alias "
+            "implies -- 4 for gsm8k-4shot, 8 for gsm8k-8shot, 0 otherwise -- "
+            "so pass this only to override. "
+            "Results are tagged '<dataset>_<n>shot' so they cannot collide "
+            "with the zero-shot run of the same dataset."
+        ),
+    )
     parser.add_argument(
         "--imbalance",
         type=float,
@@ -1264,6 +1304,43 @@ def parse_args() -> argparse.Namespace:
             "the online tuner over post-balance on/off on "
             "a comm-only base. Default matches comm-only runs."
         ),
+    )
+    parser.add_argument(
+        "--freeze-top-slots",
+        type=int,
+        default=None,
+        help=(
+            "comm-tail only: pin this many top-scoring slots to native "
+            "routing. Unset resolves per call to round(0.75 * top_k), which "
+            "is the accuracy-validated depth (a fixed count cannot serve two "
+            "models with different top_k)."
+        ),
+    )
+    parser.add_argument(
+        "--laser-stats-log",
+        default=None,
+        help=(
+            "Path for the graph-safe LASER routing-stats sidecar "
+            "(additional_config[\"laser_stats_log\"] + log_routing_stats). "
+            "One .rank<N> file per worker, with per-EP-rank assignment "
+            "counts, so remote and inter-node fractions can be measured on "
+            "the served run. LASER arms only; vanilla has no LASER layers. "
+            "*** DO NOT ENABLE FOR A WALL-CLOCK A/B. *** Precisely "
+            "because it is LASER-arms-only it is a ONE-SIDED tax on the "
+            "arm under test: _laser_update_routing_stats runs on every "
+            "routing path and issues ~13 CUDA ops per MoE layer per "
+            "step (~624 extra launches/step on qwen). Captured under "
+            "CUDA graphs that is ~free, but in EAGER it cost +5.6 "
+            "ms/step at low rate (44162416 vs the sidecar-free 41603794 "
+            "at an identical vanilla baseline). Use it to measure "
+            "assignments; do not quote that run's latency."
+        ),
+    )
+    parser.add_argument(
+        "--laser-stats-interval",
+        type=int,
+        default=50,
+        help="Sample the routing-stats sidecar every N non-idle steps.",
     )
     parser.add_argument("--epsilon-high", type=float, default=1.0)
     parser.add_argument("--t-fix", type=float, default=0.3)
@@ -2065,7 +2142,10 @@ def main() -> None:
                 locality_bias=args.locality_bias,
                 chunk_size=args.laser_chunk_size,
                 comm_cost_tiers=comm_cost_tiers,
+                freeze_top_slots=args.freeze_top_slots,
             )
+            if args.laser_stats_log:
+                topk_config["log_routing_stats"] = True
             run_setting(
                 setting_label="topk",
                 result_dir=topk_result_dir,
@@ -2098,8 +2178,11 @@ def main() -> None:
                     else None
                 ),
                 comm_cost_tiers=comm_cost_tiers,
+                freeze_top_slots=args.freeze_top_slots,
                 select_mode=args.select_mode,
             )
+            if args.laser_stats_log:
+                laser_config["log_routing_stats"] = True
             run_setting(
                 setting_label=f"m={m_choices}",
                 result_dir=result_dir,

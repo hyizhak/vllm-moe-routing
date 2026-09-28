@@ -55,7 +55,6 @@ from utils.plot_style import (
     SCORE_LINEWIDTH,
     SCORE_MARKERSIZE,
     create_legend_canvas,
-    legend_fontsize_for_model,
     routing_variant_colors,
     save_legend_pdf,
     set_plot_style,
@@ -483,10 +482,7 @@ def save_mv_legend_only(model: str, c_value: int, mode: str):
     values = MV_LAYER_D_VALUES.get(model, cfg["values"])
 
     ncol = 1 + len(values)
-    fig, ax = create_legend_canvas(
-        plt,
-        font_size=legend_fontsize_for_model(model),
-    )
+    fig, ax = create_legend_canvas(plt)
 
 
     handles = []

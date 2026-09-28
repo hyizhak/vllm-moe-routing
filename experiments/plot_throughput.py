@@ -34,6 +34,7 @@ from utils.plot_style import (
     LEGEND_HANDLELENGTH,
     LEGEND_HANDLETEXTPAD,
     LEGEND_LINEWIDTH,
+    LEGEND_PLOT_FIGSIZE,
     LEGEND_MARKERSIZE,
     MARKER_EDGECOLOR,
     MARKER_EDGEWIDTH,
@@ -433,11 +434,30 @@ def load_first_available_result_table(sources, label: str, prefer_raw=False):
     raise FileNotFoundError(f"{label} data not found. Tried:\n{tried}")
 
 
-def filter_result_table(df: pd.DataFrame, dataset: str, slo_ms=None):
+# Closed-loop sweeps (request_rate=inf) carry arrival_rate == 0 in every record
+# and vary max_concurrency / num_prompts instead, so the whole ladder would be
+# dropped by the arrival_rate > 0 filter below. --x-axis re-points the sweep
+# variable at one of these columns; everything downstream (grouping, error
+# bands, tradeoff merges) keys on "arrival_rate", so the chosen column is
+# copied into it rather than threaded through every call site.
+X_AXIS_COLUMNS = {
+    "arrival_rate": "Request Rate (req/s)",
+    "num_prompts": "Requests in flight",
+    "max_concurrency": "Max concurrency",
+}
+
+
+def filter_result_table(
+    df: pd.DataFrame, dataset: str, slo_ms=None, x_column: str = "arrival_rate"
+):
     if "arrival_rate" not in df.columns:
         raise KeyError("Required column 'arrival_rate' not found")
     if "dataset" not in df.columns:
         raise KeyError("Required column 'dataset' not found")
+    if x_column != "arrival_rate":
+        if x_column not in df.columns:
+            raise KeyError(f"Required column '{x_column}' not found")
+        df = df.assign(arrival_rate=df[x_column])
 
     filtered = (
         df[df["arrival_rate"] > 0]
@@ -677,6 +697,46 @@ def plot_tradeoff_errors(ax, summary: pd.DataFrame, color, error_stat: str = "st
         zorder=1,
     )
 
+
+def thin_tick_labels_to_fit(fig, ax, pad_frac: float = 0.15):
+    """Blank x tick labels that would overprint, measured on the renderer.
+
+    A tick mark stays at every measured rate so gridline positions are
+    unchanged; only the label TEXT is dropped.  An earlier version required a
+    minimum gap expressed as a fraction of the data span, which cannot be
+    right in general: label width is fixed in points while the data gap is
+    not, so the same rule that spaced deepseek 12..98 let mixtral's
+    15/44/75/110/150/190 touch.  Measuring the drawn extents is exact for
+    whatever font, figsize and ladder are in play.
+
+    First and last are always kept; the rest are kept greedily left to right
+    whenever they clear the previously kept label by pad_frac of their own
+    width.
+    """
+    fig.canvas.draw()
+    labels = ax.get_xticklabels()
+    if len(labels) < 3:
+        return
+    boxes = [t.get_window_extent() for t in labels]
+    keep = [0, len(labels) - 1]
+    last = boxes[0]
+    for idx in range(1, len(labels) - 1):
+        box = boxes[idx]
+        pad = box.width * pad_frac
+        if box.x0 - last.x1 >= pad and boxes[-1].x0 - box.x1 >= pad:
+            keep.append(idx)
+            last = box
+    keep = set(keep)
+    # Must go through set_xticklabels: mutating the Text artists is discarded,
+    # because with the default ScalarFormatter matplotlib regenerates every
+    # tick label at draw time, and savefig(bbox_inches="tight") redraws.
+    # set_xticklabels installs a FixedFormatter, which persists.
+    ax.set_xticks([t.get_position()[0] for t in labels])
+    ax.set_xticklabels(
+        [t.get_text() if i in keep else "" for i, t in enumerate(labels)]
+    )
+
+
 # ------------------------------------------------------------
 # Main
 # ------------------------------------------------------------
@@ -771,6 +831,15 @@ def main():
             "Metrics to plot. Use 'systems' for the paper default, "
             "'diagnostics' for queue/prefill/decode, or 'all'. "
             f"Available: {', '.join((*TRADEOFF_SPECS, *METRIC_SPECS))}"
+        ),
+    )
+    parser.add_argument(
+        "--x-axis",
+        choices=list(X_AXIS_COLUMNS),
+        default="arrival_rate",
+        help=(
+            "Sweep variable for the x axis. Use num_prompts or max_concurrency "
+            "for closed-loop sweeps, whose arrival_rate is 0 everywhere."
         ),
     )
     parser.add_argument(
@@ -870,7 +939,9 @@ def main():
         baseline_sources, "Baseline", prefer_raw=slo_ms is not None
     )
     print(f"Loaded baseline data: {baseline_origin}")
-    df_baseline = filter_result_table(baseline_data, args.dataset, slo_ms=slo_ms)
+    df_baseline = filter_result_table(
+        baseline_data, args.dataset, slo_ms=slo_ms, x_column=args.x_axis
+    )
     if df_baseline.empty:
         raise ValueError(f"No baseline rows matched dataset '{args.dataset}'")
 
@@ -881,7 +952,11 @@ def main():
                 sources, legend, prefer_raw=slo_ms is not None
             )
             print(f"Loaded LASER data: {origin}")
-            dfs_laser.append(filter_result_table(df, args.dataset, slo_ms=slo_ms))
+            dfs_laser.append(
+                filter_result_table(
+                    df, args.dataset, slo_ms=slo_ms, x_column=args.x_axis
+                )
+            )
         except FileNotFoundError as exc:
             print(f"Warning: {exc}")
             dfs_laser.append(None)
@@ -992,10 +1067,11 @@ def main():
         # 3. Formatting
         # Figure titles are supplied by the surrounding paper layout.
 
-        plt.xlabel("Request Rate (req/s)")
+        plt.xlabel(X_AXIS_COLUMNS[args.x_axis])
         plt.ylabel(spec["ylabel"])
 
         plt.xticks(all_rates)
+        thin_tick_labels_to_fit(fig, ax)
         # plt.legend(loc="best")
         
         # Save

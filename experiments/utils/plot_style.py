@@ -50,6 +50,19 @@ ROUTING_VARIANT_COLORS = {
         26: "#2171B5",
         30: "#238B45",
     },
+    # Qwen3-235B-A22B.  Registered 2026-08-25 for the TP4xDP2 serving campaign
+    # (job 41772583).  Fresh hues rather than a reuse of "qwen"'s, so no color
+    # denotes two different (model, d) pairs -- the invariant stated above.
+    # Chosen by maximin search over OKLab dE, including against BASELINE_COLOR
+    # navy, which every serving figure draws alongside them: worst-case pair is
+    # 20.0 normal / 20.0 under the worst of deuter-/prot-/tritanopia, against
+    # floors of 15 and 8.  (An earlier indigo pick for d=16 scored 9.7/4.4 vs
+    # navy -- two dark blues -- and was rejected.)
+    "qwen235b": {
+        10: "#DDCC77",
+        16: "#0077BB",
+        22: "#994F00",
+    },
     "llama4": {
         2: "#8C564B",
         3: "#17BECF",

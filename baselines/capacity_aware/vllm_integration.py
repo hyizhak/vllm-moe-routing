@@ -246,6 +246,14 @@ class CapacityAwareRouter:
         self.slots = default_top_k + (
             self.local_experts if config.mode == "expanded_drop" else 0
         )
+        # Released-code cap: the router emits at most max_experts_per_token
+        # experts per token, so the layer is built that narrow. Keeps the slot
+        # count under DeepEP low-latency's num_topk <= 11 assertion.
+        if (
+            config.max_experts_per_token is not None
+            and config.max_experts_per_token < self.slots
+        ):
+            self.slots = config.max_experts_per_token
         self._generator: torch.Generator | None = None
         self._segment_cache: dict[tuple, list[Segment]] = {}
         self._stats_slot = _STATS.register(layer_idx)

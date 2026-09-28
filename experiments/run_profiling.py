@@ -66,6 +66,17 @@ MODEL_MS = {
     "deepseek": [10, 16, 22],
     "mixtral": [3, 4, 5],
     "qwen": [10, 16, 22],
+    # Qwen3-235B-A22B. Same router geometry as qwen (128 experts, top-8), so it
+    # inherits qwen's candidate grid -- inherited, not measured for this model.
+    #
+    # DO NOT PROFILE THIS MODEL WITH THIS HARNESS YET. It must run TP4 x DP2,
+    # and the profiling stack has NO tensor-parallel plumbing at all: there is
+    # not one occurrence of tensor_parallel_size in run_profiling.py,
+    # run_controlled_ab.py or controlled_ab_worker.py. Passing it to --only
+    # silently profiles it at DP8, which is the wrong topology and not
+    # comparable with the TP4xDP2 serving numbers. Registered here only so the
+    # key resolves once that plumbing exists.
+    "qwen235b": [10, 16, 22],
 }
 DATASET_BATCHES = {
     "gsm8k": [64, 512],
@@ -202,6 +213,10 @@ def run_driver(
             "--post-balance-capacity-factor",
             str(args.post_balance_capacity_factor),
         ]
+    if args.t_fix is not None:
+        command += ["--t-fix", str(args.t_fix)]
+    if args.cudagraphs is not None:
+        command += ["--cudagraphs", args.cudagraphs]
     for prefix in topo.worker_launch_prefixes:
         command += ["--dp-worker-launch-prefix", prefix]
     log_path = run_dir / f"stage.{stage}.log"
@@ -361,7 +376,48 @@ def main() -> None:
             "comparable; 64 and 512 bracket it without matching it."
         ),
     )
-    parser.add_argument("--min-free-gb", type=float, default=8.0)
+    parser.add_argument(
+        "--datasets",
+        nargs="*",
+        default=None,
+        help=(
+            "Restrict to these dataset keys (default: every key in "
+            "DATASET_BATCHES)."
+        ),
+    )
+    parser.add_argument(
+        "--keep-traces",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Keep raw traces (.nsys-rep and .sqlite) instead of reclaiming "
+            "them. DEFAULT CHANGED TO True on 2026-08-25. Reclaiming was the "
+            "old default and it cost this campaign real work: deleting the "
+            "sqlite once an analysis passes its gates makes re-analysis under "
+            "a fixed analyzer impossible, so when 746137ee5 invalidated "
+            "d_other_moe the affected cells could not simply be re-read. Of "
+            "job 40652983's 12 LL+graph cells exactly ONE .nsys-rep survives, "
+            "and only because that cell's analysis failed and so never "
+            "triggered reclamation. Traces are cheap relative to the node "
+            "hours that produce them. Pass --no-keep-traces to restore the "
+            "old reclaiming behaviour on a disk-constrained filesystem."
+        ),
+    )
+    parser.add_argument(
+        "--skip-analyze",
+        action="store_true",
+        help=(
+            "Capture only: run every prompts/record/replay stage but omit "
+            "analyze and analyze-r. Implies --keep-traces, since the traces "
+            "are the deliverable. Re-run later (a CPU-only job is enough) "
+            "without this flag to analyse in place -- the completion markers "
+            "make the replay stages no-ops."
+        ),
+    )
+    # Raised from 8.0 alongside the --keep-traces default flip: with traces
+    # retained a single replay stage can write several GB, so an 8 GB floor
+    # could be crossed mid-write rather than caught before it.
+    parser.add_argument("--min-free-gb", type=float, default=100.0)
     parser.add_argument(
         "--post-balance-capacity-factor",
         type=float,
@@ -371,6 +427,30 @@ def main() -> None:
             "forwarded to the controlled driver. Default: the driver's 1.1. "
             "Set it to whatever the companion serving sweep uses so the "
             "profiled mechanism matches the served one."
+        ),
+    )
+    parser.add_argument(
+        "--t-fix",
+        type=float,
+        default=None,
+        help=(
+            "Accuracy gate, forwarded to the controlled driver. Omitted, the "
+            "driver falls back to each model's MODEL_ROUTING_CONFIGS value, "
+            "which is 0.3 for all three -- pass it explicitly to PIN it into "
+            "the cell's run_manifest.json so the campaign records what it "
+            "measured instead of inheriting a default that can move."
+        ),
+    )
+    parser.add_argument(
+        "--cudagraphs",
+        choices=("auto", "on", "off"),
+        default=None,
+        help=(
+            "Graph-capture mode, forwarded to the controlled driver. The "
+            "driver's own default is 'auto', which resolves to graphs ON for "
+            "any low_latency backend and eager otherwise -- so every "
+            "deepep_low_latency cell profiled so far ran WITH graphs. Pass "
+            "'off' for an eager cell."
         ),
     )
     parser.add_argument(
@@ -444,10 +524,16 @@ def main() -> None:
         raise SystemExit(str(exc)) from exc
     variants = list(dict.fromkeys(args.variants))
     batches_override = list(dict.fromkeys(args.batches)) if args.batches else None
+    datasets = list(dict.fromkeys(args.datasets)) if args.datasets else list(DATASET_BATCHES)
+    unknown = [d for d in datasets if d not in DATASET_BATCHES]
+    if unknown:
+        raise SystemExit(
+            f"unknown --datasets {unknown}; known: {sorted(DATASET_BATCHES)}"
+        )
     cells = [
         (model, dataset, batch)
         for model in models
-        for dataset in DATASET_BATCHES
+        for dataset in datasets
         for batch in (batches_override or DATASET_BATCHES[dataset])
     ]
     log(
@@ -513,7 +599,7 @@ def main() -> None:
                 laser_mode,
                 current_trims,
             )
-            if not args.dry_run:
+            if not args.dry_run and not args.keep_traces and not args.skip_analyze:
                 drop_nsys_rep(run_dir)
             return ok
 
@@ -536,14 +622,19 @@ def main() -> None:
                 if run_dir != primary and not args.dry_run:
                     share_baseline(primary, run_dir, topo.dp_size)
                 ok = True
-                for name in (
+                stage_names = (
                     "replay-laser",
                     "analyze",
                     "record-laser",
                     "replay-base-r",
                     "replay-laser-r",
                     "analyze-r",
-                ):
+                )
+                if args.skip_analyze:
+                    stage_names = tuple(
+                        n for n in stage_names if not n.startswith("analyze")
+                    )
+                for name in stage_names:
                     if not stage(run_dir, name, m, laser_mode):
                         failures.append(
                             f"{variant}/{workload_cell}-m{m}: {name}"
@@ -555,6 +646,14 @@ def main() -> None:
                         log(
                             f"M-DONE {variant}/{workload_cell}-m{m}: "
                             "dry-run"
+                        )
+                        continue
+                    if args.skip_analyze:
+                        # No paired.json exists by construction; reading it
+                        # would raise and mark a healthy capture as failed.
+                        log(
+                            f"M-DONE {variant}/{workload_cell}-m{m}: "
+                            "captured, analysis deferred (--skip-analyze)"
                         )
                         continue
                     verdict = "?"
@@ -598,12 +697,13 @@ def main() -> None:
                     # Reclaim this m's private traces only when both replay
                     # directions pass every validity gate.
                     if gates_valid:
-                        for directory in (
-                            "replay_laser",
-                            "replay_base_r",
-                            "replay_laser_r",
-                        ):
-                            drop_sqlite(run_dir / directory)
+                        if not args.keep_traces:
+                            for directory in (
+                                "replay_laser",
+                                "replay_base_r",
+                                "replay_laser_r",
+                            ):
+                                drop_sqlite(run_dir / directory)
                         gzip_sidecars(run_dir)
                     else:
                         failures.append(
@@ -624,7 +724,8 @@ def main() -> None:
             )
         # Reclaim the one baseline trace after all variants and m values.
         if cell_all_ok and not args.dry_run:
-            drop_sqlite(primary / "replay_base")
+            if not args.keep_traces:
+                drop_sqlite(primary / "replay_base")
             gzip_sidecars(primary)
         log(
             f"WORKLOAD-DONE {workload_cell} all_ok={cell_all_ok} "

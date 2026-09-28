@@ -449,6 +449,26 @@ def write_manifest(args: argparse.Namespace) -> None:
                     else None
                 )
             ),
+            # t_fix is the ACCURACY gate, so a cell whose manifest does not
+            # carry it cannot be priced after the fact. Record the EFFECTIVE
+            # value -- the explicit flag when given, else the model's stage
+            # default -- not args.t_fix, which is None whenever it was left
+            # to the default.
+            "t_fix": (
+                args.t_fix
+                if args.t_fix is not None
+                else model_config(args)["laser_stage_params"]["early"].get(
+                    "t_fix", 0.3
+                )
+            ),
+            "t_fix_source": "flag" if args.t_fix is not None else "model_default",
+        },
+        # Graph capture changes the step wall enough to reverse an A/B, and
+        # "auto" means different things per backend, so record what it
+        # RESOLVED to rather than the string that was passed.
+        "cudagraphs": {
+            "requested": args.cudagraphs,
+            "enabled": graphs_enabled(args),
         },
         "topology": topology_payload(args),
         "trim_head": args.analyze_trim_head,
