@@ -6,12 +6,12 @@ House paper-figure style: one SQUARE 6x6 panel per file (PLOT_FIGSIZE) with the
 legend written to its OWN pdf, as plot_throughput.py does. Times New Roman,
 Okabe-Ito, PDF+PNG at 300 dpi, no top/right spines.
 
-  fig1a-d_ledger_*      §2 -- exact per-step ledger: fixed tax vs batch-scaling win
+  fig1a-b_ledger_*      §2 -- exact per-step ledger: fixed tax vs batch-scaling win
   fig2a_split_volume_skew       §3 -- the comm delta split by volume and skew
   fig2b_split_dispatch_combine  §3 -- the same delta split by dispatch and combine
   fig2_split_legend             one legend serving BOTH 2a and 2b
-  fig3a-d_dists_*       §4 -- per-step distributions: certain cost, uncertain gain
-  fig4a-b_batch_curve_* §5 -- step time vs batch, with the serving operating points
+  fig3a-b_dists_*       §4 -- per-step distributions: certain cost, uncertain gain
+  fig4_batch_curve_humaneval    §5 -- step time vs batch, with the serving points
   *_legend              the shared legend for each family
 
 Stems carry the report's figure number, so renumbering a caption means renaming
@@ -43,7 +43,7 @@ sys.path.insert(0, str(REPO))
 from experiments.utils.plot_style import (  # noqa: E402
     BASELINE_COLOR, LASER_LOAD_COLOR, LEGEND_BORDERAXESPAD,
     LEGEND_COLUMNSPACING, LEGEND_HANDLELENGTH, LEGEND_HANDLETEXTPAD,
-    MEDIUM_RCPARAMS, PLOT_FIGSIZE, create_legend_canvas, legend_layout,
+    PLOT_FIGSIZE, THROUGHPUT_RCPARAMS, create_legend_canvas, legend_layout,
     row_major_legend_items, save_legend_pdf, set_plot_style,
 )
 
@@ -57,11 +57,15 @@ C_SAVE = "#0072B2"    # blue       -- terms pb removes
 C_MINOR = "#BBBBBB"
 C_RULE = "#4A4A4A"
 
+# Kept for provenance strings; panels no longer print it, since the whole
+# set is one dataset and the caption names it once.
 DS_LABEL = {"gsm8k": "GSM8K", "humaneval": "HumanEval"}
-ARM_LABEL = {"pb": "LASER-Load", "comm": "LASER-comm"}
-CELLS = [("gsm8k", 256), ("gsm8k", 512), ("humaneval", 256), ("humaneval", 512)]
-PANEL = {("gsm8k", 256): "a", ("gsm8k", 512): "b",
-         ("humaneval", 256): "c", ("humaneval", 512): "d"}
+ARM_LABEL = {"pb": "LASER-Load", "comm": "LASER-Comm"}
+# HumanEval only.  It is also the cell the provenance favours at bpr256: its
+# vanilla baseline reproduces to 0.04% across three independent captures
+# (68.09 / 68.12 / 68.04 ms) where GSM8K's spans 69.07 / 70.75 / 77.48.
+CELLS = [("humaneval", 256), ("humaneval", 512)]
+PANEL = {("humaneval", 256): "a", ("humaneval", 512): "b"}
 
 # The forward capture is the reference direction everywhere, and the serving
 # ladder picks it independently: the forward GSM8K replay curve predicts that
@@ -91,19 +95,24 @@ def num(x):
 
 
 def style() -> None:
-    # MEDIUM_RCPARAMS rather than THROUGHPUT_RCPARAMS: these panels carry
-    # CATEGORICAL tick labels ("LASER-Load bpr512 HumanEval"), not the short
-    # numeric ticks the throughput line plots use, so the larger step does not
-    # fit a 6-inch square.  Tick size is stepped down once more per figure where
-    # the strings are longest; every such override is commented at its use.
+    """The house scale for a square PLOT_FIGSIZE panel, taken as-is.
+
+    THROUGHPUT_RCPARAMS is what plot_throughput.py's 6x6 panels use, so these
+    match them tick for tick.  axes.titlesize is the one size plot_style does
+    not define; it sits a step under axes.labelsize.  Everything annotated
+    inside a panel reads its size from the rcParams below rather than carrying
+    a literal, so the whole set moves together if the house scale ever does.
+    """
     set_plot_style(plt, sns=sns, rc_params={
-        **MEDIUM_RCPARAMS,
+        **THROUGHPUT_RCPARAMS,
         "savefig.dpi": 300,
-        "axes.titlesize": 17,
-        "xtick.labelsize": 16,
-        "ytick.labelsize": 16,
-        "axes.labelsize": 18,
+        "axes.titlesize": 24,
     })
+
+
+def ann_size(step: int = 0) -> float:
+    """An in-panel annotation size, derived from the house tick size."""
+    return plt.rcParams["xtick.labelsize"] - 2 * step
 
 
 def panel():
@@ -180,20 +189,20 @@ def fig_step_ledger(ledger: list[dict]) -> None:
                 ax.annotate(f"{val:+.2f}", (i, running + val),
                             xytext=(0, 8 if val > 0 else -20),
                             textcoords="offset points", ha="center",
-                            fontsize=14, color=colour, weight="bold")
+                            fontsize=ann_size(1), color=colour, weight="bold")
             running += val
         ax.bar(len(terms) + 1, final, color=LASER_LOAD_COLOR, width=0.62, zorder=3)
         ax.plot([-0.31, 0.31], [base] * 2, color=C_RULE, lw=0.8, ls=":", zorder=2)
         for x, v in ((0, base), (len(terms) + 1, final)):
             ax.annotate(f"{v:.1f}", (x, v), xytext=(0, 8), textcoords="offset points",
-                        ha="center", fontsize=14, weight="bold")
+                        ha="center", fontsize=ann_size(1), weight="bold")
 
         ax.set_xticks(range(len(labels)))
         ax.set_xticklabels(labels, rotation=30, ha="right")
         ax.set_ylim(0, max(base, final) * 1.24)
         ax.set_ylabel("decode step (ms)")
         pct = 100 * (final - base) / base
-        ax.set_title(f"{DS_LABEL[ds]}, bpr{bpr} -- {num(r['base_tokens']):.0f} tok/rank\n"
+        ax.set_title(f"bpr{bpr} -- {num(r['base_tokens']):.0f} tok/rank\n"
                      f"net {final - base:+.2f} ms = {pct:+.1f}%", linespacing=1.35)
         ax.grid(axis="x", visible=False)
         save(fig, f"fig1{PANEL[(ds, bpr)]}_ledger_{ds}_bpr{bpr}")
@@ -208,15 +217,13 @@ def fig_step_ledger(ledger: list[dict]) -> None:
 
 # ----------------------------------------------------------------- figure 2
 
-SPLIT_ORDER = [("pb", 256, "gsm8k"), ("pb", 256, "humaneval"),
-               ("pb", 512, "gsm8k"), ("pb", 512, "humaneval"),
-               ("comm", 256, "gsm8k"), ("comm", 256, "humaneval"),
-               ("comm", 512, "gsm8k"), ("comm", 512, "humaneval")]
+SPLIT_ORDER = [("pb", 256, "humaneval"), ("pb", 512, "humaneval"),
+               ("comm", 256, "humaneval"), ("comm", 512, "humaneval")]
 SPLIT_PANELS = [
     ("a", "volume vs skew", ("vol_pred_ms", "volume (bytes)"),
-     ("skew_resid_ms", "skew (wait)"), "split_volume_skew", True),
+     ("skew_resid_ms", "skew (wait)"), "split_volume_skew"),
     ("b", "dispatch vs combine", ("d_dispatch_ms", "dispatch"),
-     ("d_combine_ms", "combine"), "split_dispatch_combine", False),
+     ("d_combine_ms", "combine"), "split_dispatch_combine"),
 ]
 
 
@@ -232,10 +239,10 @@ def fig_comm_split(split: list[dict]) -> None:
     by_key = {(r["arm"], int(r["bpr"]), r["dataset"]): r for r in split
               if r["direction"] == REF_DIRECTION}
     present = [k for k in SPLIT_ORDER if k in by_key]
-    labels = [f"{ARM_LABEL[a]}\nbpr{b} {DS_LABEL[d]}" for a, b, d in present]
+    labels = [f"{ARM_LABEL[a]}\nbpr{b}" for a, b, _ in present]
     y = list(range(len(present)))[::-1]
 
-    for tag, title, (ka, la), (kb, lb), stem, wire in SPLIT_PANELS:
+    for tag, title, (ka, la), (kb, lb), stem in SPLIT_PANELS:
         fig, ax = panel()
         for yi, key in zip(y, present):
             r = by_key[key]
@@ -249,33 +256,23 @@ def fig_comm_split(split: list[dict]) -> None:
             # the panels a property of the data, not of the label.
             ax.annotate(f"{a + b:+.2f}", (min(a, a + b, 0), yi), xytext=(-7, 0),
                         textcoords="offset points", ha="right", va="center",
-                        fontsize=13, color=C_RULE, weight="bold")
+                        fontsize=ann_size(1), color=C_RULE, weight="bold")
         ax.axvline(0, color=C_RULE, lw=1.0, zorder=4)
         ax.set_yticks(y)
-        # Eight two-line categorical labels on a 6-inch square: one step below
-        # the figure default, which is itself a step below MEDIUM_RCPARAMS.
-        ax.set_yticklabels(labels, fontsize=12)
-        ax.set_xlabel("$\\Delta$ comm time per step (ms)")
+        ax.set_yticklabels(labels)
+        ax.set_ylim(-0.6, len(present) - 0.4)
+        ax.set_xlabel("$\\Delta$ comm time (ms)")
         ax.set_title(title)
         ax.grid(axis="y", visible=False)
         lo, hi = ax.get_xlim()
-        ax.set_xlim(lo * 1.28, max(hi, 2.0) * (3.2 if wire else 1.0))
-        if wire:
-            # pb moves almost no bytes -- the other half of the mechanism story.
-            for yi, key in zip(y, present):
-                ax.annotate(f"{num(by_key[key]['d_wire_MB']):+.1f} MB", (0.995, yi),
-                            xycoords=("axes fraction", "data"), ha="right",
-                            va="center", fontsize=12, color=C_RULE, style="italic")
-            ax.annotate("$\\Delta$ wire", (0.995, len(present) - 0.5),
-                        xycoords=("axes fraction", "data"), ha="right",
-                        va="center", fontsize=12, color=C_RULE, weight="bold")
+        ax.set_xlim(lo * 1.55, max(hi, 2.0))
         save(fig, f"fig2{tag}_{stem}")
 
     # ONE legend for both panels.  They share the colour pair -- blue is always
     # the first term of the panel's title and orange the second -- so a 4-entry
     # legend would show the same swatch twice.  Instead each swatch names what
     # it means in each panel, tagged with the panel letter.
-    labelled = {tag: (la, lb) for tag, _, (_, la), (_, lb), _, _ in SPLIT_PANELS}
+    labelled = {tag: (la, lb) for tag, _, (_, la), (_, lb), _ in SPLIT_PANELS}
     save_legend([
         (Patch(facecolor=C_SAVE),
          f"(a) {labelled['a'][0]}  \u00b7  (b) {labelled['b'][0]}"),
@@ -322,20 +319,20 @@ def fig_step_dists(dists: list[dict]) -> None:
             verb = "pay it" if metric == "other_moe_active" else "improve"
             ax.annotate(f"{share:.0f}% {verb}", (max(p99, mean), yi),
                         xytext=(8, 0), textcoords="offset points", va="center",
-                        fontsize=13, color=colour)
+                        fontsize=ann_size(1), color=colour)
             # The tax row has no visible spread -- that IS the finding -- so its
             # percentiles are written out rather than left as an invisible bar.
             if metric == "other_moe_active":
                 ax.annotate(f"p50 {p50:.2f}  p90 {p90:.2f}", (p50, yi),
-                            xytext=(0, -22), textcoords="offset points",
-                            ha="center", fontsize=12, color=colour)
+                            xytext=(0, -26), textcoords="offset points",
+                            ha="center", fontsize=ann_size(2), color=colour)
         ax.axvline(0, color=C_RULE, lw=1.0, zorder=2)
         ax.set_yticks(range(len(DIST_ROWS)))
         ax.set_yticklabels([d[1] for d in DIST_ROWS][::-1])
         ax.set_ylim(-0.85, len(DIST_ROWS) - 0.2)
         ax.set_xlim(-26, 36)
         ax.set_xlabel("$\\Delta$ per decode step (ms)")
-        ax.set_title(f"{DS_LABEL[ds]}, bpr{bpr}")
+        ax.set_title(f"bpr{bpr}")
         ax.grid(axis="y", visible=False)
         save(fig, f"fig3{PANEL[(ds, bpr)]}_dists_{ds}_bpr{bpr}")
 
@@ -377,7 +374,7 @@ def fig_batch_curve(curve: list[dict], serving: list[dict]) -> None:
     anchors = {(r["dataset"], int(r["bpr"])): r for r in curve
                if r["direction"] == REF_DIRECTION}
 
-    for tag, ds in (("a", "gsm8k"), ("b", "humaneval")):
+    for tag, ds in (("", "humaneval"),):
         a256, a512 = anchors[(ds, 256)], anchors[(ds, 512)]
         x0, x1 = num(a256["tokens_per_rank"]), num(a512["tokens_per_rank"])
         van = _line((x0, num(a256["vanilla_step_ms"])), (x1, num(a512["vanilla_step_ms"])))
@@ -415,18 +412,18 @@ def fig_batch_curve(curve: list[dict], serving: list[dict]) -> None:
         k = 100 * (pb(bx) - by) / by
         q = 100 * (pb(p_use[0]) - pb(bx)) / by
         ax.annotate(f"kernel {k:+.1f}%", (bx, (by + pb(bx)) / 2), xytext=(13, 0),
-                    textcoords="offset points", fontsize=13, color=C_COST,
+                    textcoords="offset points", fontsize=ann_size(1), color=C_COST,
                     weight="bold", va="center", ha="left")
         ax.annotate(f"queueing {q:+.1f}%", ((bx + p_use[0]) / 2, (pb(bx) + pb(p_use[0])) / 2),
-                    xytext=(0, -46), textcoords="offset points", fontsize=13,
+                    xytext=(0, -46), textcoords="offset points", fontsize=ann_size(1),
                     color=C_SAVE, weight="bold", ha="center", va="top")
 
         ax.set_xlim(0, xmax)
         ax.set_ylim(0, max(pts["vanilla"][-1][1], pts["pb"][-1][1]) * 1.12)
         ax.set_xlabel("decode tokens per rank")
         ax.set_ylabel("step time / TPOT (ms)")
-        ax.set_title(f"{DS_LABEL[ds]}, n2x4")
-        save(fig, f"fig4{tag}_batch_curve_{ds}")
+        ax.set_title("n2x4")
+        save(fig, f"fig4_batch_curve_{ds}")
 
     save_legend([
         (Line2D([0], [0], color=BASELINE_COLOR, lw=2.4), "vanilla, replay"),
