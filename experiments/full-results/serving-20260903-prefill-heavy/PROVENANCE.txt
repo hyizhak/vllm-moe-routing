@@ -1,0 +1,137 @@
+serving-20260903-prefill-heavy
+================================================================================
+LASER comm-only vs vanilla on a PREFILL-HEAVY workload, 2 models.
+Curated 2026-09-03 from job 42128785 (deepep-ll-comm-overknee).
+Source of truth stays on netscratch; this is a copy, nothing was moved:
+  /n/netscratch/yu_lab/Lab/hyizhan/profiling/deepep-ll-comm-overknee-42128785/
+    serving-around-knee/n2x4-dp8-pf2048-{mx,ds}/
+
+  mixtral/          all 5 rungs   ar  8 11 14 17 20   (pre-knee ladder)
+  deepseek/         4 of 6 rungs  ar 16 20 24 28      (the over-knee half)
+  server-logs/      both arms x both models, config-as-served record
+
+SHARED CONFIGURATION (read from ~/logs/deepep-ll-comm-overknee-42128785.out)
+  2 nodes x 4x H200, DP8/EP8, all2all backend deepep_low_latency
+  CUDA GRAPHS ON (no --cudagraph-mode flag passed)
+  THE TRIO = 512: VLLM_MOE_DP_CHUNK_SIZE = --max-num-batched-tokens = --max-num-seqs
+  Workload: --dataset random --input-output 2048,128, mc8192 np1024,
+    --request-duration 120, --warmup-prompts 256, --no-enable-prefix-caching
+  Routing: mode=comm-only, hierarchical comm cost tiers, t_fix=0.3 SHIPPED and
+    UNCHANGED in every rung.  Per model: mixtral C=6 / m=5 (8 experts, top-2),
+    deepseek C=32 / m=22 (64 experts, top-6).  Both are the profiled values
+    from MODEL_ROUTING_CONFIGS / the m sweep, not retuned for this workload.
+  One vanilla server lifecycle and one LASER lifecycle per model; every rung of
+    a ladder shares its server.
+  Metrics: the benchmark's DEFAULT whole-duration ones. No steady-state gating.
+
+MIXTRAL -- the coherent ladder (5/5 rungs win on every latency metric)
+  ar      tput      dtput    dTPOT    dp99ITL   dTTFT     de2el
+   8     928.6     -0.14%   -8.63%    -6.42%   -9.10%    -8.73%
+  11    1310.6     +0.06%  -10.34%    -9.72%   -9.10%   -10.34%
+  14    1656.3     +0.11%   -9.20%    -9.97%   -9.24%    -9.27%
+  17    2010.6     +0.06%   -9.37%   -10.90%   -9.82%    -9.41%
+  20    2374.7     -0.06%   -9.10%   -11.68%  -13.38%    -9.22%
+  Throughput is flat by construction here: the ladder never reaches the knee
+  (tput still climbing at ar=20), so this is a pure latency win at matched work.
+
+DEEPSEEK -- the over-knee half of its ladder (ar 16..28)
+  ar      tput      dtput    dTPOT    dp99ITL   dTTFT     de2el
+  16    1929.8     +0.15%   +1.40%   +13.40%  +16.95%    +2.86%
+  20    2086.3     +2.61%   -2.74%    -0.47%  -17.28%    -9.62%
+  24    2091.1     +2.98%   -3.01%    +1.18%   -9.88%    -7.40%
+  28    2099.6     +2.74%   -2.75%   -10.79%   -7.27%    -6.24%
+  Vanilla saturates at ~2090-2100 tok/s; LASER carries it to ~2140-2157, so
+  past the knee the gain shows up as THROUGHPUT plus 2-3 s off TTFT, not as
+  TPOT.  ar=16 is the transition rung and is POSITIVE (worse) on TPOT, p99 ITL
+  and TTFT -- kept deliberately so the ladder shows where the crossover is.
+
+WHY ar 8 AND 12 ARE NOT IN THE DEEPSEEK SET
+  ar=12 is the documented degenerate-routing event: mean prefill +104% and mean
+  decode +51% TOGETHER, `completed`==`sent`, health clean, probe cost 0.00 ms
+  -- i.e. not routing overhead.  `degenerate()` in ~/analysis/decompose.py
+  flags it and every campaign aggregate excludes it.  ar=8 (dTPOT -7.21%) is
+  clean but belongs to the pre-knee regime the mixtral ladder already covers;
+  the ar 16..28 window was requested as the over-knee set.  Both rungs remain
+  on netscratch.
+
+COMPARABILITY
+  Every rung: sent==1024 in both arms, `completed` equal or off by one,
+  output-token totals within 0.2%, probe cost <=0.16 ms.
+
+*** OPEN CONFOUND -- READ BEFORE QUOTING THESE AS A "PREFILL" RESULT ***
+  Both cells use --dataset random, and EVERY prefill-heavy measurement in the
+  whole campaign does (72 io2048x128 benches, all random; 2636 io0x256 benches,
+  all real datasets).  Dataset content and workload shape are therefore
+  perfectly confounded across the corpus.  The one probe that separates input
+  LENGTH from dataset is the same job's io128x128 and io512x128 deepseek cells,
+  also random:
+    I= 128 (ar  70/100/130/160)  dTPOT -4.34 / -3.43 / -5.08 / -2.41 %
+    I= 512 (ar  40/ 52/ 64)      dTPOT -4.34 / -3.54 / -3.62 %
+    I=2048 (ar   8/ 20/ 24/ 28)  dTPOT -7.21 / -2.74 / -3.01 / -2.75 %
+  The win is FLAT in input length, and 0 of those 14 rungs are degenerate.  The
+  "I=2048 makes four full 512-token chunked-prefill steps" mechanism predicts
+  growth with I and does not survive this -- at I=128 no single request can
+  fill a 512-token chunk, yet the gain is the same size.  What tracks the gain
+  is `random` vs a real dataset, not the prefill.  Discriminating runs that do
+  NOT exist yet: random at io0x256 (pure decode, random tokens) and a real
+  long-input dataset (sharegpt/longbench).  Until one of those runs, treat the
+  headline as "comm-only wins on the random dataset at n2x4", not as a
+  prefill-heavy result.
+
+FIGURES (6 pdfs + legend per model, each with a 150-dpi png companion)
+  cd experiments && .venv/bin/python plot_throughput.py \
+    --model <mixtral|deepseek> --p n2x4-dp8-pf2048-<mx|ds> --dataset random \
+    --mode comm-only --max-candidates <6|32> --m-values <5|22> \
+    --baseline-kind vanilla \
+    --results-root full-results/serving-20260903-prefill-heavy/<model> \
+    --outdir  full-results/serving-20260903-prefill-heavy/<model>/figures \
+    --error-stat none --metrics systems
+  (--error-stat none because n=1; ci95 would draw zero-width bands.)
+  The plotter stems its output f"{model}_{p}_{dataset}", so a redraw
+  RECREATES the '_random_' segment that was stripped from these filenames.
+  Re-strip it, then render the pngs:
+    cd figures && for f in *_random_*; do mv "$f" "${f/_random_/_}"; done
+    for p in *.pdf; do pdftoppm -png -r 150 -singlefile "$p" "${p%.pdf}"; done
+
+NAMING -- WHY THE bench_*.json FILES STILL SAY 'random'
+  The directory and figure names had 'random' stripped, but the benchmark
+  jsons keep theirs and MUST. `parse_benchmark_filename`
+  (utils/laser_common.py:724) matches
+    bench_io(\d+)x(\d+)_mc(\d+)_np(\d+)_ar([\d.]+)_(.+)\.json$
+  and that trailing `(.+)` dataset tag is REQUIRED and non-empty. Drop it
+  and the regex fails, `load_benchmark_records_from_dir` SILENTLY SKIPS the
+  file, and every analysis -- plot_throughput.py, analyze_raw_result.py --
+  reads the set as empty. Verified: 'bench_io2048x128_mc8192_np1024_ar16.0.json'
+  parses to None.
+  The tag's VALUE is not load-bearing: the loader does record = {**info}
+  and then overwrites from the json body, and the body's own `dataset`
+  field is 'random', so that is what --dataset filters on either way. So
+  the tag could be renamed to something else (e.g. '_pf2048') without
+  breaking anything -- it just cannot be deleted.
+
+SUMMARY TABLES (summarize_throughput.py -- the text companion to the plotter)
+  Same arguments as the figure recipe above, swapping the script name and
+  --outdir; writes one markdown file per model x dataset x mode with the
+  per-rung delta table, the absolute table with probe cost, and an aggregate
+  over comparable, non-degenerate rungs.
+    cd experiments && .venv/bin/python summarize_throughput.py \
+      --model <mixtral|deepseek> --p n2x4-dp8-pf2048-<mx|ds> --dataset random \
+      --mode comm-only --max-candidates <6|32> --m-values <5|22> \
+      --baseline-kind vanilla --sweep-tput-tolerance 0.5 \
+      --results-root full-results/serving-20260903-prefill-heavy/<model> \
+      --outdir  full-results/serving-20260903-prefill-heavy/<model>/summary
+  --sweep-tput-tolerance 0.5 was used here: at 0.0 (the strict criterion that
+  curated the qwen235b set) mixtral scores 3/5 clean sweeps rather than 5/5,
+  disqualified only by throughput deltas of -0.14% and -0.06% -- inside noise
+  on a ladder whose latency metrics are unanimous. Both numbers are honest;
+  the strict one is the one to quote against the qwen235b set.
+  Output filenames had '_random' stripped to match the rest of this set;
+  re-running summarize_all_throughput.py restores the '_random' segment, so
+  re-strip it the same way the figures are handled.
+
+  To regenerate EVERY curated set at once (both comm-only and pb-only, all
+  models, all datasets) plus the roll-up index:
+    cd experiments && .venv/bin/python summarize_all_throughput.py \
+      --sweep-tput-tolerance 0.5
+  It discovers cells from the directory layout, so this set is picked up with
+  no argument list to maintain. Index: full-results/INDEX.md.
